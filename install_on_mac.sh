@@ -151,6 +151,18 @@ echo "检测到手机: $SERIAL"
 if ! adb -s "$SERIAL" install --user 0 -r "$KIT_DIR/PhoneAIWindow.apk" 2>/dev/null; then
   adb -s "$SERIAL" install -r "$KIT_DIR/PhoneAIWindow.apk"
 fi
+
+# 若手机尚未安装 ADBKeyboard（AI 输入中文所需），顺手安装并启用，但不改动用户当前输入法
+if [ -f "$KIT_DIR/ADBKeyboard.apk" ]; then
+  if ! adb -s "$SERIAL" shell "pm path com.android.adbkeyboard" 2>/dev/null | grep -q "package:"; then
+    echo "正在为手机安装 ADBKeyboard（供 AI 输入中文，用完自动切回微信输入法）..."
+    if ! adb -s "$SERIAL" install --user 0 -r "$KIT_DIR/ADBKeyboard.apk" 2>/dev/null; then
+      adb -s "$SERIAL" install -r "$KIT_DIR/ADBKeyboard.apk" || true
+    fi
+  fi
+  adb -s "$SERIAL" shell "ime enable com.android.adbkeyboard/.AdbIME" >/dev/null 2>&1 || true
+fi
+
 adb -s "$SERIAL" reverse "tcp:${PORT}" "tcp:${PORT}"
 adb -s "$SERIAL" shell "am start --user 0 -n com.quanquan.phoneaiwindow/.MainActivity" || \
   adb -s "$SERIAL" shell "am start -n com.quanquan.phoneaiwindow/.MainActivity" || true
