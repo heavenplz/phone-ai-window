@@ -82,6 +82,7 @@ function createConsoleHub(deps) {
   let quotaCache = null;
   let quotaInflight = null;
   const sessionQueues = new Map(); // sessionId -> Array<{ msgId, text, createdAt }>
+  const interruptedNotes = new Map(); // sessionId -> string (recent steps from an interrupted turn)
 
   let liveProgress = {
     running: false,
@@ -392,6 +393,11 @@ function createConsoleHub(deps) {
     const history = existingMessages
       .filter((m) => !batchIds.has(m.id) && (m.role === "user" || m.role === "assistant") && m.status !== "error")
       .map((m) => ({ role: m.role, text: m.text, images: m.images }));
+    const prevInterrupted = interruptedNotes.get(sid);
+    if (prevInterrupted) {
+      interruptedNotes.delete(sid);
+      history.push({ role: "assistant", text: prevInterrupted });
+    }
 
     runningConsole = true;
     liveProgress = {
@@ -438,7 +444,7 @@ function createConsoleHub(deps) {
       runningConsole = false;
 
       if (result?.aborted) {
-        const label = result.stopMode === "pause" ? "暂停" : result.stopMode === "redirect" ? "纠偏切换" : "停止";
+        const label = result.stopMode === "pause" ? "暂停" : result.stopMode === "redirect" ? "介入切换" : "停止";
         if (result.interruptedBy === "phone") {
           paused = true;
           pausedSessionId = sid;
@@ -447,6 +453,15 @@ function createConsoleHub(deps) {
             status: "aborted",
             text: `🛑 已触发手机物理急停（${result.abortReason || "连按音量键"}），已暂停当前任务。`
           });
+        } else if (result.stopMode === "redirect") {
+          // 用户发来新消息直接介入：不额外插入乱序系统气泡，仅把已执行到的步骤留作下轮上下文
+          const tailSteps = finishedSteps.slice(-4).map((s) => s.text).filter(Boolean).join(" → ");
+          interruptedNotes.set(
+            sid,
+            tailSteps
+              ? `[上一轮任务在执行到「${tailSteps}」时被用户新消息直接介入中止，请立即按用户最新消息处理]`
+              : "[上一轮任务已被用户新消息直接介入中止，请立即按用户最新消息处理]"
+          );
         } else {
           await appendMessage(sid, {
             role: "assistant",
@@ -477,9 +492,9 @@ function createConsoleHub(deps) {
       }
     }
 
-    // 如果执行期间又有新追问排队且未暂停，自动接着执行下一批
+    // 如果有新介入的消息待执行且未暂停，立刻无缝接管执行
     if (!paused && findNextQueuedSession(sid)) {
-      scheduleDrain(sid, 150);
+      scheduleDrain(sid, 20);
     }
   }
 
@@ -547,14 +562,13 @@ function createConsoleHub(deps) {
       broadcast("queue_updated", queueSummary(k));
     }
     const aborted = abortActiveTask({ mode: "stop", reason: "用户点击停止", source: "console" });
+    interruptedNotes.delete(sid);
     await appendMessage(sid, {
       role: "system",
       status: "ok",
       text: aborted.aborted
-        ? `⏹ 已立即停止当前操作（${aborted.displayName}）${cleared ? `，并清空 ${cleared} 条排队消息` : ""}。`
-        : cleared
-          ? `⏹ 已清空 ${cleared} 条排队消息。`
-          : "⏹ 当前处于待机状态。"
+        ? `⏹ 已立即停止当前操作（${aborted.displayName}）。`
+        : "⏹ 当前处于待机状态。"
     });
     broadcastState(sid);
     return buildStateSnapshot(sid);
@@ -636,28 +650,27 @@ function createConsoleHub(deps) {
       }
     }
 
-    // 普通对话消息（支持图文与连续追加）
+    // 普通对话消息（支持图文；若当前有任务运行，直接介入中止旧任务并立即执行新消息，不排队等待）
     const msgImages = savedImages.map(({ filename, url, contentType, bytes }) => ({ filename, url, contentType, bytes }));
     const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed, images: msgImages });
     const q = getQueue(sid);
+    const hasActiveTask = Boolean(runningConsole || getActiveTaskStatus().active);
 
-    if (interrupt) {
+    if (interrupt || hasActiveTask) {
       paused = false;
       pausedSessionId = "";
-      abortActiveTask({ mode: "redirect", reason: "用户插话纠偏", source: "console" });
+      abortActiveTask({ mode: "redirect", reason: "用户新消息直接介入", source: "console" });
       q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, createdAt: userMsg.createdAt });
-      broadcast("queue_updated", queueSummary(sid));
       broadcastState(sid);
-      scheduleDrain(sid, 120);
-      return { ok: true, queued: true, redirected: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
+      scheduleDrain(sid, 30);
+      return { ok: true, intervened: true, redirected: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
     }
 
     q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, createdAt: userMsg.createdAt });
-    broadcast("queue_updated", queueSummary(sid));
     if (!paused && !runningConsole) {
       scheduleDrain(sid, coalesceMs);
     }
-    return { ok: true, queued: true, userMessage: userMsg, queue: queueSummary(sid) };
+    return { ok: true, queued: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
   }
 
   async function switchEngine(sessionId, engine) {
@@ -735,6 +748,7 @@ function createConsoleHub(deps) {
   async function clearSessionMessages(sessionId) {
     await ensureInit();
     const sid = safeSessionId(sessionId);
+    interruptedNotes.delete(sid);
     await saveMessages(sid, []);
     if (typeof onSessionReset === "function") {
       try { onSessionReset(sid); } catch {}

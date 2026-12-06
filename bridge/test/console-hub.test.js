@@ -173,6 +173,22 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     });
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(seenTiers[seenTiers.length - 1], "high");
+
+    // 7. Sending a normal message while a task is actively running immediately intervenes (aborts old task & runs new message)
+    await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
+      body: JSON.stringify({ sessionId: "main", text: "LONG_TASK_INTERVENE" })
+    });
+    await new Promise((r) => setTimeout(r, 120));
+    const interveneRes = await (await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
+      body: JSON.stringify({ sessionId: "main", text: "改发微信给张三" })
+    })).json();
+    assert.equal(interveneRes.intervened, true);
+    await new Promise((r) => setTimeout(r, 220));
+    assert.equal(seenPrompts[seenPrompts.length - 1], "改发微信给张三");
   } finally {
     server.close();
     await fs.rm(dir, { recursive: true, force: true });

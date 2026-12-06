@@ -271,16 +271,6 @@
     flex-shrink: 0; background: var(--surface); border-top: 1px solid var(--border);
     padding: 7px 9px calc(8px + env(safe-area-inset-bottom));
   }
-  .queue-bar {
-    display: none; align-items: center; justify-content: space-between; gap: 8px;
-    background: rgba(59,130,246,0.14); color: #93c5fd; border-radius: 8px;
-    padding: 4px 8px; font-size: 11.5px; margin-bottom: 6px;
-  }
-  .queue-bar.show { display: flex; }
-  .queue-bar button {
-    background: rgba(239,68,68,0.22); color: #fca5a5; border: none;
-    border-radius: 6px; padding: 2px 7px; font-size: 11px; cursor: pointer;
-  }
   .chips {
     display: flex; gap: 5px; overflow-x: auto; padding-bottom: 6px;
   }
@@ -334,7 +324,7 @@
       <div>通用手机 AI 控制窗已连接 Mac（Gemini）。</div>
       <div style="margin-top:4px;color:#cbd5e1;font-size:12.5px">
         • 可直接下令操作手机任意 App（微信回复、总结群聊、处理闲鱼、查资料等）<br/>
-        • 支持连续追加指令；点击窗口外部自动最小化成悬浮球，点悬浮球 0 延迟恢复
+        • 执行中发新消息直接介入切换；点击窗口外部自动最小化成悬浮圆点，点圆点 0 延迟恢复
       </div>
     </div>
     <div class="working-card" id="workingCard">
@@ -344,10 +334,6 @@
   </div>
 
   <div class="footer">
-    <div class="queue-bar" id="queueBar">
-      <span id="queueText">📥 已排队 0 条</span>
-      <button onclick="clearQueue()">清空队列</button>
-    </div>
     <div class="img-preview-bar" id="imgPreviewBar"></div>
     <input type="file" id="fileGallery" accept="image/*" multiple style="display:none" onchange="onBrowserFiles(this)" />
     <input type="file" id="fileCamera" accept="image/*" capture="environment" style="display:none" onchange="onBrowserFiles(this)" />
@@ -379,7 +365,7 @@ if (window.AndroidFloat) document.body.classList.add("in-float");
 
 let currentSessionId = localStorage.getItem("console_session_id") || "main";
 let currentEngine = "gemini";
-let state = { status: "idle", paused: false, blackScreen: { active: false, auto: false }, sessions: [], queue: { queuedCount: 0 } };
+let state = { status: "idle", paused: false, blackScreen: { active: false, auto: false }, sessions: [] };
 let renderedIds = new Set();
 let pendingImages = []; // [{ name, dataUrl }]
 let unreadWhileMinimized = 0;
@@ -620,7 +606,6 @@ function renderState(snap) {
   }
 
   renderSessions();
-  renderQueue(state.queue);
   syncNativeFloat(isRunning ? curStep : state.paused ? "已暂停" : "待机");
 }
 
@@ -638,19 +623,6 @@ function toggleStepsDrawer() {
   const d = document.getElementById("stepsDrawer");
   const open = d.classList.toggle("open");
   document.getElementById("tickerToggle").textContent = open ? "收起 ▴" : "步骤 ▾";
-}
-
-function renderQueue(q) {
-  const bar = document.getElementById("queueBar");
-  const count = Number(q?.queuedCount || 0);
-  if (count > 0) {
-    bar.classList.add("show");
-    document.getElementById("queueText").textContent = state.paused
-      ? `⏸ 暂停中，已排队 ${count} 条（点「▶ 继续」执行）`
-      : `📥 已排队 ${count} 条追加消息（当前完成后自动执行）`;
-  } else {
-    bar.classList.remove("show");
-  }
 }
 
 function renderSessions() {
@@ -732,8 +704,6 @@ function connectSSE() {
         }
       } else if (msg.type === "quota_updated") {
         renderQuota(p);
-      } else if (msg.type === "queue_updated") {
-        if (!p.sessionId || p.sessionId === currentSessionId) renderQueue(p);
       } else if (msg.type === "session_cleared") {
         if (p.sessionId === currentSessionId) clearRenderedMessages();
       }
@@ -833,7 +803,6 @@ async function sendChat(interrupt = false) {
   try {
     const res = await api("/api/console/send", { sessionId: currentSessionId, text, images: imgs, interrupt });
     if (res.userMessage) appendMessageEl(res.userMessage);
-    if (res.queue) renderQueue(res.queue);
     if (res.state) renderState(res.state);
   } catch (err) {
     alert("发送失败: " + err.message);
@@ -856,9 +825,6 @@ async function doStart() {
 }
 async function doStop() {
   try { renderState(await api("/api/console/stop", { sessionId: currentSessionId })); } catch (e) { alert(e.message); }
-}
-async function clearQueue() {
-  try { const r = await api("/api/console/queue/clear", { sessionId: currentSessionId }); renderQueue(r.queue); } catch {}
 }
 function fmtResetTime(iso) {
   if (!iso) return "";
