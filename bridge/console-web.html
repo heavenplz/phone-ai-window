@@ -81,7 +81,7 @@
 
   /* Controls */
   .ctrl-row {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 6px; margin-top: 7px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 7px;
   }
   .btn {
     border: none; border-radius: 9px; padding: 7px 6px; font-size: 12.5px; font-weight: 600;
@@ -223,9 +223,7 @@
     resize: none; max-height: 90px; outline: none; font-family: inherit;
   }
   .composer:focus { border-color: var(--blue); }
-  .send-btn { height: 38px; padding: 0 13px; border-radius: 10px; flex-shrink: 0; }
-  .steer-btn { display: none; height: 38px; padding: 0 10px; border-radius: 10px; flex-shrink: 0; }
-  .steer-btn.show { display: inline-flex; }
+  .send-btn { height: 38px; padding: 0 14px; border-radius: 10px; flex-shrink: 0; }
 </style>
 </head>
 <body>
@@ -242,8 +240,7 @@
     </div>
 
     <div class="ctrl-row">
-      <button class="btn green" id="btnResume" onclick="doResume()">▶ 继续</button>
-      <button class="btn amber" id="btnPause" onclick="doPause()">⏸ 暂停</button>
+      <button class="btn amber" id="btnPauseResume" onclick="togglePauseResume()">⏸ 暂停</button>
       <button class="btn red" id="btnStop" onclick="doStop()">⏹ 停止</button>
       <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()">🌙 黑屏</button>
     </div>
@@ -279,7 +276,6 @@
     </div>
     <div class="input-row">
       <textarea class="composer" id="chatInput" rows="1"></textarea>
-      <button class="btn amber steer-btn" id="btnSteer" onclick="sendChat(true)" title="打断当前任务并立刻按这句话执行">⚡纠偏</button>
       <button class="btn blue send-btn" id="btnSend" onclick="sendChat(false)">发送</button>
     </div>
   </div>
@@ -358,8 +354,10 @@ window.__onWindowMinimized = function() {
 window.__onWindowRestored = function() {
   window.__isMinimized = false;
   unreadWhileMinimized = 0;
-  syncNativeFloat(state.activeTask?.currentStep || "待机");
-  scrollBottom();
+  loadState(false).then(() => {
+    syncNativeFloat(state.activeTask?.currentStep || "待机");
+    scrollBottom();
+  });
 };
 
 function scrollBottom() {
@@ -431,7 +429,16 @@ function renderState(snap) {
     label.textContent = state.status === "paused" ? "AI 暂停" : "AI 待机";
   }
 
-  document.getElementById("btnSteer").classList.toggle("show", isRunning);
+  const btnPR = document.getElementById("btnPauseResume");
+  if (btnPR) {
+    if (state.paused) {
+      btnPR.textContent = "▶ 继续";
+      btnPR.className = "btn green";
+    } else {
+      btnPR.textContent = "⏸ 暂停";
+      btnPR.className = "btn amber";
+    }
+  }
 
   // Engine segmented toggle
   if (state.session && state.session.id === currentSessionId && state.session.engine) {
@@ -495,7 +502,7 @@ function renderQueue(q) {
     bar.classList.add("show");
     document.getElementById("queueText").textContent = state.paused
       ? `⏸ 暂停中，已排队 ${count} 条（点「▶ 继续」执行）`
-      : `📥 已排队 ${count} 条追加消息（当前完成后自动执行，也可点⚡纠偏）`;
+      : `📥 已排队 ${count} 条追加消息（当前完成后自动执行）`;
   } else {
     bar.classList.remove("show");
   }
@@ -603,6 +610,10 @@ function sendQuick(text) {
   sendChat(false);
 }
 
+async function togglePauseResume() {
+  if (state.paused) return doResume();
+  return doPause();
+}
 async function doPause() {
   try { renderState(await api("/api/console/pause", { sessionId: currentSessionId })); } catch (e) { alert(e.message); }
 }

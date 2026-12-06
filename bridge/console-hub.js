@@ -760,8 +760,11 @@ function createConsoleHub(deps) {
     if (req.method === "GET" && pathname === "/api/console/state") {
       const sid = safeSessionId(url.searchParams.get("sessionId") || "main");
       const includePhone = url.searchParams.get("phone") === "1";
+      const includeMessages = url.searchParams.get("messages") !== "0";
       const snap = buildStateSnapshot(sid);
-      snap.messages = await loadMessages(sid);
+      if (includeMessages) {
+        snap.messages = await loadMessages(sid);
+      }
       if (includePhone) {
         snap.phone = await getPhoneStatus();
       }

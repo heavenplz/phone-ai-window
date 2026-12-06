@@ -37,6 +37,15 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import org.json.JSONObject;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 
 public class FloatingWindowService extends Service {
     public static final String ACTION_RESTORE = "com.quanquan.phoneaiwindow.RESTORE";
@@ -71,6 +80,8 @@ public class FloatingWindowService extends Service {
     private String currentShortLabel = "待机中";
     private int currentUnread = 0;
     private boolean currentBlackScreen = false;
+    private String lastNotifText = "";
+    private ScheduledExecutorService statusPoller;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -91,6 +102,7 @@ public class FloatingWindowService extends Service {
             initFloatingBubble();
             restoreWindow();
         }
+        startNativeStatusPoller();
     }
 
     @Override
@@ -124,6 +136,10 @@ public class FloatingWindowService extends Service {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        if (statusPoller != null) {
+            try { statusPoller.shutdownNow(); } catch (Throwable ignored) {}
+            statusPoller = null;
+        }
         try {
             if (webView != null) {
                 webView.loadUrl("about:blank");
@@ -607,12 +623,84 @@ public class FloatingWindowService extends Service {
         if (bubbleLabel != null) bubbleLabel.setText(pillText);
         if (bubbleContainer != null) {
             bubbleContainer.setBackground(roundedBg(Color.parseColor("#EB131B2E"), 24, borderColor, 2));
+            if (isMinimized && bubbleContainer.getVisibility() == View.VISIBLE) {
+                bubbleContainer.post(() -> {
+                    if (bubbleContainer == null || bubbleParams == null || !isMinimized) return;
+                    try {
+                        int bw = bubbleContainer.getWidth();
+                        if (bw > 0 && bubbleParams.x + bw / 2 >= screenW / 2) {
+                            bubbleParams.x = Math.max(dp(6), screenW - bw - dp(6));
+                        }
+                        windowManager.updateViewLayout(bubbleContainer, bubbleParams);
+                    } catch (Throwable ignored) {}
+                });
+            }
         }
 
         String notifText = isMinimized
             ? (pillText + " · 点击恢复窗口")
             : (titleSuffix + " · 窗口已展开");
-        updateNotification(notifText);
+        if (!notifText.equals(lastNotifText)) {
+            lastNotifText = notifText;
+            updateNotification(notifText);
+        }
+    }
+
+    private void startNativeStatusPoller() {
+        if (statusPoller != null) return;
+        statusPoller = Executors.newSingleThreadScheduledExecutor();
+        statusPoller.scheduleWithFixedDelay(() -> {
+            // 最小化时 WebView 可能被 Chromium 暂停 JS/SSE，原生轮询保证悬浮球状态 1.5s 内自动刷新
+            if (!isMinimized) return;
+            HttpURLConnection conn = null;
+            try {
+                String baseUrl = AppConfig.getServerUrl(FloatingWindowService.this);
+                String tok = AppConfig.getToken(FloatingWindowService.this);
+                URL url = new URL(baseUrl + "/api/console/state?messages=0");
+                conn = (HttpURLConnection) url.openConnection();
+                conn.setRequestMethod("GET");
+                conn.setConnectTimeout(2000);
+                conn.setReadTimeout(2000);
+                if (tok != null && !tok.isEmpty()) {
+                    conn.setRequestProperty("X-Console-Token", tok);
+                }
+                if (conn.getResponseCode() != 200) return;
+                StringBuilder sb = new StringBuilder();
+                try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+                )) {
+                    String line;
+                    while ((line = br.readLine()) != null) sb.append(line);
+                }
+                JSONObject json = new JSONObject(sb.toString());
+                String st = json.optString("status", "idle");
+                JSONObject activeTask = json.optJSONObject("activeTask");
+                String step = activeTask != null ? activeTask.optString("currentStep", "") : "";
+                JSONObject bs = json.optJSONObject("blackScreen");
+                boolean bsActive = bs != null && bs.optBoolean("active", false);
+
+                mainHandler.post(() -> {
+                    if (!isMinimized) return;
+                    boolean justFinished = "running".equals(currentStatus) && "idle".equals(st);
+                    boolean changed = !st.equals(currentStatus)
+                        || bsActive != currentBlackScreen
+                        || !step.equals(currentShortLabel)
+                        || justFinished;
+                    if (justFinished) {
+                        currentUnread = Math.max(1, currentUnread);
+                    }
+                    currentStatus = st;
+                    currentShortLabel = step;
+                    currentBlackScreen = bsActive;
+                    if (changed) {
+                        refreshVisualBadges();
+                    }
+                });
+            } catch (Throwable ignored) {
+            } finally {
+                if (conn != null) conn.disconnect();
+            }
+        }, 1200, 1500, TimeUnit.MILLISECONDS);
     }
 
     private class FloatJsBridge {
