@@ -161,16 +161,42 @@
     display: flex; align-items: center; gap: 6px;
   }
   .msg.user .msg-meta { justify-content: flex-end; }
+  .msg.assistant b, .msg.assistant strong {
+    color: #fde047; font-weight: 700;
+  }
   .msg pre {
     background: rgba(2, 6, 23, 0.72); padding: 7px 9px; border-radius: 8px;
     overflow-x: auto; font-size: 12px; margin: 5px 0;
   }
   .msg code {
-    background: rgba(15, 23, 42, 0.75); padding: 1px 4px; border-radius: 4px; font-size: 12.5px;
+    background: rgba(14, 165, 233, 0.16); color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    padding: 1px 5px; border-radius: 5px; font-size: 12.5px; font-weight: 600;
   }
-  .msg pre code { background: none; padding: 0; }
+  .msg pre code { background: none; border: none; color: #e2e8f0; padding: 0; font-weight: 400; }
+  .msg .callout {
+    border-left: 3px solid #38bdf8; background: rgba(56, 189, 248, 0.11);
+    padding: 6px 9px; margin: 5px 0; border-radius: 0 8px 8px 0; color: #e0f2fe;
+  }
+  .msg .hl-ok {
+    color: #34d399; font-weight: 700;
+  }
+  .msg .hl-warn {
+    color: #fb923c; font-weight: 700;
+  }
+  .msg .hl-price {
+    color: #fbbf24; font-weight: 700;
+  }
+  .msg .li-row {
+    display: flex; gap: 6px; margin: 2px 0;
+  }
+  .msg .li-mark {
+    color: #60a5fa; font-weight: 700; flex-shrink: 0;
+  }
   .msg details { margin-top: 6px; font-size: 11.5px; color: var(--muted); }
   .msg details summary { cursor: pointer; user-select: none; }
+  .ticker.hidden { display: none; }
+  body.in-float #statusPill { display: none; }
 
   /* Live working card */
   .working-card {
@@ -230,7 +256,6 @@
 <div class="app">
   <div class="header">
     <div class="top-row">
-      <span class="sse-dot" id="sseDot" title="实时连接"></span>
       <span class="status-pill idle" id="statusPill"><span class="dot"></span><span id="statusLabel">AI 待机</span></span>
       <div class="engine-seg" id="engineSeg">
         <button type="button" class="engine-opt active" data-engine="gemini" onclick="changeEngine('gemini')">Gemini</button>
@@ -245,8 +270,8 @@
       <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()">🌙 黑屏</button>
     </div>
 
-    <div class="ticker" onclick="toggleStepsDrawer()">
-      <span class="ticker-text" id="tickerText">⚡ 待机中 · 可直接发指令操控微信/闲鱼/任意手机操作</span>
+    <div class="ticker hidden" id="tickerBar" onclick="toggleStepsDrawer()">
+      <span class="ticker-text" id="tickerText"></span>
       <span class="ticker-toggle" id="tickerToggle">步骤 ▾</span>
     </div>
     <div class="steps-drawer" id="stepsDrawer"></div>
@@ -285,6 +310,7 @@
 const urlParams = new URLSearchParams(location.search);
 const TOKEN = urlParams.get("token") || localStorage.getItem("console_token") || "";
 if (TOKEN) localStorage.setItem("console_token", TOKEN);
+if (window.AndroidFloat) document.body.classList.add("in-float");
 
 let currentSessionId = localStorage.getItem("console_session_id") || "main";
 let currentEngine = "gemini";
@@ -316,14 +342,43 @@ function esc(s) {
 }
 
 function renderMarkdown(text) {
+  const codeBlocks = [];
   let s = esc(text);
-  s = s.replace(/```([\s\S]*?)```/g, (_, code) => `<pre><code>${code.trim()}</code></pre>`);
-  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  s = s.replace(/```([\s\S]*?)```/g, (_, code) => {
+    const idx = codeBlocks.push(`<pre><code>${code.trim()}</code></pre>`) - 1;
+    return `\u0000CB${idx}\u0000`;
+  });
+  const inlineCodes = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = inlineCodes.push(`<code>${code}</code>`) - 1;
+    return `\u0000IC${idx}\u0000`;
+  });
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
-  s = s.replace(/^### (.+)$/gm, '<div style="font-weight:700;margin:4px 0 2px;color:#93c5fd">$1</div>');
-  s = s.replace(/^## (.+)$/gm, '<div style="font-weight:700;font-size:14.5px;margin:5px 0 2px;color:#bfdbfe">$1</div>');
-  s = s.replace(/\n/g, "<br/>");
-  return s;
+  s = s.replace(/(¥\d+(?:\.\d+)?|\d+(?:\.\d+)?元)/g, '<span class="hl-price">$1</span>');
+  s = s.replace(/(已完成|已发送|已回复|已改价|已恢复|成功)/g, '<span class="hl-ok">$1</span>');
+  s = s.replace(/(需确认|待确认|未回复|失败|异常|注意|提醒)/g, '<span class="hl-warn">$1</span>');
+
+  const lines = s.split("\n");
+  const out = [];
+  for (const line of lines) {
+    if (/^### (.+)$/.test(line)) {
+      out.push(line.replace(/^### (.+)$/, '<div style="font-weight:700;margin:6px 0 3px;color:#60a5fa;font-size:14px">$1</div>'));
+    } else if (/^## (.+)$/.test(line)) {
+      out.push(line.replace(/^## (.+)$/, '<div style="font-weight:700;font-size:15px;margin:7px 0 3px;color:#93c5fd">$1</div>'));
+    } else if (/^&gt; (.+)$/.test(line)) {
+      out.push(line.replace(/^&gt; (.+)$/, '<div class="callout">$1</div>'));
+    } else if (/^(\d+\.) (.+)$/.test(line)) {
+      out.push(line.replace(/^(\d+\.) (.+)$/, '<div class="li-row"><span class="li-mark">$1</span><span>$2</span></div>'));
+    } else if (/^\s*[-•] (.+)$/.test(line)) {
+      out.push(line.replace(/^\s*[-•] (.+)$/, '<div class="li-row"><span class="li-mark">•</span><span>$1</span></div>'));
+    } else {
+      out.push(line === "" ? '<div style="height:5px"></div>' : `<div>${line}</div>`);
+    }
+  }
+  let html = out.join("");
+  html = html.replace(/\u0000IC(\d+)\u0000/g, (_, i) => inlineCodes[Number(i)] || "");
+  html = html.replace(/\u0000CB(\d+)\u0000/g, (_, i) => codeBlocks[Number(i)] || "");
+  return html;
 }
 
 function fmtTime(iso) {
@@ -450,10 +505,18 @@ function renderState(snap) {
     btnScreen.classList.remove("lit");
   }
 
-  // Live working card + ticker
-  const curStep = state.activeTask?.currentStep || (state.paused ? "已暂停（保留上下文）" : "待机中");
-  document.getElementById("tickerText").textContent = (isRunning ? "🔵 " : state.paused ? "⏸ " : "⚡ ") + curStep;
-  renderSteps(state.activeTask?.liveSteps || []);
+  // Live working card + ticker (空闲无步骤时自动隐藏，不重复显示“待机”)
+  const curStep = state.activeTask?.currentStep || "";
+  const liveSteps = state.activeTask?.liveSteps || [];
+  const tickerBar = document.getElementById("tickerBar");
+  if (isRunning || liveSteps.length > 0) {
+    tickerBar.classList.remove("hidden");
+    document.getElementById("tickerText").textContent = (isRunning ? "🔵 " : "⚡ ") + (curStep || "处理中…");
+  } else {
+    tickerBar.classList.add("hidden");
+    document.getElementById("stepsDrawer").classList.remove("open");
+  }
+  renderSteps(liveSteps);
 
   const wc = document.getElementById("workingCard");
   if (isRunning) {
@@ -551,8 +614,8 @@ function connectSSE() {
   const q = new URLSearchParams({ sessionId: currentSessionId });
   if (TOKEN) q.set("token", TOKEN);
   sse = new EventSource(`/api/console/events?${q.toString()}`);
-  sse.onopen = () => { document.getElementById("sseDot").className = "sse-dot ok"; };
-  sse.onerror = () => { document.getElementById("sseDot").className = "sse-dot"; };
+  sse.onopen = () => {};
+  sse.onerror = () => {};
   sse.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
