@@ -82,10 +82,11 @@
   }
   .sse-dot.ok { background: var(--green); }
 
-  /* Controls */
+  /* Controls: 仅保留 2 个互斥按钮（开始/停止、黑屏/亮屏） */
   .ctrl-row {
-    display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 7px;
+    display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; margin-top: 6px;
   }
+  body.in-float .ctrl-row { margin-top: 0; }
   .btn {
     border: none; border-radius: 9px; padding: 7px 6px; font-size: 12.5px; font-weight: 600;
     color: #fff; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; gap: 3px;
@@ -199,8 +200,48 @@
   .msg details { margin-top: 6px; font-size: 11.5px; color: var(--muted); }
   .msg details summary { cursor: pointer; user-select: none; }
   .ticker.hidden { display: none; }
-  body.in-float #statusPill,
-  body.in-float #phoneBadge.ok { display: none; }
+  body.in-float .top-row { display: none; }
+  body.in-float .header { padding: 6px 9px; }
+  .reconnect-bar {
+    display: none; margin-bottom: 6px; padding: 4px 9px; border-radius: 8px;
+    background: rgba(239, 68, 68, 0.18); color: #fca5a5; font-size: 12px;
+    align-items: center; justify-content: space-between;
+  }
+  .reconnect-bar.show { display: flex; }
+  .reconnect-bar button {
+    border: none; background: #dc2626; color: #fff; border-radius: 6px;
+    padding: 2px 8px; font-size: 11.5px; cursor: pointer;
+  }
+  .msg-images {
+    display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 5px;
+  }
+  .msg-images img {
+    max-width: 170px; max-height: 170px; border-radius: 8px;
+    border: 1px solid rgba(255,255,255,0.16); object-fit: cover; display: block;
+  }
+  .img-preview-bar {
+    display: none; gap: 7px; overflow-x: auto; padding-bottom: 6px;
+  }
+  .img-preview-bar.show { display: flex; }
+  .img-thumb {
+    position: relative; width: 52px; height: 52px; flex-shrink: 0;
+  }
+  .img-thumb img {
+    width: 52px; height: 52px; object-fit: cover; border-radius: 8px;
+    border: 1px solid rgba(148,163,184,0.35); display: block;
+  }
+  .img-thumb button {
+    position: absolute; top: -5px; right: -5px; width: 18px; height: 18px;
+    border-radius: 50%; border: none; background: #dc2626; color: #fff;
+    font-size: 11px; line-height: 18px; padding: 0; cursor: pointer;
+  }
+  .icon-btn {
+    width: 36px; height: 38px; border-radius: 10px; border: 1px solid var(--border);
+    background: var(--surface2); color: #cbd5e1; font-size: 16px;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0; padding: 0;
+  }
+  .icon-btn:active { opacity: .8; transform: scale(.95); }
 
   /* Live working card */
   .working-card {
@@ -259,6 +300,10 @@
 <body>
 <div class="app">
   <div class="header">
+    <div class="reconnect-bar" id="reconnectBar">
+      <span>⚠️ 手机 ADB 未连接</span>
+      <button onclick="reconnectPhone()">点击重连</button>
+    </div>
     <div class="top-row">
       <span class="status-pill idle" id="statusPill"><span class="dot"></span><span id="statusLabel">AI 待机</span></span>
       <button type="button" class="quota-pill" id="quotaPill" onclick="onQuotaClick()">✦ 余量加载中...</button>
@@ -267,8 +312,7 @@
     <div class="quota-detail" id="quotaDetail"></div>
 
     <div class="ctrl-row">
-      <button class="btn green" id="btnStart" onclick="doStart()">▶ 开始</button>
-      <button class="btn red" id="btnStop" onclick="doStop()">⏹ 停止</button>
+      <button class="btn green" id="btnRunToggle" onclick="toggleStartStop()">▶ 开始</button>
       <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()">🌙 黑屏</button>
     </div>
 
@@ -300,7 +344,12 @@
       <span id="queueText">📥 已排队 0 条</span>
       <button onclick="clearQueue()">清空队列</button>
     </div>
+    <div class="img-preview-bar" id="imgPreviewBar"></div>
+    <input type="file" id="fileGallery" accept="image/*" multiple style="display:none" onchange="onBrowserFiles(this)" />
+    <input type="file" id="fileCamera" accept="image/*" capture="environment" style="display:none" onchange="onBrowserFiles(this)" />
     <div class="input-row">
+      <button type="button" class="icon-btn" onclick="pickGallery()" title="从相册选图">🖼</button>
+      <button type="button" class="icon-btn" onclick="pickCamera()" title="拍照发送">📷</button>
       <textarea class="composer" id="chatInput" rows="1"></textarea>
       <button class="btn blue send-btn" id="btnSend" onclick="sendChat(false)">发送</button>
     </div>
@@ -317,6 +366,7 @@ let currentSessionId = localStorage.getItem("console_session_id") || "main";
 let currentEngine = "gemini";
 let state = { status: "idle", paused: false, blackScreen: { active: false, auto: false }, sessions: [], queue: { queuedCount: 0 } };
 let renderedIds = new Set();
+let pendingImages = []; // [{ name, dataUrl }]
 let unreadWhileMinimized = 0;
 let sse = null;
 let elapsedTimer = null;
@@ -434,7 +484,17 @@ function appendMessageEl(msg) {
   div.className = `msg ${msg.role}${msg.status === "error" ? " error" : ""}`;
   div.dataset.id = msg.id;
 
-  let html = `<div>${msg.role === "system" ? esc(msg.text) : renderMarkdown(msg.text)}</div>`;
+  let html = "";
+  if (Array.isArray(msg.images) && msg.images.length > 0) {
+    const imgsHtml = msg.images.map(im => {
+      const src = im.dataUrl || (im.url ? (TOKEN ? `${im.url}?token=${encodeURIComponent(TOKEN)}` : im.url) : "");
+      return src ? `<img src="${esc(src)}" alt="图片" />` : "";
+    }).join("");
+    if (imgsHtml) html += `<div class="msg-images">${imgsHtml}</div>`;
+  }
+  if (msg.text) {
+    html += `<div>${msg.role === "system" ? esc(msg.text) : renderMarkdown(msg.text)}</div>`;
+  }
   if (Array.isArray(msg.steps) && msg.steps.length > 1) {
     html += `<details><summary>执行步骤 (${msg.steps.length})</summary>${
       msg.steps.map(st => `<div class="step-line">${esc(fmtTime(st.ts))} ${esc(st.text)}</div>`).join("")
@@ -485,9 +545,15 @@ function renderState(snap) {
     label.textContent = state.status === "paused" ? "AI 暂停" : "AI 待机";
   }
 
-  const btnStart = document.getElementById("btnStart");
-  if (btnStart) {
-    btnStart.disabled = isRunning;
+  const btnRun = document.getElementById("btnRunToggle");
+  if (btnRun) {
+    if (isRunning) {
+      btnRun.textContent = "⏹ 停止";
+      btnRun.className = "btn red";
+    } else {
+      btnRun.textContent = "▶ 开始";
+      btnRun.className = "btn green";
+    }
   }
 
   // Gemini quota
@@ -581,6 +647,7 @@ function renderSessions() {
 
 function renderPhone(phone) {
   const el = document.getElementById("phoneBadge");
+  const rbar = document.getElementById("reconnectBar");
   const connected = Boolean(phone && phone.activeSerial);
   if (el) {
     if (connected) {
@@ -591,6 +658,7 @@ function renderPhone(phone) {
       el.textContent = "未连接(点重连)";
     }
   }
+  if (rbar) rbar.classList.toggle("show", !connected && Boolean(window.AndroidFloat));
   if (window.AndroidFloat && typeof window.AndroidFloat.updatePhoneStatus === "function") {
     try { window.AndroidFloat.updatePhoneStatus(connected); } catch {}
   }
@@ -652,16 +720,97 @@ function connectSSE() {
   };
 }
 
+function renderPendingImages() {
+  const bar = document.getElementById("imgPreviewBar");
+  if (!bar) return;
+  if (pendingImages.length === 0) {
+    bar.classList.remove("show");
+    bar.innerHTML = "";
+    return;
+  }
+  bar.classList.add("show");
+  bar.innerHTML = pendingImages.map((im, idx) =>
+    `<div class="img-thumb"><img src="${im.dataUrl}" /><button type="button" onclick="removePendingImage(${idx})">×</button></div>`
+  ).join("");
+}
+
+function removePendingImage(idx) {
+  pendingImages.splice(idx, 1);
+  renderPendingImages();
+}
+
+function addPendingImage(dataUrl, name = "image.jpg") {
+  if (!dataUrl || !dataUrl.startsWith("data:image/")) return;
+  if (pendingImages.length >= 6) pendingImages.shift();
+  pendingImages.push({ name, dataUrl });
+  renderPendingImages();
+}
+
+window.__onNativeImagePicked = function(dataUrl, fileName) {
+  addPendingImage(dataUrl, fileName || "photo.jpg");
+};
+
+function pickGallery() {
+  if (window.AndroidFloat && typeof window.AndroidFloat.pickImageFromGallery === "function") {
+    try { window.AndroidFloat.pickImageFromGallery(); return; } catch {}
+  }
+  document.getElementById("fileGallery").click();
+}
+
+function pickCamera() {
+  if (window.AndroidFloat && typeof window.AndroidFloat.capturePhoto === "function") {
+    try { window.AndroidFloat.capturePhoto(); return; } catch {}
+  }
+  document.getElementById("fileCamera").click();
+}
+
+function compressFileToDataUrl(file) {
+  return new Promise((resolve) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const maxDim = 1600;
+        let w = img.width, h = img.height;
+        if (w > maxDim || h > maxDim) {
+          if (w >= h) { h = Math.round(h * maxDim / w); w = maxDim; }
+          else { w = Math.round(w * maxDim / h); h = maxDim; }
+        }
+        const c = document.createElement("canvas");
+        c.width = w; c.height = h;
+        c.getContext("2d").drawImage(img, 0, 0, w, h);
+        resolve(c.toDataURL("image/jpeg", 0.84));
+      };
+      img.onerror = () => resolve(String(reader.result || ""));
+      img.src = String(reader.result || "");
+    };
+    reader.onerror = () => resolve("");
+    reader.readAsDataURL(file);
+  });
+}
+
+async function onBrowserFiles(input) {
+  const files = Array.from(input.files || []);
+  input.value = "";
+  for (const f of files.slice(0, 6)) {
+    const url = await compressFileToDataUrl(f);
+    if (url) addPendingImage(url, f.name);
+  }
+}
+
 async function sendChat(interrupt = false) {
   const inp = document.getElementById("chatInput");
   const text = inp.value.trim();
-  if (!text) return;
+  const imgs = pendingImages.slice();
+  if (!text && imgs.length === 0) return;
   // 永不阻塞输入框：立刻清空并保持聚焦，可一句话一句话连续追加
   inp.value = "";
   inp.style.height = "auto";
+  pendingImages = [];
+  renderPendingImages();
   inp.focus();
   try {
-    const res = await api("/api/console/send", { sessionId: currentSessionId, text, interrupt });
+    const res = await api("/api/console/send", { sessionId: currentSessionId, text, images: imgs, interrupt });
     if (res.userMessage) appendMessageEl(res.userMessage);
     if (res.queue) renderQueue(res.queue);
     if (res.state) renderState(res.state);
@@ -670,14 +819,16 @@ async function sendChat(interrupt = false) {
   }
 }
 
-function sendQuick(text) {
-  document.getElementById("chatInput").value = text;
-  sendChat(false);
+async function toggleStartStop() {
+  if (state.status === "running") {
+    return doStop();
+  }
+  return doStart();
 }
 
 async function doStart() {
   const inp = document.getElementById("chatInput");
-  if (inp && inp.value.trim()) {
+  if ((inp && inp.value.trim()) || pendingImages.length > 0) {
     return sendChat(false);
   }
   try { renderState(await api("/api/console/resume", { sessionId: currentSessionId, forceContinue: true })); } catch (e) { alert(e.message); }
@@ -717,8 +868,12 @@ function renderQuota(q) {
   if (h5 !== null && h5 !== undefined) parts.push(`5h ${h5}%`);
   if (wk !== null && wk !== undefined) parts.push(`周 ${wk}%`);
   const minPct = Math.min(h5 ?? 100, wk ?? 100);
+  const shortText = parts.join(" · ");
   pill.className = `quota-pill ${minPct < 15 ? "low" : minPct < 40 ? "warn" : "ok"}`;
-  pill.textContent = `✦ ${parts.join(" · ") || "余量正常"}`;
+  pill.textContent = `✦ ${shortText || "余量正常"}`;
+  if (window.AndroidFloat && typeof window.AndroidFloat.updateQuota === "function") {
+    try { window.AndroidFloat.updateQuota(shortText, minPct); } catch {}
+  }
 
   if (detail) {
     const dParts = [];
@@ -799,6 +954,18 @@ composer.addEventListener("keydown", (e) => {
 composer.addEventListener("input", () => {
   composer.style.height = "auto";
   composer.style.height = Math.min(composer.scrollHeight, 90) + "px";
+});
+composer.addEventListener("paste", async (e) => {
+  const items = Array.from(e.clipboardData?.items || []);
+  for (const item of items) {
+    if (item.type && item.type.startsWith("image/")) {
+      const f = item.getAsFile();
+      if (f) {
+        const url = await compressFileToDataUrl(f);
+        if (url) addPendingImage(url, f.name || "paste.jpg");
+      }
+    }
+  }
 });
 
 // 初始化

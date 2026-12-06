@@ -1658,7 +1658,9 @@ function buildAgentPrompt(event, options) {
   if (event.images?.length) {
     lines.push("图片附件：");
     for (const [index, image] of event.images.entries()) {
-      lines.push(`${index + 1}. ${path.relative(config.codexWorkdir, image.path)} (${image.contentType}, ${image.bytes} bytes)`);
+      const rel = path.relative(config.codexWorkdir, image.path);
+      const displayPath = rel && !rel.startsWith("..") ? rel : image.path;
+      lines.push(`${index + 1}. ${displayPath} (${image.contentType}, ${image.bytes} bytes)`);
     }
     lines.push("");
   }
@@ -2332,7 +2334,7 @@ const consoleHub = createConsoleHub({
   consoleToken: config.consoleToken,
   maxOutputChars: config.maxOutputChars,
   storedMessages: config.storedMessages,
-  runTask: async ({ sessionId, engine, text, history, onProgress }) => {
+  runTask: async ({ sessionId, engine, text, images = [], history, onProgress }) => {
     if (readAutoBlackScreenPref() && !blackScreenState.active) {
       await ensurePhoneBlackScreen().catch(() => {});
     }
@@ -2346,7 +2348,7 @@ const consoleHub = createConsoleHub({
       messageId: `console_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
       text,
       history,
-      images: []
+      images: Array.isArray(images) ? images : []
     };
     const runners = {
       gemini: { displayName: "Gemini", run: runGemini },

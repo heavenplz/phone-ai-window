@@ -25,6 +25,7 @@ function startTestServer(hub) {
 test("console-hub coalesces rapid follow-ups, streams live progress, and supports pause/resume/stop", async () => {
   const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "console-hub-test-"));
   const seenPrompts = [];
+  const seenImages = [];
   let activeAbort = null;
   let blackScreen = { active: false, auto: false, serial: "" };
 
@@ -33,8 +34,9 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     htmlFile: path.resolve(__dirname, "..", "console-web.html"),
     consoleToken: "secret-tok-123",
     coalesceMs: 60,
-    runTask: async ({ text, onProgress }) => {
+    runTask: async ({ text, images, onProgress }) => {
       seenPrompts.push(text);
+      seenImages.push(images || []);
       onProgress({ kind: "tool", summary: "正在打开微信" });
       onProgress({ kind: "delta", textDelta: "收到：", summary: "正在生成回复…" });
       if (text.includes("LONG_TASK")) {
@@ -136,6 +138,23 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     assert.equal(bsOn.blackScreen.active, true);
     const bsOff = await (await fetch(`${baseUrl}/api/console/screen/wake`, { method: "POST", body: "{}" })).json();
     assert.equal(bsOff.blackScreen.active, false);
+
+    // 5. Image attachment upload, serving, and forwarding to runTask
+    const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO7+8r8AAAAASUVORK5CYII=";
+    const imgSend = await (await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
+      body: JSON.stringify({ sessionId: "main", text: "看下这张图", images: [{ name: "t.png", dataUrl: tinyPng }] })
+    })).json();
+    assert.equal(imgSend.ok, true);
+    assert.equal(imgSend.userMessage.images.length, 1);
+    const attUrl = imgSend.userMessage.images[0].url;
+    const attRes = await fetch(`${baseUrl}${attUrl}`, { headers: { "X-Console-Token": "secret-tok-123" } });
+    assert.equal(attRes.status, 200);
+    assert.equal(attRes.headers.get("content-type"), "image/png");
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(seenImages[seenImages.length - 1].length, 1);
+    assert.ok(fsSync.existsSync(seenImages[seenImages.length - 1][0].path));
   } finally {
     server.close();
     await fs.rm(dir, { recursive: true, force: true });

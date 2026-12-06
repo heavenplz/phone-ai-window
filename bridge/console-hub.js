@@ -61,6 +61,7 @@ function createConsoleHub(deps) {
 
   const sessionsFile = path.join(dataDir, "console-sessions.json");
   const messagesDir = path.join(dataDir, "console-messages");
+  const attachmentsDir = path.join(dataDir, "attachments");
   const sseClients = new Set();
 
   let sessions = [];
@@ -153,6 +154,7 @@ function createConsoleHub(deps) {
       text: String(entry.text || ""),
       engine: entry.engine || "",
       status: entry.status || "ok",
+      images: Array.isArray(entry.images) && entry.images.length > 0 ? entry.images : undefined,
       steps: Array.isArray(entry.steps) ? entry.steps : undefined,
       createdAt: entry.createdAt || new Date().toISOString()
     };
@@ -321,6 +323,33 @@ function createConsoleHub(deps) {
     return "";
   }
 
+  async function saveDataUrlImages(rawImages) {
+    if (!Array.isArray(rawImages) || rawImages.length === 0) return [];
+    await fs.mkdir(attachmentsDir, { recursive: true });
+    const saved = [];
+    for (const item of rawImages.slice(0, 6)) {
+      const dataUrl = typeof item === "string" ? item : String(item?.dataUrl || "");
+      const m = dataUrl.match(/^data:(image\/(?:jpeg|jpg|png|webp|gif));base64,([A-Za-z0-9+/=\s]+)$/i);
+      if (!m) continue;
+      const rawType = m[1].toLowerCase();
+      const contentType = rawType === "image/jpg" ? "image/jpeg" : rawType;
+      const ext = contentType === "image/png" ? "png" : contentType === "image/webp" ? "webp" : contentType === "image/gif" ? "gif" : "jpg";
+      const buf = Buffer.from(m[2].replace(/\s+/g, ""), "base64");
+      if (buf.length === 0 || buf.length > 12 * 1024 * 1024) continue;
+      const filename = `console_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.${ext}`;
+      const fullPath = path.join(attachmentsDir, filename);
+      await fs.writeFile(fullPath, buf, { mode: 0o600 });
+      saved.push({
+        filename,
+        path: fullPath,
+        contentType,
+        bytes: buf.length,
+        url: `/api/console/attachments/${filename}`
+      });
+    }
+    return saved;
+  }
+
   async function drainNext(preferredSessionId) {
     await ensureInit();
     if (paused || runningConsole) return;
@@ -330,9 +359,13 @@ function createConsoleHub(deps) {
     const q = getQueue(sid);
     if (q.length === 0) return;
 
-    // 合并同一会话短时间连续追加的多句话
+    // 合并同一会话短时间连续追加的多句话与图片
     const batch = q.splice(0, q.length);
-    const combinedText = batch.map((b) => b.text).join("\n");
+    const combinedText = batch.map((b) => b.text).filter(Boolean).join("\n");
+    const combinedImages = [];
+    for (const b of batch) {
+      if (Array.isArray(b.images)) combinedImages.push(...b.images);
+    }
     broadcast("queue_updated", queueSummary(sid));
 
     const sess = getSession(sid);
@@ -344,7 +377,7 @@ function createConsoleHub(deps) {
     const batchIds = new Set(batch.map((b) => b.msgId));
     const history = existingMessages
       .filter((m) => !batchIds.has(m.id) && (m.role === "user" || m.role === "assistant") && m.status !== "error")
-      .map((m) => ({ role: m.role, text: m.text }));
+      .map((m) => ({ role: m.role, text: m.text, images: m.images }));
 
     runningConsole = true;
     liveProgress = {
@@ -365,6 +398,7 @@ function createConsoleHub(deps) {
         sessionId: sid,
         engine,
         text: combinedText,
+        images: combinedImages,
         history,
         onProgress: pushLiveProgress
       });
@@ -510,95 +544,99 @@ function createConsoleHub(deps) {
     return buildStateSnapshot(sid);
   }
 
-  async function handleSend({ sessionId = "main", text = "", interrupt = false }) {
+  async function handleSend({ sessionId = "main", text = "", images = [], interrupt = false }) {
     await ensureInit();
     const sid = safeSessionId(sessionId);
     const trimmed = String(text || "").trim();
-    if (!trimmed) {
-      const err = new Error("消息不能为空");
+    const savedImages = await saveDataUrlImages(images);
+    if (!trimmed && savedImages.length === 0) {
+      const err = new Error("消息和图片不能同时为空");
       err.status = 400;
       throw err;
     }
 
-    // 快捷引擎切换
-    const engineMatch = trimmed.match(/^\/?(gemini|codex|claude|cc)$/i);
-    if (engineMatch) {
-      const target = engineMatch[1].toLowerCase() === "cc" ? "claude" : engineMatch[1].toLowerCase();
-      await switchEngine(sid, target);
-      return { ok: true, instant: true, state: buildStateSnapshot(sid) };
-    }
-
-    // 快捷恢复指令
-    if (/^(?:继续|恢复|\/resume)[!！。.\s]*$/i.test(trimmed)) {
-      const st = await handleResume(sid);
-      return { ok: true, instant: true, state: st };
-    }
-
-    // 快捷黑屏/亮屏指令
-    const screenCmd = parseInstantPhoneScreenCommand(trimmed);
-    if (screenCmd) {
-      await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
-      if (screenCmd.type === "blackscreen_on") {
-        const res = await ensurePhoneBlackScreen();
-        await appendMessage(sid, {
-          role: "system",
-          status: res.ok ? "ok" : "error",
-          text: res.ok
-            ? `🌙 已开启物理黑屏防误触模式（${res.serial}），放兜里不误触，AI 照常操控。`
-            : `开启黑屏失败：${res.error}`
-        });
-      } else if (screenCmd.type === "blackscreen_off") {
-        await stopBlackScreenAndWake();
-        await appendMessage(sid, { role: "system", status: "ok", text: "☀️ 已退出黑屏模式并点亮手机屏幕。" });
-      } else if (screenCmd.type === "blackscreen_auto") {
-        await setAutoBlackScreen(screenCmd.enabled);
-        await appendMessage(sid, {
-          role: "system",
-          status: "ok",
-          text: screenCmd.enabled ? "已开启「执行任务自动黑屏防误触」。" : "已关闭「执行任务自动黑屏防误触」。"
-        });
+    if (savedImages.length === 0) {
+      // 快捷引擎切换
+      const engineMatch = trimmed.match(/^\/?(gemini|codex|claude|cc)$/i);
+      if (engineMatch) {
+        const target = engineMatch[1].toLowerCase() === "cc" ? "claude" : engineMatch[1].toLowerCase();
+        await switchEngine(sid, target);
+        return { ok: true, instant: true, state: buildStateSnapshot(sid) };
       }
-      broadcastState(sid);
-      return { ok: true, instant: true, state: buildStateSnapshot(sid) };
-    }
 
-    // 快捷停止/暂停/重定向指令
-    const interruptCmd = parseInterruptCommand(trimmed);
-    if (interruptCmd) {
-      if (!interruptCmd.nextText) {
-        const st = interruptCmd.mode === "pause" ? await handlePause(sid) : await handleStop(sid);
+      // 快捷恢复指令
+      if (/^(?:继续|恢复|\/resume)[!！。.\s]*$/i.test(trimmed)) {
+        const st = await handleResume(sid);
         return { ok: true, instant: true, state: st };
       }
-      // "停 <新指令>"：立即中止并按新指令执行
-      const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
-      paused = false;
-      pausedSessionId = "";
-      abortActiveTask({ mode: "redirect", reason: "用户发来新指令纠偏", source: "console" });
-      const q = getQueue(sid);
-      q.length = 0;
-      q.push({ msgId: userMsg.id, text: interruptCmd.nextText, createdAt: userMsg.createdAt });
-      broadcast("queue_updated", queueSummary(sid));
-      broadcastState(sid);
-      scheduleDrain(sid, 120);
-      return { ok: true, queued: true, redirected: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
+
+      // 快捷黑屏/亮屏指令
+      const screenCmd = parseInstantPhoneScreenCommand(trimmed);
+      if (screenCmd) {
+        await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
+        if (screenCmd.type === "blackscreen_on") {
+          const res = await ensurePhoneBlackScreen();
+          await appendMessage(sid, {
+            role: "system",
+            status: res.ok ? "ok" : "error",
+            text: res.ok
+              ? `🌙 已开启物理黑屏防误触模式（${res.serial}），放兜里不误触，AI 照常操控。`
+              : `开启黑屏失败：${res.error}`
+          });
+        } else if (screenCmd.type === "blackscreen_off") {
+          await stopBlackScreenAndWake();
+          await appendMessage(sid, { role: "system", status: "ok", text: "☀️ 已退出黑屏模式并点亮手机屏幕。" });
+        } else if (screenCmd.type === "blackscreen_auto") {
+          await setAutoBlackScreen(screenCmd.enabled);
+          await appendMessage(sid, {
+            role: "system",
+            status: "ok",
+            text: screenCmd.enabled ? "已开启「执行任务自动黑屏防误触」。" : "已关闭「执行任务自动黑屏防误触」。"
+          });
+        }
+        broadcastState(sid);
+        return { ok: true, instant: true, state: buildStateSnapshot(sid) };
+      }
+
+      // 快捷停止/暂停/重定向指令
+      const interruptCmd = parseInterruptCommand(trimmed);
+      if (interruptCmd) {
+        if (!interruptCmd.nextText) {
+          const st = interruptCmd.mode === "pause" ? await handlePause(sid) : await handleStop(sid);
+          return { ok: true, instant: true, state: st };
+        }
+        // "停 <新指令>"：立即中止并按新指令执行
+        const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
+        paused = false;
+        pausedSessionId = "";
+        abortActiveTask({ mode: "redirect", reason: "用户发来新指令纠偏", source: "console" });
+        const q = getQueue(sid);
+        q.length = 0;
+        q.push({ msgId: userMsg.id, text: interruptCmd.nextText, images: [], createdAt: userMsg.createdAt });
+        broadcast("queue_updated", queueSummary(sid));
+        broadcastState(sid);
+        scheduleDrain(sid, 120);
+        return { ok: true, queued: true, redirected: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
+      }
     }
 
-    // 普通对话消息（支持一句话一句话连续追加）
-    const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
+    // 普通对话消息（支持图文与连续追加）
+    const msgImages = savedImages.map(({ filename, url, contentType, bytes }) => ({ filename, url, contentType, bytes }));
+    const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed, images: msgImages });
     const q = getQueue(sid);
 
     if (interrupt) {
       paused = false;
       pausedSessionId = "";
       abortActiveTask({ mode: "redirect", reason: "用户插话纠偏", source: "console" });
-      q.push({ msgId: userMsg.id, text: trimmed, createdAt: userMsg.createdAt });
+      q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, createdAt: userMsg.createdAt });
       broadcast("queue_updated", queueSummary(sid));
       broadcastState(sid);
       scheduleDrain(sid, 120);
       return { ok: true, queued: true, redirected: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
     }
 
-    q.push({ msgId: userMsg.id, text: trimmed, createdAt: userMsg.createdAt });
+    q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, createdAt: userMsg.createdAt });
     broadcast("queue_updated", queueSummary(sid));
     if (!paused && !runningConsole) {
       scheduleDrain(sid, coalesceMs);
@@ -703,7 +741,7 @@ function createConsoleHub(deps) {
       let total = 0;
       req.on("data", (c) => {
         total += c.length;
-        if (total > 2 * 1024 * 1024) {
+        if (total > 20 * 1024 * 1024) {
           reject(Object.assign(new Error("request too large"), { status: 413 }));
           req.destroy();
           return;
@@ -825,11 +863,32 @@ function createConsoleHub(deps) {
       return true;
     }
 
+    const attMatch = pathname.match(/^\/api\/console\/attachments\/([a-zA-Z0-9._-]+)$/);
+    if (req.method === "GET" && attMatch) {
+      const fname = attMatch[1];
+      const fpath = path.join(attachmentsDir, fname);
+      try {
+        const buf = await fs.readFile(fpath);
+        const ext = path.extname(fname).toLowerCase();
+        const ct = ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : ext === ".gif" ? "image/gif" : "image/jpeg";
+        res.writeHead(200, {
+          "Content-Type": ct,
+          "Content-Length": buf.length,
+          "Cache-Control": "private, max-age=86400"
+        });
+        res.end(buf);
+      } catch {
+        sendJson(res, 404, { error: "attachment not found" });
+      }
+      return true;
+    }
+
     if (req.method === "POST" && pathname === "/api/console/send") {
       const body = await readJsonBody(req);
       const result = await handleSend({
         sessionId: body.sessionId || "main",
         text: body.text || "",
+        images: Array.isArray(body.images) ? body.images : [],
         interrupt: Boolean(body.interrupt)
       });
       sendJson(res, 200, result);

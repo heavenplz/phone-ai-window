@@ -44,6 +44,7 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -55,6 +56,7 @@ public class FloatingWindowService extends Service {
 
     private static final String CHANNEL_ID = "phone_ai_window_channel";
     private static final int NOTIF_ID = 4370;
+    private static volatile FloatingWindowService activeInstance;
 
     private WindowManager windowManager;
     private Handler mainHandler;
@@ -84,6 +86,7 @@ public class FloatingWindowService extends Service {
     private int currentUnread = 0;
     private boolean currentBlackScreen = false;
     private boolean currentPhoneConnected = true;
+    private String currentQuotaShort = "";
     private String latestFinishedAt = "";
     private String seenFinishedAt = "";
     private String lastNotifText = "";
@@ -97,6 +100,7 @@ public class FloatingWindowService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        activeInstance = this;
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         mainHandler = new Handler(Looper.getMainLooper());
         refreshScreenSize();
@@ -142,6 +146,7 @@ public class FloatingWindowService extends Service {
     @Override
     public void onDestroy() {
         super.onDestroy();
+        if (activeInstance == this) activeInstance = null;
         if (statusPoller != null) {
             try { statusPoller.shutdownNow(); } catch (Throwable ignored) {}
             statusPoller = null;
@@ -292,22 +297,22 @@ public class FloatingWindowService extends Service {
         titleBar.setOrientation(LinearLayout.HORIZONTAL);
         titleBar.setGravity(Gravity.CENTER_VERTICAL);
         titleBar.setBackgroundColor(Color.parseColor("#162036"));
-        titleBar.setPadding(dp(12), dp(6), dp(8), dp(6));
+        titleBar.setPadding(dp(10), dp(5), dp(6), dp(5));
         expandedContainer.addView(titleBar, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
         ));
 
         headerDot = new TextView(this);
         headerDot.setText("●");
         headerDot.setTextColor(Color.parseColor("#10B981"));
-        headerDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        headerDot.setPadding(0, 0, dp(6), 0);
+        headerDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        headerDot.setPadding(0, 0, dp(5), 0);
         titleBar.addView(headerDot);
 
         headerTitle = new TextView(this);
-        headerTitle.setText("AI 控制窗 · 拖动标题栏可移动");
+        headerTitle.setText("已连接");
         headerTitle.setTextColor(Color.parseColor("#F1F5F9"));
-        headerTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        headerTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         headerTitle.setTypeface(Typeface.DEFAULT_BOLD);
         headerTitle.setSingleLine(true);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -422,16 +427,16 @@ public class FloatingWindowService extends Service {
         tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
         tv.setTypeface(Typeface.DEFAULT_BOLD);
         tv.setGravity(Gravity.CENTER);
-        tv.setBackground(roundedBg(Color.parseColor(bgHex), 8, 0, 0));
-        tv.setPadding(dp(8), dp(4), dp(8), dp(4));
+        tv.setBackground(roundedBg(Color.parseColor(bgHex), 7, 0, 0));
+        tv.setPadding(dp(6), dp(3), dp(6), dp(3));
         return tv;
     }
 
     private LinearLayout.LayoutParams barBtnLp() {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(26)
         );
-        lp.leftMargin = dp(5);
+        lp.leftMargin = dp(4);
         return lp;
     }
 
@@ -658,17 +663,17 @@ public class FloatingWindowService extends Service {
             titleSuffix = "已完成";
         }
 
-        String titleText = currentPhoneConnected ? "AI · 已连接" : "AI · 未连接";
+        String quotaSuffix = currentQuotaShort.isEmpty() ? "" : (" · " + currentQuotaShort);
+        String titleText = (currentPhoneConnected ? "已连接" : "未连接") + quotaSuffix;
         if (!currentPhoneConnected && !"running".equals(currentStatus)) {
             dotColor = Color.parseColor("#F87171");
         }
         if (currentBlackScreen) {
-            titleText = "AI · 黑屏中";
+            titleText = "黑屏中" + quotaSuffix;
         } else if ("running".equals(currentStatus)) {
-            String shortStep = currentShortLabel.length() > 10 ? currentShortLabel.substring(0, 10) + "…" : currentShortLabel;
-            titleText = shortStep.isEmpty() ? "AI · 运行中" : ("AI · " + shortStep);
+            titleText = "运行中" + quotaSuffix;
         } else if ("paused".equals(currentStatus)) {
-            titleText = "AI · 已暂停";
+            titleText = "已暂停" + quotaSuffix;
         }
 
         if (headerDot != null) headerDot.setTextColor(dotColor);
@@ -814,6 +819,52 @@ public class FloatingWindowService extends Service {
                 }
             });
         }
+
+        @JavascriptInterface
+        public void updateQuota(String quotaShort, int minPct) {
+            mainHandler.post(() -> {
+                String clean = quotaShort == null ? "" : quotaShort.replace(" · ", " ").trim();
+                if (!clean.equals(currentQuotaShort)) {
+                    currentQuotaShort = clean;
+                    refreshVisualBadges();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void pickImageFromGallery() {
+            mainHandler.post(() -> launchImagePicker(ImagePickerActivity.MODE_GALLERY));
+        }
+
+        @JavascriptInterface
+        public void capturePhoto() {
+            mainHandler.post(() -> launchImagePicker(ImagePickerActivity.MODE_CAMERA));
+        }
+    }
+
+    private void launchImagePicker(String mode) {
+        minimizeWindow();
+        Intent i = new Intent(this, ImagePickerActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        i.putExtra(ImagePickerActivity.EXTRA_MODE, mode);
+        startActivity(i);
+    }
+
+    public static void deliverPickedImages(List<String> dataUrls) {
+        FloatingWindowService svc = activeInstance;
+        if (svc == null) return;
+        svc.mainHandler.post(() -> {
+            svc.restoreWindow();
+            if (dataUrls != null && !dataUrls.isEmpty() && svc.webView != null) {
+                for (int i = 0; i < dataUrls.size(); i++) {
+                    String url = dataUrls.get(i);
+                    if (url == null || url.isEmpty()) continue;
+                    String js = "window.__onNativeImagePicked && window.__onNativeImagePicked("
+                        + JSONObject.quote(url) + ", \"photo_" + (i + 1) + ".jpg\")";
+                    svc.webView.evaluateJavascript(js, null);
+                }
+            }
+        });
     }
 
     private class OverlayWebChromeClient extends WebChromeClient {
