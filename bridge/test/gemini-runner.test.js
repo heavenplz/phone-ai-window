@@ -3,7 +3,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { runGeminiPrompt, parseGeminiUsageOutput } = require("../gemini-runner");
+const { runGeminiPrompt, createGeminiWorkerPool, parseGeminiUsageOutput } = require("../gemini-runner");
 
 async function fakeCli(t, body) {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "feishu-agy-test-"));
@@ -94,4 +94,48 @@ test("parseGeminiUsageOutput extracts 5-hour and weekly remaining quota", () => 
   assert.equal(parsed.fiveHourResetAt, "2026-12-06T12:47:06Z");
   assert.equal(parsed.weeklyRemaining, 89);
   assert.equal(parsed.weeklyResetAt, "2026-12-13T02:47:06Z");
+});
+
+test("createGeminiWorkerPool prewarms, reuses one agy process across turns, and resets cleanly", async (t) => {
+  const options = await fakeCli(t, `
+    const fs = require("node:fs");
+    const rl = require("node:readline").createInterface({ input: process.stdin });
+    fs.appendFileSync("spawns.log", process.pid + "\\n");
+    let turn = 0;
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      turn += 1;
+      console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: "T" + turn + ":" + msg.message.content } }));
+    });
+  `);
+  const pool = createGeminiWorkerPool({
+    bin: options.bin,
+    cwd: options.cwd,
+    model: "gemini-4-hydrogen-medium",
+    idleTtlMs: 30000,
+    prewarmStandby: true
+  });
+  t.after(() => pool.disposeAll());
+
+  assert.equal(pool.prewarm(), true);
+  await new Promise((r) => setTimeout(r, 80));
+
+  const r1 = await pool.runTurn({ sessionKey: "console:main", prompt: "FULL_1", warmPrompt: "WARM_1", timeoutMs: 5000 });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.output, "T1:FULL_1");
+  assert.equal(r1.reusedStandby, true);
+
+  const r2 = await pool.runTurn({ sessionKey: "console:main", prompt: "FULL_2", warmPrompt: "WARM_2", timeoutMs: 5000 });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.output, "T2:WARM_2");
+  assert.equal(r2.reusedSession, true);
+
+  const spawns = (await fs.readFile(path.join(options.cwd, "spawns.log"), "utf8")).trim().split(/\r?\n/);
+  assert.equal(spawns.length, 1);
+
+  pool.resetSession("console:main");
+  const r3 = await pool.runTurn({ sessionKey: "console:main", prompt: "FULL_3", warmPrompt: "WARM_3", timeoutMs: 5000 });
+  assert.equal(r3.ok, true);
+  assert.equal(r3.output, "T1:FULL_3");
 });

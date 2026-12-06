@@ -1,5 +1,7 @@
 package com.quanquan.phoneaiwindow;
 
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.annotation.SuppressLint;
 import android.app.AlertDialog;
 import android.app.Notification;
@@ -68,10 +70,11 @@ public class FloatingWindowService extends Service {
     private TextView btnSizeToggle;
     private WebView webView;
 
-    private LinearLayout bubbleContainer;
+    private FrameLayout bubbleContainer;
     private WindowManager.LayoutParams bubbleParams;
-    private TextView bubbleDot;
-    private TextView bubbleLabel;
+    private View bubbleHalo;
+    private View bubbleCore;
+    private ObjectAnimator bubblePulseAnimator;
 
     private boolean isMinimized = false;
     private boolean isCompactHeight = false;
@@ -147,6 +150,7 @@ public class FloatingWindowService extends Service {
     public void onDestroy() {
         super.onDestroy();
         if (activeInstance == this) activeInstance = null;
+        stopBubblePulse();
         if (statusPoller != null) {
             try { statusPoller.shutdownNow(); } catch (Throwable ignored) {}
             statusPoller = null;
@@ -440,40 +444,72 @@ public class FloatingWindowService extends Service {
         return lp;
     }
 
+    private GradientDrawable ovalBg(int color, int strokeColor, int strokePx) {
+        GradientDrawable d = new GradientDrawable();
+        d.setShape(GradientDrawable.OVAL);
+        d.setColor(color);
+        if (strokeColor != 0 && strokePx > 0) {
+            d.setStroke(strokePx, strokeColor);
+        }
+        return d;
+    }
+
+    private void updateBubblePulse(boolean shouldPulse) {
+        if (shouldPulse && isMinimized && bubbleCore != null) {
+            if (bubblePulseAnimator == null) {
+                bubblePulseAnimator = ObjectAnimator.ofFloat(bubbleCore, "alpha", 1.0f, 0.28f);
+                bubblePulseAnimator.setDuration(680);
+                bubblePulseAnimator.setRepeatMode(ValueAnimator.REVERSE);
+                bubblePulseAnimator.setRepeatCount(ValueAnimator.INFINITE);
+                bubblePulseAnimator.start();
+            } else if (!bubblePulseAnimator.isRunning()) {
+                bubblePulseAnimator.start();
+            }
+        } else {
+            stopBubblePulse();
+        }
+    }
+
+    private void stopBubblePulse() {
+        if (bubblePulseAnimator != null) {
+            try { bubblePulseAnimator.cancel(); } catch (Throwable ignored) {}
+            bubblePulseAnimator = null;
+        }
+        if (bubbleCore != null) {
+            bubbleCore.setAlpha(1.0f);
+        }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private void initFloatingBubble() {
-        bubbleContainer = new LinearLayout(this);
-        bubbleContainer.setOrientation(LinearLayout.HORIZONTAL);
-        bubbleContainer.setGravity(Gravity.CENTER_VERTICAL);
-        bubbleContainer.setPadding(dp(11), dp(8), dp(12), dp(8));
-        bubbleContainer.setBackground(roundedBg(Color.parseColor("#E6131B2E"), 24, Color.parseColor("#3B82F6"), 2));
-        bubbleContainer.setElevation(dp(10));
+        int hitSize = dp(38);
+        int haloSize = dp(24);
+        int coreSize = dp(13);
 
-        bubbleDot = new TextView(this);
-        bubbleDot.setText("●");
-        bubbleDot.setTextColor(Color.parseColor("#10B981"));
-        bubbleDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-        bubbleDot.setPadding(0, 0, dp(5), 0);
-        bubbleContainer.addView(bubbleDot);
+        bubbleContainer = new FrameLayout(this);
 
-        bubbleLabel = new TextView(this);
-        bubbleLabel.setText("AI 待机");
-        bubbleLabel.setTextColor(Color.WHITE);
-        bubbleLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-        bubbleLabel.setTypeface(Typeface.DEFAULT_BOLD);
-        bubbleLabel.setSingleLine(true);
-        bubbleContainer.addView(bubbleLabel);
+        bubbleHalo = new View(this);
+        bubbleHalo.setBackground(ovalBg(Color.parseColor("#CC0B101B"), Color.parseColor("#475569"), dp(2)));
+        bubbleHalo.setElevation(dp(8));
+        FrameLayout.LayoutParams haloLp = new FrameLayout.LayoutParams(haloSize, haloSize, Gravity.CENTER);
+        bubbleContainer.addView(bubbleHalo, haloLp);
+
+        bubbleCore = new View(this);
+        bubbleCore.setBackground(ovalBg(Color.parseColor("#94A3B8"), 0, 0));
+        bubbleCore.setElevation(dp(9));
+        FrameLayout.LayoutParams coreLp = new FrameLayout.LayoutParams(coreSize, coreSize, Gravity.CENTER);
+        bubbleContainer.addView(bubbleCore, coreLp);
 
         bubbleParams = new WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
+            hitSize,
+            hitSize,
             overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
             PixelFormat.TRANSLUCENT
         );
         bubbleParams.gravity = Gravity.TOP | Gravity.START;
-        bubbleParams.x = screenW - dp(104);
+        bubbleParams.x = screenW - hitSize - dp(4);
         bubbleParams.y = (int) (screenH * 0.38f);
 
         bubbleContainer.setOnTouchListener(new View.OnTouchListener() {
@@ -494,8 +530,8 @@ public class FloatingWindowService extends Service {
                     case MotionEvent.ACTION_MOVE:
                         float dx = e.getRawX() - downX;
                         float dy = e.getRawY() - downY;
-                        if (Math.hypot(dx, dy) > dp(8)) moved = true;
-                        bubbleParams.x = Math.max(0, Math.min(screenW - v.getWidth(), initX + (int) dx));
+                        if (Math.hypot(dx, dy) > dp(6)) moved = true;
+                        bubbleParams.x = Math.max(0, Math.min(screenW - hitSize, initX + (int) dx));
                         bubbleParams.y = Math.max(dp(36), Math.min(screenH - dp(96), initY + (int) dy));
                         windowManager.updateViewLayout(bubbleContainer, bubbleParams);
                         return true;
@@ -504,10 +540,10 @@ public class FloatingWindowService extends Service {
                             restoreWindow();
                         } else {
                             // 自动吸附到较近的左/右屏幕边缘
-                            int center = bubbleParams.x + v.getWidth() / 2;
+                            int center = bubbleParams.x + hitSize / 2;
                             bubbleParams.x = (center < screenW / 2)
-                                ? dp(6)
-                                : Math.max(dp(6), screenW - v.getWidth() - dp(6));
+                                ? dp(4)
+                                : Math.max(dp(4), screenW - hitSize - dp(4));
                             windowManager.updateViewLayout(bubbleContainer, bubbleParams);
                         }
                         return true;
@@ -628,81 +664,80 @@ public class FloatingWindowService extends Service {
     }
 
     private void refreshVisualBadges() {
-        int dotColor = Color.parseColor("#10B981");
-        int borderColor = Color.parseColor("#3B82F6");
-        int bubbleBg = Color.parseColor("#EB131B2E");
-        String dotChar = "●";
-        String pillText = "AI 待机";
+        int headerDotColor = Color.parseColor("#10B981");
+        int bubbleCoreColor = Color.parseColor("#94A3B8");
+        int bubbleRingColor = Color.parseColor("#475569");
+        int bubbleHaloFill = Color.parseColor("#C80B101B");
+        boolean shouldPulse = false;
+        String statusLabel = "AI 待机";
         String titleSuffix = "待机";
 
+        boolean isRunning = "running".equals(currentStatus);
+        boolean isPaused = "paused".equals(currentStatus);
         boolean hasCompletedUnread = isMinimized && (
             currentUnread > 0 || (!latestFinishedAt.isEmpty() && !latestFinishedAt.equals(seenFinishedAt))
         );
 
         if (currentBlackScreen) {
-            dotColor = Color.parseColor("#A78BFA");
-            borderColor = Color.parseColor("#8B5CF6");
-            pillText = "AI 黑屏";
+            headerDotColor = Color.parseColor("#A78BFA");
+            bubbleCoreColor = Color.parseColor("#A78BFA");
+            bubbleRingColor = Color.parseColor("#7C3AED");
+            shouldPulse = isRunning;
+            statusLabel = "AI 黑屏中";
             titleSuffix = "黑屏运行中";
-        } else if ("running".equals(currentStatus)) {
-            dotColor = Color.parseColor("#60A5FA");
-            borderColor = Color.parseColor("#2563EB");
-            pillText = "AI 运行中";
+        } else if (isRunning) {
+            headerDotColor = Color.parseColor("#60A5FA");
+            bubbleCoreColor = Color.parseColor("#3B82F6");
+            bubbleRingColor = Color.parseColor("#60A5FA");
+            bubbleHaloFill = Color.parseColor("#D80F172A");
+            shouldPulse = true;
+            statusLabel = "AI 运行中";
             titleSuffix = currentShortLabel.isEmpty() ? "运行中" : currentShortLabel;
-        } else if ("paused".equals(currentStatus)) {
-            dotColor = Color.parseColor("#FBBF24");
-            borderColor = Color.parseColor("#D97706");
-            pillText = "AI 暂停";
+        } else if (isPaused) {
+            headerDotColor = Color.parseColor("#FBBF24");
+            bubbleCoreColor = Color.parseColor("#FBBF24");
+            bubbleRingColor = Color.parseColor("#D97706");
+            statusLabel = "AI 已暂停";
             titleSuffix = "已暂停";
+        } else if (!currentPhoneConnected) {
+            headerDotColor = Color.parseColor("#F87171");
+            bubbleCoreColor = Color.parseColor("#EF4444");
+            bubbleRingColor = Color.parseColor("#FCA5A5");
+            statusLabel = "手机未连接";
+            titleSuffix = "未连接";
         } else if (hasCompletedUnread) {
-            dotColor = Color.parseColor("#6EE7B7");
-            borderColor = Color.parseColor("#10B981");
-            bubbleBg = Color.parseColor("#EB064E3B");
-            dotChar = "✓";
-            pillText = "AI 已完成";
+            headerDotColor = Color.parseColor("#34D399");
+            bubbleCoreColor = Color.parseColor("#10B981");
+            bubbleRingColor = Color.parseColor("#6EE7B7");
+            bubbleHaloFill = Color.parseColor("#D8064E3B");
+            statusLabel = "AI 已完成";
             titleSuffix = "已完成";
         }
 
         String quotaSuffix = currentQuotaShort.isEmpty() ? "" : (" · " + currentQuotaShort);
         String titleText = (currentPhoneConnected ? "已连接" : "未连接") + quotaSuffix;
-        if (!currentPhoneConnected && !"running".equals(currentStatus)) {
-            dotColor = Color.parseColor("#F87171");
-        }
         if (currentBlackScreen) {
             titleText = "黑屏中" + quotaSuffix;
-        } else if ("running".equals(currentStatus)) {
+        } else if (isRunning) {
             titleText = "运行中" + quotaSuffix;
-        } else if ("paused".equals(currentStatus)) {
+        } else if (isPaused) {
             titleText = "已暂停" + quotaSuffix;
         }
 
-        if (headerDot != null) headerDot.setTextColor(dotColor);
+        if (headerDot != null) headerDot.setTextColor(headerDotColor);
         if (headerTitle != null) {
             headerTitle.setText(titleText);
         }
-        if (bubbleDot != null) {
-            bubbleDot.setText(dotChar);
-            bubbleDot.setTextColor(dotColor);
+        if (bubbleHalo != null) {
+            bubbleHalo.setBackground(ovalBg(bubbleHaloFill, bubbleRingColor, dp(2)));
         }
-        if (bubbleLabel != null) bubbleLabel.setText(pillText);
-        if (bubbleContainer != null) {
-            bubbleContainer.setBackground(roundedBg(bubbleBg, 24, borderColor, 2));
-            if (isMinimized && bubbleContainer.getVisibility() == View.VISIBLE) {
-                bubbleContainer.post(() -> {
-                    if (bubbleContainer == null || bubbleParams == null || !isMinimized) return;
-                    try {
-                        int bw = bubbleContainer.getWidth();
-                        if (bw > 0 && bubbleParams.x + bw / 2 >= screenW / 2) {
-                            bubbleParams.x = Math.max(dp(6), screenW - bw - dp(6));
-                        }
-                        windowManager.updateViewLayout(bubbleContainer, bubbleParams);
-                    } catch (Throwable ignored) {}
-                });
-            }
+        if (bubbleCore != null) {
+            bubbleCore.setBackground(ovalBg(bubbleCoreColor, 0, 0));
         }
+        updateBubblePulse(shouldPulse);
 
         String notifText = isMinimized
-            ? (pillText + " · 点击恢复窗口")
+            ? (statusLabel + " · 点击圆点恢复窗口")
             : (titleSuffix + " · 窗口已展开");
         if (!notifText.equals(lastNotifText)) {
             lastNotifText = notifText;

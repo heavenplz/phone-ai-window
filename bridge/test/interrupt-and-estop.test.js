@@ -76,15 +76,15 @@ test("phone-estop parses hardware key bursts and prefers wireless ADB device", (
   assert.equal(hit.key, "KEY_VOLUMEDOWN");
   assert.equal(hit.count, 3);
 
-  const devices = parseAdbDevices("List of devices attached\nZY22J4TSWV\tdevice\n192.168.2.53:5555\tdevice\n");
-  assert.deepEqual(devices, ["ZY22J4TSWV", "192.168.2.53:5555"]);
+  const devices = parseAdbDevices("List of devices attached\nTESTSERIAL1\tdevice\n192.168.2.53:5555\tdevice\n");
+  assert.deepEqual(devices, ["TESTSERIAL1", "192.168.2.53:5555"]);
   assert.equal(pickAdbSerial(devices), "192.168.2.53:5555");
-  assert.equal(pickAdbSerial(devices, "ZY22J4TSWV"), "ZY22J4TSWV");
+  assert.equal(pickAdbSerial(devices, "TESTSERIAL1"), "TESTSERIAL1");
 
   const mdns = parseMdnsEndpoints([
     "List of discovered mdns services",
-    "adb-ZY22J4TSWV\t_adb._tcp\t192.168.2.53:5555",
-    "adb-ZY22J4TSWV-abc\t_adb-tls-connect._tcp\t192.168.2.53:41235"
+    "adb-TESTSERIAL1\t_adb._tcp\t192.168.2.53:5555",
+    "adb-TESTSERIAL1-abc\t_adb-tls-connect._tcp\t192.168.2.53:41235"
   ].join("\n"));
   assert.deepEqual(mdns, [
     { service: "_adb-tls-connect._tcp", address: "192.168.2.53:41235" },
@@ -149,7 +149,7 @@ if (args[0] === "devices") {
 }
 if (args[0] === "mdns" && args[1] === "services") {
   console.log("List of discovered mdns services");
-  console.log("adb-ZY22J4TSWV-abc\\t_adb-tls-connect._tcp\\t192.168.2.53:41235");
+  console.log("adb-TESTSERIAL1-abc\\t_adb-tls-connect._tcp\\t192.168.2.53:41235");
   process.exit(0);
 }
 if (args[0] === "connect") {

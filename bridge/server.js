@@ -7,7 +7,7 @@ const crypto = require("crypto");
 const { spawn } = require("child_process");
 const Lark = require("@larksuiteoapi/node-sdk");
 const { trimHistoryForPrompt: boundedHistory, codexExecutionResult } = require("./bridge-runtime");
-const { runGeminiPrompt, fetchGeminiQuota } = require("./gemini-runner");
+const { runGeminiPrompt, createGeminiWorkerPool, fetchGeminiQuota } = require("./gemini-runner");
 const { createConsoleHub } = require("./console-hub");
 const {
   startPhoneEmergencyStop,
@@ -57,6 +57,9 @@ const config = {
   geminiBin: process.env.GEMINI_CLI_BIN || path.join(os.homedir(), ".local", "bin", "agy"),
   geminiTimeoutMs: parseTimeoutMs(process.env.GEMINI_CLI_TIMEOUT_MS || process.env.GEMINI_TIMEOUT_MS, codexTimeoutMs),
   geminiHttpsProxy: process.env.GEMINI_CLI_HTTPS_PROXY || "",
+  geminiModel: process.env.GEMINI_CLI_MODEL !== undefined ? process.env.GEMINI_CLI_MODEL : "gemini-4-hydrogen-medium",
+  geminiEffort: process.env.GEMINI_CLI_EFFORT || "",
+  geminiWarmPool: parseBool(process.env.GEMINI_WARM_POOL ?? "1"),
   claudePrefix: process.env.CLAUDE_CODE_PREFIX || "CC",
   claudeBin: process.env.CLAUDE_CODE_BIN || DEFAULT_CLAUDE_BIN,
   claudeWorkdir: process.env.CLAUDE_CODE_WORKDIR || process.env.CODEX_WORKDIR || DEFAULT_WORKDIR,
@@ -127,6 +130,12 @@ async function main() {
 
   startHealthServer();
   startPhoneReverseTunnelLoop();
+  if (config.geminiWarmPool && config.eventMode !== "webhook") {
+    const warmTimer = setTimeout(() => {
+      geminiPool.prewarm();
+    }, 1200);
+    warmTimer.unref();
+  }
 
   if (config.eventMode === "websocket" || config.eventMode === "both") {
     startWebSocketEventClient();
@@ -343,6 +352,7 @@ async function route(req, res) {
         geminiMs: config.geminiTimeoutMs,
         claudeMs: config.claudeTimeoutMs
       },
+      gemini: geminiPool.getStats(),
       phoneEstopEnabled: config.phoneEstopEnabled,
       phoneBlackScreen: getBlackScreenStatus(),
       appIdHash: hashShort(config.appId),
@@ -808,7 +818,7 @@ async function handleMessageEvent(event) {
     if (readAutoBlackScreenPref() && !blackScreenState.active) {
       await ensurePhoneBlackScreen().catch(() => {});
     }
-    const savedIme = await capturePhoneIme({
+    const savedImePromise = capturePhoneIme({
       adbBin: config.phoneEstopAdbBin,
       preferredSerial: config.phoneEstopSerial
     }).catch(() => ({ serial: "", ime: "" }));
@@ -847,6 +857,7 @@ async function handleMessageEvent(event) {
     } finally {
       estop.stop();
       if (activeTask === task) activeTask = null;
+      const savedIme = await savedImePromise;
       await restorePhoneIme({
         adbBin: config.phoneEstopAdbBin,
         serial: savedIme.serial,
@@ -1623,16 +1634,46 @@ async function runClaudeCode(event, runOptions = {}) {
   };
 }
 
+const FAST_PHONE_HELPER = path.join(__dirname, "scripts", "fast-phone.py");
+
 async function runGemini(event, runOptions = {}) {
   const prompt = buildAgentPrompt(event, { agentName: "Gemini", imagesAreCliAttachments: false });
+  if (event.channel === "console" && config.geminiWarmPool) {
+    const warmPrompt = buildWarmConsoleFollowUp(event);
+    return geminiPool.runTurn({
+      sessionKey: event.chatId || "console:main",
+      prompt,
+      warmPrompt,
+      timeoutMs: config.geminiTimeoutMs,
+      signal: runOptions.signal,
+      onProgress: runOptions.onProgress
+    });
+  }
   return runGeminiPrompt(prompt, {
     bin: config.geminiBin,
     cwd: config.codexWorkdir,
     timeoutMs: config.geminiTimeoutMs,
     httpsProxy: config.geminiHttpsProxy,
+    model: config.geminiModel,
+    effort: config.geminiEffort,
     signal: runOptions.signal,
     onProgress: runOptions.onProgress
   });
+}
+
+function buildWarmConsoleFollowUp(event) {
+  const lines = [];
+  if (event.images?.length) {
+    lines.push("本轮附带图片（已保存到本机）：");
+    for (const [index, image] of event.images.entries()) {
+      const rel = path.relative(config.codexWorkdir, image.path);
+      const displayPath = rel && !rel.startsWith("..") ? rel : image.path;
+      lines.push(`${index + 1}. ${displayPath} (${image.contentType}, ${image.bytes} bytes)`);
+    }
+    lines.push("");
+  }
+  lines.push(event.text || "[用户只发送了图片]");
+  return lines.join("\n");
 }
 
 function buildAgentPrompt(event, options) {
@@ -1642,15 +1683,24 @@ function buildAgentPrompt(event, options) {
     ? `如果消息附带图片，请结合图片内容回答；图片也已作为 ${agentName} 图片附件传入。`
     : "如果消息附带图片，请结合图片内容回答；图片已下载到本机，路径在提示中列出。";
 
-  const lines = [
-    isConsole
-      ? "你正在通过手机悬浮控制窗收到用户请求。请直接处理用户请求（需要操作手机时可直接通过 ADB 操控手机任意 App，如微信、闲鱼等；如果切换了 ADB 输入法，输入完成后必须立即切回微信输入法或原输入法），并用中文简洁回复。"
-      : "你正在通过飞书收到用户请求。请直接处理用户请求，并用中文回复。",
-    imageInstruction,
-    "如果你修改了文件，请说明文件路径和验证结果。",
-    "不要要求用户复制或保存文件，因为用户与本机共享同一个工作区。",
-    ""
-  ];
+  const lines = isConsole
+    ? [
+        "你正在通过手机悬浮控制窗收到用户请求。直接、快速完成任务并用中文精简回复（关键结论、名称、价格、状态请用 **粗体** 标出）。",
+        `高速手机操控规范（必须遵守以提速）：优先使用内置脚本 python3 "${FAST_PHONE_HELPER}"（自动选最快 USB 设备，输入中文后自动切回微信输入法/原输入法）：`,
+        `- 单次批量执行：用 do 把连续动作合并在一次命令里完成，例如：python3 "${FAST_PHONE_HELPER}" do "tap 480 2160" "sleep 0.3" "type 好的" "tap 960 2160" "sleep 0.6" "ui"（支持 tap/swipe/key/sleep/open/type/find-tap/ui/shot），严禁每点一下就单独跑一轮思考。`,
+        `- 快速看屏：优先用 ui 查看坐标和文字；仅在必须看图片/商品/非文字界面时用 shot /tmp/s.jpg（已自动压缩 540px 小图，禁止直接用全尺寸 screencap -p PNG 拖慢速度）。`,
+        "- 常规操作跳过 update_steps、不写长脚本、不读无关文档；处理闲鱼多开时再参考 xianyu-phone-reply 技能。",
+        imageInstruction,
+        "不要要求用户复制或保存文件，因为用户与本机共享同一个工作区。",
+        ""
+      ]
+    : [
+        "你正在通过飞书收到用户请求。请直接处理用户请求，并用中文回复。",
+        imageInstruction,
+        "如果你修改了文件，请说明文件路径和验证结果。",
+        "不要要求用户复制或保存文件，因为用户与本机共享同一个工作区。",
+        ""
+      ];
   if (agentName !== "Gemini" && !isConsole) {
     lines.push(`飞书 chat_id: ${event.chatId || "unknown"}`, `飞书 message_id: ${event.messageId}`, "");
   }
@@ -1666,7 +1716,7 @@ function buildAgentPrompt(event, options) {
   }
 
   if (event.history?.length) {
-    lines.push("同一飞书会话的最近上下文：");
+    lines.push(isConsole ? "当前会话的最近上下文：" : "同一飞书会话的最近上下文：");
     for (const item of event.history) {
       const role = item.role === "assistant" ? "助手" : "用户";
       const images = Array.isArray(item.images) && item.images.length ? ` [包含${item.images.length}张图片]` : "";
@@ -2317,7 +2367,17 @@ function loadDotEnv(file) {
 function cleanupBackgroundHelpers() {
   stopBlackScreenSession();
   stopKeepAwakeProcess();
+  geminiPool.disposeAll();
 }
+
+const geminiPool = createGeminiWorkerPool({
+  bin: config.geminiBin,
+  cwd: config.codexWorkdir,
+  httpsProxy: config.geminiHttpsProxy,
+  model: config.geminiModel,
+  effort: config.geminiEffort,
+  prewarmStandby: config.geminiWarmPool
+});
 
 process.once("SIGTERM", () => {
   cleanupBackgroundHelpers();
@@ -2334,11 +2394,14 @@ const consoleHub = createConsoleHub({
   consoleToken: config.consoleToken,
   maxOutputChars: config.maxOutputChars,
   storedMessages: config.storedMessages,
+  onSessionReset: (sessionId) => {
+    geminiPool.resetSession(`console:${sessionId}`);
+  },
   runTask: async ({ sessionId, engine, text, images = [], history, onProgress }) => {
     if (readAutoBlackScreenPref() && !blackScreenState.active) {
       await ensurePhoneBlackScreen().catch(() => {});
     }
-    const savedIme = await capturePhoneIme({
+    const savedImePromise = capturePhoneIme({
       adbBin: config.phoneEstopAdbBin,
       preferredSerial: config.phoneEstopSerial
     }).catch(() => ({ serial: "", ime: "" }));
@@ -2398,6 +2461,7 @@ const consoleHub = createConsoleHub({
     } finally {
       estop.stop();
       if (activeTask === task) activeTask = null;
+      const savedIme = await savedImePromise;
       await restorePhoneIme({
         adbBin: config.phoneEstopAdbBin,
         serial: savedIme.serial,

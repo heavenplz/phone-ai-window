@@ -70,6 +70,7 @@ cp "$KIT_DIR/bridge/scripts/"* "$TARGET_DIR/scripts/"
 cp "$KIT_DIR/bridge/launchd/"* "$TARGET_DIR/launchd/"
 cp "$KIT_DIR/bridge/test/"*.test.js "$TARGET_DIR/test/"
 chmod +x "$TARGET_DIR/scripts/install-launch-agent.sh"
+[ -f "$TARGET_DIR/scripts/fast-phone.py" ] && chmod +x "$TARGET_DIR/scripts/fast-phone.py"
 
 if [ ! -f "$TARGET_DIR/.env" ]; then
   echo "==> 首次安装：生成默认 .env（纯悬浮窗模式；如需同时接飞书，再填 FEISHU_APP_ID/SECRET 并改回 websocket）"
@@ -86,7 +87,7 @@ p.write_text(txt, encoding="utf-8")
 p.chmod(0o600)
 PY
 else
-  # 已有 .env：仅补齐缺失的 CONSOLE_TOKEN，不动其他配置
+  # 已有 .env：仅补齐缺失的悬浮窗与提速配置，不动其他配置
   python3 - "$TARGET_DIR/.env" <<'PY'
 import secrets, sys
 from pathlib import Path
@@ -98,6 +99,12 @@ if "CONSOLE_TOKEN=" not in txt:
     changed = True
 if "CONSOLE_TAILSCALE=" not in txt:
     txt = txt.rstrip() + "\nCONSOLE_TAILSCALE=1\n"
+    changed = True
+if "GEMINI_CLI_MODEL=" not in txt:
+    txt = txt.rstrip() + "\nGEMINI_CLI_MODEL=gemini-4-hydrogen-medium\n"
+    changed = True
+if "GEMINI_WARM_POOL=" not in txt:
+    txt = txt.rstrip() + "\nGEMINI_WARM_POOL=1\n"
     changed = True
 if changed:
     p.write_text(txt, encoding="utf-8")

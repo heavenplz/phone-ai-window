@@ -105,7 +105,7 @@ function summarizeGeminiEvent(item) {
   return null;
 }
 
-function runGeminiPrompt(prompt, { bin, cwd, timeoutMs = 600000, httpsProxy, model, signal, onProgress }) {
+function runGeminiPrompt(prompt, { bin, cwd, timeoutMs = 600000, httpsProxy, model, effort, signal, onProgress }) {
   const limit = normalizeTimeoutMs(timeoutMs, 600000);
   if (signal?.aborted) {
     const abortReason = String(signal.reason || "用户主动停止");
@@ -116,6 +116,7 @@ function runGeminiPrompt(prompt, { bin, cwd, timeoutMs = 600000, httpsProxy, mod
     "--print-timeout", limit > 0 ? `${limit}ms` : "0s"
   ];
   if (model) args.push("--model", model);
+  if (effort) args.push("--effort", effort);
 
   return new Promise((resolve) => {
     const child = spawn(bin, args, {
@@ -251,4 +252,345 @@ function fetchGeminiQuota({ bin, cwd, httpsProxy, timeoutMs = 15000 } = {}) {
   });
 }
 
-module.exports = { runGeminiPrompt, parseGeminiUsageOutput, fetchGeminiQuota };
+function createGeminiWorkerPool({
+  bin,
+  cwd,
+  httpsProxy = "",
+  model = "",
+  effort = "",
+  idleTtlMs = 15 * 60 * 1000,
+  maxTurnsPerWorker = 25,
+  prewarmStandby = true
+} = {}) {
+  const sessionWorkers = new Map();
+  let standby = null;
+  let prewarmTimer = null;
+  let disposed = false;
+
+  function buildArgs() {
+    const args = [
+      "--disable-slash-commands",
+      "--input-format", "stream-json",
+      "--output-format", "stream-json",
+      "--print-timeout", "0s"
+    ];
+    if (model) args.push("--model", model);
+    if (effort) args.push("--effort", effort);
+    return args;
+  }
+
+  function destroyWorker(worker, forceAfterMs = 200) {
+    if (!worker) return;
+    worker.dead = true;
+    if (worker.idleTimer) {
+      clearTimeout(worker.idleTimer);
+      worker.idleTimer = null;
+    }
+    if (standby === worker) standby = null;
+    if (worker.sessionKey && sessionWorkers.get(worker.sessionKey) === worker) {
+      sessionWorkers.delete(worker.sessionKey);
+    }
+    try { worker.lines?.close(); } catch {}
+    try { worker.child?.stdin?.end(); } catch {}
+    killProcessTree(worker.child, forceAfterMs);
+  }
+
+  function resetIdleTimer(worker) {
+    if (worker.idleTimer) clearTimeout(worker.idleTimer);
+    if (!idleTtlMs || idleTtlMs <= 0 || worker.dead) return;
+    worker.idleTimer = setTimeout(() => {
+      if (!worker.busy && !worker.dead) {
+        destroyWorker(worker, 200);
+      }
+    }, idleTtlMs);
+    worker.idleTimer.unref();
+  }
+
+  function spawnWorker() {
+    const child = spawn(bin, buildArgs(), {
+      cwd,
+      env: geminiEnvironment(httpsProxy),
+      stdio: ["pipe", "pipe", "pipe"],
+      detached: true
+    });
+    const worker = {
+      child,
+      lines: null,
+      sessionKey: "",
+      dead: false,
+      busy: false,
+      turnCount: 0,
+      idleTimer: null,
+      pendingTurn: null,
+      stderr: "",
+      spawnError: null
+    };
+    const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    worker.lines = lines;
+
+    lines.on("line", (line) => {
+      try {
+        const item = JSON.parse(line);
+        const turn = worker.pendingTurn;
+        if (!turn) return;
+        turn.gotEvent = true;
+        if (typeof turn.onProgress === "function") {
+          const progress = summarizeGeminiEvent(item);
+          if (progress) {
+            try { turn.onProgress(progress); } catch {}
+          }
+        }
+        if (item?.event === "result") {
+          turn.onResult(item.result);
+        }
+      } catch { /* Ignore CLI banners outside JSON frames. */ }
+    });
+
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      if (worker.stderr.length < 4096) {
+        worker.stderr += chunk.slice(0, 4096 - worker.stderr.length);
+      }
+    });
+
+    child.on("error", (error) => {
+      worker.spawnError = error;
+    });
+
+    child.stdin.on("error", (error) => {
+      if (error.code !== "EPIPE") worker.spawnError = error;
+      if (worker.pendingTurn) {
+        worker.pendingTurn.onEarlyClose(null, error);
+      }
+    });
+
+    child.on("close", (code) => {
+      worker.dead = true;
+      if (worker.idleTimer) {
+        clearTimeout(worker.idleTimer);
+        worker.idleTimer = null;
+      }
+      if (standby === worker) standby = null;
+      if (worker.sessionKey && sessionWorkers.get(worker.sessionKey) === worker) {
+        sessionWorkers.delete(worker.sessionKey);
+      }
+      if (worker.pendingTurn) {
+        worker.pendingTurn.onEarlyClose(code, null);
+      }
+    });
+
+    resetIdleTimer(worker);
+    return worker;
+  }
+
+  function schedulePrewarm(delayMs = 1200) {
+    if (!prewarmStandby || disposed) return;
+    if (prewarmTimer) clearTimeout(prewarmTimer);
+    prewarmTimer = setTimeout(() => {
+      prewarmTimer = null;
+      prewarm();
+    }, Math.max(0, delayMs));
+    prewarmTimer.unref();
+  }
+
+  function prewarm() {
+    if (!prewarmStandby || disposed) return false;
+    if (standby && !standby.dead) return true;
+    if (sessionWorkers.size > 0) return false;
+    try {
+      standby = spawnWorker();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function executeOnWorker(worker, promptText, { timeoutMs, signal, onProgress, reusedSession, reusedStandby }) {
+    const limit = normalizeTimeoutMs(timeoutMs, 600000);
+    return new Promise((resolve) => {
+      let settled = false;
+      let timedOut = false;
+      let aborted = false;
+      let abortReason = "";
+
+      if (worker.idleTimer) {
+        clearTimeout(worker.idleTimer);
+        worker.idleTimer = null;
+      }
+      worker.busy = true;
+      worker.stderr = "";
+
+      const cleanupTurn = () => {
+        if (timer) clearTimeout(timer);
+        if (signal) signal.removeEventListener("abort", onAbort);
+        if (worker.pendingTurn === turn) worker.pendingTurn = null;
+        worker.busy = false;
+      };
+
+      const finish = (payload) => {
+        if (settled) return;
+        settled = true;
+        cleanupTurn();
+        resolve(payload);
+      };
+
+      const timer = limit > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            destroyWorker(worker, 0);
+            finish({ ok: false, output: failure("timeout", null) });
+          }, limit)
+        : null;
+      if (timer) timer.unref();
+
+      const onAbort = () => {
+        if (aborted || settled) return;
+        aborted = true;
+        abortReason = String(signal?.reason || "用户主动停止");
+        destroyWorker(worker, 300);
+        schedulePrewarm(1200);
+        finish({ ok: false, aborted: true, abortReason, output: abortReason });
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      const turn = {
+        gotEvent: false,
+        onProgress,
+        onResult: (result) => {
+          const output = typeof result?.response === "string" ? result.response.trim() : "";
+          if (!timedOut && !aborted && result?.status === "SUCCESS" && output) {
+            worker.turnCount += 1;
+            resetIdleTimer(worker);
+            finish({ ok: true, output, reusedSession, reusedStandby, turnCount: worker.turnCount });
+            return;
+          }
+          const reason = `${result?.status || ""} ${result?.error || ""} ${worker.stderr}`;
+          destroyWorker(worker, 200);
+          finish({ ok: false, output: failure(reason, null), canRetryFresh: !turn.gotEvent && (reusedSession || reusedStandby) });
+        },
+        onEarlyClose: (code, pipeErr) => {
+          if (aborted) {
+            finish({ ok: false, aborted: true, abortReason, output: abortReason });
+            return;
+          }
+          if (timedOut) {
+            finish({ ok: false, output: failure("timeout", code) });
+            return;
+          }
+          const canRetryFresh = !turn.gotEvent && (reusedSession || reusedStandby) && worker.spawnError?.code !== "ENOENT";
+          if (worker.spawnError?.code === "ENOENT") {
+            finish({ ok: false, output: "无法启动 Gemini CLI，请检查 agy 和工作目录的路径。" });
+            return;
+          }
+          const reason = `${pipeErr?.message || ""} ${worker.stderr}`;
+          finish({ ok: false, output: failure(reason, code), canRetryFresh });
+        }
+      };
+
+      worker.pendingTurn = turn;
+      try {
+        worker.child.stdin.write(JSON.stringify({ event: "user", message: { content: promptText } }) + "\n");
+      } catch (err) {
+        turn.onEarlyClose(null, err);
+      }
+    });
+  }
+
+  async function runTurn({ sessionKey = "", prompt, warmPrompt = "", timeoutMs = 600000, signal, onProgress }) {
+    if (signal?.aborted) {
+      const abortReason = String(signal.reason || "用户主动停止");
+      return { ok: false, aborted: true, abortReason, output: abortReason };
+    }
+    const key = String(sessionKey || "").trim();
+    let worker = null;
+    let reusedSession = false;
+    let reusedStandby = false;
+
+    if (key && sessionWorkers.has(key)) {
+      const existing = sessionWorkers.get(key);
+      if (!existing.dead && !existing.busy && existing.turnCount < maxTurnsPerWorker) {
+        worker = existing;
+        reusedSession = existing.turnCount > 0;
+      } else if (!existing.busy) {
+        destroyWorker(existing, 200);
+      }
+    }
+
+    if (!worker && standby && !standby.dead && !standby.busy) {
+      worker = standby;
+      standby = null;
+      reusedStandby = true;
+    }
+
+    if (!worker) {
+      worker = spawnWorker();
+    }
+
+    if (key) {
+      worker.sessionKey = key;
+      sessionWorkers.set(key, worker);
+    }
+
+    const promptToSend = reusedSession && warmPrompt ? warmPrompt : prompt;
+    const first = await executeOnWorker(worker, promptToSend, {
+      timeoutMs,
+      signal,
+      onProgress,
+      reusedSession,
+      reusedStandby
+    });
+
+    if (!first.ok && first.canRetryFresh && !signal?.aborted) {
+      const fresh = spawnWorker();
+      if (key) {
+        fresh.sessionKey = key;
+        sessionWorkers.set(key, fresh);
+      }
+      return executeOnWorker(fresh, prompt, {
+        timeoutMs,
+        signal,
+        onProgress,
+        reusedSession: false,
+        reusedStandby: false
+      });
+    }
+
+    return first;
+  }
+
+  function resetSession(sessionKey) {
+    const key = String(sessionKey || "").trim();
+    if (!key) return;
+    const w = sessionWorkers.get(key);
+    if (w) destroyWorker(w, 200);
+    if (sessionWorkers.size === 0) schedulePrewarm(800);
+  }
+
+  function disposeAll() {
+    disposed = true;
+    if (prewarmTimer) {
+      clearTimeout(prewarmTimer);
+      prewarmTimer = null;
+    }
+    if (standby) destroyWorker(standby, 150);
+    for (const w of Array.from(sessionWorkers.values())) {
+      destroyWorker(w, 150);
+    }
+    sessionWorkers.clear();
+  }
+
+  function getStats() {
+    return {
+      hasStandby: Boolean(standby && !standby.dead),
+      activeSessions: sessionWorkers.size,
+      model: model || "default",
+      effort: effort || ""
+    };
+  }
+
+  return { prewarm, runTurn, resetSession, disposeAll, getStats };
+}
+
+module.exports = { runGeminiPrompt, createGeminiWorkerPool, parseGeminiUsageOutput, fetchGeminiQuota };

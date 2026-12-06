@@ -42,10 +42,11 @@ function createConsoleHub(deps) {
     dataDir,
     htmlFile,
     consoleToken = "",
-    coalesceMs = 650,
+    coalesceMs = 250,
     maxOutputChars = 12000,
     storedMessages = 100,
     runTask,
+    onSessionReset,
     abortActiveTask,
     getActiveTaskStatus,
     getBlackScreenStatus,
@@ -690,6 +691,9 @@ function createConsoleHub(deps) {
     }
     sessions = sessions.filter((s) => s.id !== sid);
     sessionQueues.delete(sid);
+    if (typeof onSessionReset === "function") {
+      try { onSessionReset(sid); } catch {}
+    }
     await saveSessions();
     await fs.rm(messageFilePath(sid), { force: true }).catch(() => {});
     broadcastState("main");
@@ -700,6 +704,9 @@ function createConsoleHub(deps) {
     await ensureInit();
     const sid = safeSessionId(sessionId);
     await saveMessages(sid, []);
+    if (typeof onSessionReset === "function") {
+      try { onSessionReset(sid); } catch {}
+    }
     broadcast("session_cleared", { sessionId: sid });
     broadcastState(sid);
     return { cleared: true };
