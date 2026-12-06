@@ -312,8 +312,8 @@
     <div class="quota-detail" id="quotaDetail"></div>
 
     <div class="ctrl-row">
-      <button class="btn green" id="btnRunToggle" onclick="toggleStartStop()">▶ 开始</button>
-      <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()">🌙 黑屏</button>
+      <button class="btn green" id="btnRunToggle" onclick="toggleStartStop()"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>开始</span></button>
+      <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span>黑屏</span></button>
     </div>
 
     <div class="ticker hidden" id="tickerBar" onclick="toggleStepsDrawer()">
@@ -348,8 +348,19 @@
     <input type="file" id="fileGallery" accept="image/*" multiple style="display:none" onchange="onBrowserFiles(this)" />
     <input type="file" id="fileCamera" accept="image/*" capture="environment" style="display:none" onchange="onBrowserFiles(this)" />
     <div class="input-row">
-      <button type="button" class="icon-btn" onclick="pickGallery()" title="从相册选图">🖼</button>
-      <button type="button" class="icon-btn" onclick="pickCamera()" title="拍照发送">📷</button>
+      <button type="button" class="icon-btn" onclick="pickGallery()" title="从相册选图" aria-label="相册">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="3" y="3" width="18" height="18" rx="3" ry="3"/>
+          <circle cx="8.5" cy="8.5" r="1.5"/>
+          <polyline points="21 15 16 10 5 21"/>
+        </svg>
+      </button>
+      <button type="button" class="icon-btn" onclick="pickCamera()" title="拍照发送" aria-label="拍照">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/>
+          <circle cx="12" cy="13" r="4"/>
+        </svg>
+      </button>
       <textarea class="composer" id="chatInput" rows="1"></textarea>
       <button class="btn blue send-btn" id="btnSend" onclick="sendChat(false)">发送</button>
     </div>
@@ -545,13 +556,18 @@ function renderState(snap) {
     label.textContent = state.status === "paused" ? "AI 暂停" : "AI 待机";
   }
 
+  const ICON_PLAY = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
+  const ICON_STOP = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
+  const ICON_MOON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+  const ICON_SUN = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
+
   const btnRun = document.getElementById("btnRunToggle");
   if (btnRun) {
     if (isRunning) {
-      btnRun.textContent = "⏹ 停止";
+      btnRun.innerHTML = `${ICON_STOP}<span>停止</span>`;
       btnRun.className = "btn red";
     } else {
-      btnRun.textContent = "▶ 开始";
+      btnRun.innerHTML = `${ICON_PLAY}<span>开始</span>`;
       btnRun.className = "btn green";
     }
   }
@@ -565,10 +581,10 @@ function renderState(snap) {
   const bs = state.blackScreen || {};
   const btnScreen = document.getElementById("btnScreen");
   if (bs.active) {
-    btnScreen.textContent = "☀️ 亮屏";
+    btnScreen.innerHTML = `${ICON_SUN}<span>亮屏</span>`;
     btnScreen.classList.add("lit");
   } else {
-    btnScreen.textContent = "🌙 黑屏";
+    btnScreen.innerHTML = `${ICON_MOON}<span>黑屏</span>`;
     btnScreen.classList.remove("lit");
   }
 
