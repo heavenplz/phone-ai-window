@@ -83,6 +83,7 @@ public class FloatingWindowService extends Service {
     private String currentShortLabel = "待机中";
     private int currentUnread = 0;
     private boolean currentBlackScreen = false;
+    private boolean currentPhoneConnected = true;
     private String latestFinishedAt = "";
     private String seenFinishedAt = "";
     private String lastNotifText = "";
@@ -657,10 +658,22 @@ public class FloatingWindowService extends Service {
             titleSuffix = "已完成";
         }
 
+        String titleText = currentPhoneConnected ? "AI · 已连接" : "AI · 未连接";
+        if (!currentPhoneConnected && !"running".equals(currentStatus)) {
+            dotColor = Color.parseColor("#F87171");
+        }
+        if (currentBlackScreen) {
+            titleText = "AI · 黑屏中";
+        } else if ("running".equals(currentStatus)) {
+            String shortStep = currentShortLabel.length() > 10 ? currentShortLabel.substring(0, 10) + "…" : currentShortLabel;
+            titleText = shortStep.isEmpty() ? "AI · 运行中" : ("AI · " + shortStep);
+        } else if ("paused".equals(currentStatus)) {
+            titleText = "AI · 已暂停";
+        }
+
         if (headerDot != null) headerDot.setTextColor(dotColor);
         if (headerTitle != null) {
-            String shortT = titleSuffix.length() > 14 ? titleSuffix.substring(0, 14) + "…" : titleSuffix;
-            headerTitle.setText("AI 控制窗 · " + shortT);
+            headerTitle.setText(titleText);
         }
         if (bubbleDot != null) {
             bubbleDot.setText(dotChar);
@@ -789,6 +802,16 @@ public class FloatingWindowService extends Service {
                 currentUnread = unreadCount;
                 currentBlackScreen = blackScreen;
                 refreshVisualBadges();
+            });
+        }
+
+        @JavascriptInterface
+        public void updatePhoneStatus(boolean connected) {
+            mainHandler.post(() -> {
+                if (currentPhoneConnected != connected) {
+                    currentPhoneConnected = connected;
+                    refreshVisualBadges();
+                }
             });
         }
     }

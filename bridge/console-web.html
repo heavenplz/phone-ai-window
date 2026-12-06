@@ -199,7 +199,8 @@
   .msg details { margin-top: 6px; font-size: 11.5px; color: var(--muted); }
   .msg details summary { cursor: pointer; user-select: none; }
   .ticker.hidden { display: none; }
-  body.in-float #statusPill { display: none; }
+  body.in-float #statusPill,
+  body.in-float #phoneBadge.ok { display: none; }
 
   /* Live working card */
   .working-card {
@@ -260,8 +261,8 @@
   <div class="header">
     <div class="top-row">
       <span class="status-pill idle" id="statusPill"><span class="dot"></span><span id="statusLabel">AI 待机</span></span>
-      <button type="button" class="quota-pill" id="quotaPill" onclick="onQuotaClick()">✦ Gemini 用量...</button>
-      <button class="phone-badge" id="phoneBadge" onclick="reconnectPhone()">📱 检测手机...</button>
+      <button type="button" class="quota-pill" id="quotaPill" onclick="onQuotaClick()">✦ 余量加载中...</button>
+      <button class="phone-badge" id="phoneBadge" onclick="reconnectPhone()">检测连接...</button>
     </div>
     <div class="quota-detail" id="quotaDetail"></div>
 
@@ -580,13 +581,18 @@ function renderSessions() {
 
 function renderPhone(phone) {
   const el = document.getElementById("phoneBadge");
-  if (!phone) return;
-  if (phone.activeSerial) {
-    el.className = "phone-badge ok";
-    el.textContent = "📱 手机已连";
-  } else {
-    el.className = "phone-badge err";
-    el.textContent = "📱 未连接(点重连)";
+  const connected = Boolean(phone && phone.activeSerial);
+  if (el) {
+    if (connected) {
+      el.className = "phone-badge ok";
+      el.textContent = "已连接";
+    } else {
+      el.className = "phone-badge err";
+      el.textContent = "未连接(点重连)";
+    }
+  }
+  if (window.AndroidFloat && typeof window.AndroidFloat.updatePhoneStatus === "function") {
+    try { window.AndroidFloat.updatePhoneStatus(connected); } catch {}
   }
 }
 
@@ -712,7 +718,7 @@ function renderQuota(q) {
   if (wk !== null && wk !== undefined) parts.push(`周 ${wk}%`);
   const minPct = Math.min(h5 ?? 100, wk ?? 100);
   pill.className = `quota-pill ${minPct < 15 ? "low" : minPct < 40 ? "warn" : "ok"}`;
-  pill.textContent = `✦ Gemini ${parts.join(" · ") || "在线"}`;
+  pill.textContent = `✦ ${parts.join(" · ") || "余量正常"}`;
 
   if (detail) {
     const dParts = [];
