@@ -315,9 +315,9 @@
     <div class="quota-detail" id="quotaDetail"></div>
 
     <div class="ctrl-row">
-      <button class="btn green" id="btnRunToggle" onclick="toggleStartStop()"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>开始</span></button>
-      <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span>黑屏</span></button>
-      <button class="btn tier-low" id="btnTier" onclick="cycleTier()" title="切换模型档位：低(Hydrogen M) / 中(Neon M) / 高(Neon XHigh)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="6" y1="19" x2="6" y2="14"/><line x1="12" y1="19" x2="12" y2="10" opacity="0.28"/><line x1="18" y1="19" x2="18" y2="5" opacity="0.28"/></svg><span>低档</span></button>
+      <button class="btn green" id="btnRunToggle" onclick="toggleStartStop()">开始</button>
+      <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()">黑屏</button>
+      <button class="btn tier-low" id="btnTier" onclick="cycleTier()" title="切换模型档位：低(Hydrogen M) / 中(Neon M) / 高(Neon XHigh)">低档</button>
     </div>
 
     <div class="ticker hidden" id="tickerBar" onclick="toggleStepsDrawer()">
@@ -562,18 +562,13 @@ function renderState(snap) {
     label.textContent = state.status === "paused" ? "AI 暂停" : "AI 待机";
   }
 
-  const ICON_PLAY = '<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
-  const ICON_STOP = '<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2"/></svg>';
-  const ICON_MOON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
-  const ICON_SUN = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>';
-
   const btnRun = document.getElementById("btnRunToggle");
   if (btnRun) {
     if (isRunning) {
-      btnRun.innerHTML = `${ICON_STOP}<span>停止</span>`;
+      btnRun.textContent = "停止";
       btnRun.className = "btn red";
     } else {
-      btnRun.innerHTML = `${ICON_PLAY}<span>开始</span>`;
+      btnRun.textContent = "开始";
       btnRun.className = "btn green";
     }
   }
@@ -591,10 +586,10 @@ function renderState(snap) {
   const bs = state.blackScreen || {};
   const btnScreen = document.getElementById("btnScreen");
   if (bs.active) {
-    btnScreen.innerHTML = `${ICON_SUN}<span>亮屏</span>`;
+    btnScreen.textContent = "亮屏";
     btnScreen.classList.add("lit");
   } else {
-    btnScreen.innerHTML = `${ICON_MOON}<span>黑屏</span>`;
+    btnScreen.textContent = "黑屏";
     btnScreen.classList.remove("lit");
   }
 
@@ -941,12 +936,12 @@ function renderTierButton(tier) {
   if (!btn) return;
   const t = (tier === "mid" || tier === "high") ? tier : "low";
   const cfg = {
-    low:  { cls: "btn tier-low",  label: "低档", o2: "0.28", o3: "0.28" },
-    mid:  { cls: "btn tier-mid",  label: "中档", o2: "1",    o3: "0.28" },
-    high: { cls: "btn tier-high", label: "高档", o2: "1",    o3: "1" }
+    low:  { cls: "btn tier-low",  label: "低档" },
+    mid:  { cls: "btn tier-mid",  label: "中档" },
+    high: { cls: "btn tier-high", label: "高档" }
   }[t];
   btn.className = cfg.cls;
-  btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="6" y1="19" x2="6" y2="14"/><line x1="12" y1="19" x2="12" y2="10" opacity="${cfg.o2}"/><line x1="18" y1="19" x2="18" y2="5" opacity="${cfg.o3}"/></svg><span>${cfg.label}</span>`;
+  btn.textContent = cfg.label;
 }
 async function cycleTier() {
   const cur = (state.session && state.session.tier) || "low";
