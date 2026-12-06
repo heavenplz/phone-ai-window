@@ -24,6 +24,7 @@ import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
+import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
@@ -73,6 +74,8 @@ public class FloatingWindowService extends Service {
     private boolean isMinimized = false;
     private boolean isCompactHeight = false;
     private boolean isWindowFocusable = true;
+    private volatile boolean isImeOpen = false;
+    private volatile long imeLastOpenAtMs = 0L;
     private int screenW = 1080;
     private int screenH = 2400;
 
@@ -258,13 +261,26 @@ public class FloatingWindowService extends Service {
 
             @Override
             public boolean onTouchEvent(MotionEvent event) {
-                if (event.getAction() == MotionEvent.ACTION_OUTSIDE) {
-                    setWindowFocusable(false);
-                    hideKeyboard();
+                if (event.getAction() == MotionEvent.ACTION_OUTSIDE && !isMinimized) {
+                    if (isImeCurrentlyOpen() || (System.currentTimeMillis() - imeLastOpenAtMs) < 350L) {
+                        // 软键盘弹出期间打字也会触发 ACTION_OUTSIDE，绝不误最小化
+                        return false;
+                    }
+                    minimizeWindow();
+                    return true;
                 }
                 return super.onTouchEvent(event);
             }
         };
+        expandedContainer.setOnApplyWindowInsetsListener((v, insets) -> {
+            if (Build.VERSION.SDK_INT >= 30) {
+                boolean open = insets.isVisible(WindowInsets.Type.ime())
+                    || insets.getInsets(WindowInsets.Type.ime()).bottom > 0;
+                isImeOpen = open;
+                if (open) imeLastOpenAtMs = System.currentTimeMillis();
+            }
+            return v.onApplyWindowInsets(insets);
+        });
         expandedContainer.setOrientation(LinearLayout.VERTICAL);
         expandedContainer.setBackground(roundedBg(Color.parseColor("#0B101B"), 16, Color.parseColor("#3B82F6"), 1));
         expandedContainer.setClipToOutline(true);
@@ -513,6 +529,22 @@ public class FloatingWindowService extends Service {
         try {
             windowManager.updateViewLayout(expandedContainer, expandedParams);
         } catch (Throwable ignored) {}
+    }
+
+    private boolean isImeCurrentlyOpen() {
+        if (isImeOpen) return true;
+        if (Build.VERSION.SDK_INT >= 30 && expandedContainer != null) {
+            try {
+                WindowInsets wi = expandedContainer.getRootWindowInsets();
+                if (wi != null) {
+                    boolean open = wi.isVisible(WindowInsets.Type.ime())
+                        || wi.getInsets(WindowInsets.Type.ime()).bottom > 0;
+                    if (open) imeLastOpenAtMs = System.currentTimeMillis();
+                    return open;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return false;
     }
 
     private void hideKeyboard() {

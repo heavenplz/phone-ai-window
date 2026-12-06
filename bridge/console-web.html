@@ -240,7 +240,7 @@
     </div>
 
     <div class="ctrl-row">
-      <button class="btn amber" id="btnPauseResume" onclick="togglePauseResume()">⏸ 暂停</button>
+      <button class="btn green" id="btnStart" onclick="doStart()">▶ 开始</button>
       <button class="btn red" id="btnStop" onclick="doStop()">⏹ 停止</button>
       <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()">🌙 黑屏</button>
     </div>
@@ -429,15 +429,9 @@ function renderState(snap) {
     label.textContent = state.status === "paused" ? "AI 暂停" : "AI 待机";
   }
 
-  const btnPR = document.getElementById("btnPauseResume");
-  if (btnPR) {
-    if (state.paused) {
-      btnPR.textContent = "▶ 继续";
-      btnPR.className = "btn green";
-    } else {
-      btnPR.textContent = "⏸ 暂停";
-      btnPR.className = "btn amber";
-    }
+  const btnStart = document.getElementById("btnStart");
+  if (btnStart) {
+    btnStart.disabled = isRunning;
   }
 
   // Engine segmented toggle
@@ -610,15 +604,12 @@ function sendQuick(text) {
   sendChat(false);
 }
 
-async function togglePauseResume() {
-  if (state.paused) return doResume();
-  return doPause();
-}
-async function doPause() {
-  try { renderState(await api("/api/console/pause", { sessionId: currentSessionId })); } catch (e) { alert(e.message); }
-}
-async function doResume() {
-  try { renderState(await api("/api/console/resume", { sessionId: currentSessionId })); } catch (e) { alert(e.message); }
+async function doStart() {
+  const inp = document.getElementById("chatInput");
+  if (inp && inp.value.trim()) {
+    return sendChat(false);
+  }
+  try { renderState(await api("/api/console/resume", { sessionId: currentSessionId, forceContinue: true })); } catch (e) { alert(e.message); }
 }
 async function doStop() {
   try { renderState(await api("/api/console/stop", { sessionId: currentSessionId })); } catch (e) { alert(e.message); }

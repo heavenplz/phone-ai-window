@@ -425,7 +425,7 @@ function createConsoleHub(deps) {
     return buildStateSnapshot(sid);
   }
 
-  async function handleResume(sessionId = "main") {
+  async function handleResume(sessionId = "main", { forceContinue = false } = {}) {
     await ensureInit();
     const sid = safeSessionId(sessionId || pausedSessionId || "main");
     const wasPaused = paused;
@@ -434,15 +434,15 @@ function createConsoleHub(deps) {
 
     const q = getQueue(sid);
     if (q.length > 0) {
-      await appendMessage(sid, { role: "system", status: "ok", text: `▶ 已恢复运行，马上执行队列中的 ${q.length} 条指令…` });
+      await appendMessage(sid, { role: "system", status: "ok", text: `▶ 开始执行队列中的 ${q.length} 条指令…` });
       broadcastState(sid);
       scheduleDrain(sid, 0);
       return buildStateSnapshot(sid);
     }
 
-    if (wasPaused && !runningConsole) {
-      const msg = await appendMessage(sid, { role: "user", status: "sent", text: "继续刚才暂停的任务" });
-      q.push({ msgId: msg.id, text: "请根据上面的上下文继续执行刚才暂停的任务。", createdAt: msg.createdAt });
+    if ((wasPaused || forceContinue) && !runningConsole) {
+      const msg = await appendMessage(sid, { role: "user", status: "sent", text: "继续" });
+      q.push({ msgId: msg.id, text: "请根据上面的上下文继续执行任务。", createdAt: msg.createdAt });
       broadcastState(sid);
       scheduleDrain(sid, 0);
       return buildStateSnapshot(sid);
@@ -808,7 +808,7 @@ function createConsoleHub(deps) {
 
     if (req.method === "POST" && pathname === "/api/console/resume") {
       const body = await readJsonBody(req);
-      sendJson(res, 200, await handleResume(body.sessionId || "main"));
+      sendJson(res, 200, await handleResume(body.sessionId || "main", { forceContinue: Boolean(body.forceContinue) }));
       return true;
     }
 
