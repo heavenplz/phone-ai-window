@@ -1,0 +1,689 @@
+package com.quanquan.phoneaiwindow;
+
+import android.annotation.SuppressLint;
+import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.graphics.Typeface;
+import android.graphics.drawable.GradientDrawable;
+import android.os.Build;
+import android.os.Handler;
+import android.os.IBinder;
+import android.os.Looper;
+import android.provider.Settings;
+import android.util.DisplayMetrics;
+import android.util.TypedValue;
+import android.view.Gravity;
+import android.view.MotionEvent;
+import android.view.View;
+import android.view.WindowManager;
+import android.view.inputmethod.InputMethodManager;
+import android.webkit.JavascriptInterface;
+import android.webkit.JsPromptResult;
+import android.webkit.JsResult;
+import android.webkit.WebChromeClient;
+import android.webkit.WebSettings;
+import android.webkit.WebView;
+import android.webkit.WebViewClient;
+import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+public class FloatingWindowService extends Service {
+    public static final String ACTION_RESTORE = "com.quanquan.phoneaiwindow.RESTORE";
+    public static final String ACTION_MINIMIZE = "com.quanquan.phoneaiwindow.MINIMIZE";
+    public static final String ACTION_STOP = "com.quanquan.phoneaiwindow.STOP";
+
+    private static final String CHANNEL_ID = "phone_ai_window_channel";
+    private static final int NOTIF_ID = 4370;
+
+    private WindowManager windowManager;
+    private Handler mainHandler;
+
+    private LinearLayout expandedContainer;
+    private WindowManager.LayoutParams expandedParams;
+    private TextView headerDot;
+    private TextView headerTitle;
+    private TextView btnSizeToggle;
+    private WebView webView;
+
+    private LinearLayout bubbleContainer;
+    private WindowManager.LayoutParams bubbleParams;
+    private TextView bubbleDot;
+    private TextView bubbleLabel;
+
+    private boolean isMinimized = false;
+    private boolean isCompactHeight = false;
+    private boolean isWindowFocusable = true;
+    private int screenW = 1080;
+    private int screenH = 2400;
+
+    private String currentStatus = "idle";
+    private String currentShortLabel = "待机中";
+    private int currentUnread = 0;
+    private boolean currentBlackScreen = false;
+
+    @Override
+    public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override
+    public void onCreate() {
+        super.onCreate();
+        windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
+        mainHandler = new Handler(Looper.getMainLooper());
+        refreshScreenSize();
+        createNotificationChannel();
+        startAsForeground("待机中 · 点击恢复窗口");
+
+        if (Settings.canDrawOverlays(this)) {
+            initExpandedWindow();
+            initFloatingBubble();
+            restoreWindow();
+        }
+    }
+
+    @Override
+    public int onStartCommand(Intent intent, int flags, int startId) {
+        if (!Settings.canDrawOverlays(this)) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        String action = intent != null ? intent.getAction() : ACTION_RESTORE;
+        boolean reload = intent != null && intent.getBooleanExtra("reload", false);
+
+        if (ACTION_STOP.equals(action)) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        if (expandedContainer == null) {
+            initExpandedWindow();
+            initFloatingBubble();
+        }
+        if (reload && webView != null) {
+            webView.loadUrl(AppConfig.buildConsoleUrl(this));
+        }
+        if (ACTION_MINIMIZE.equals(action)) {
+            minimizeWindow();
+        } else {
+            restoreWindow();
+        }
+        return START_STICKY;
+    }
+
+    @Override
+    public void onDestroy() {
+        super.onDestroy();
+        try {
+            if (webView != null) {
+                webView.loadUrl("about:blank");
+                webView.destroy();
+                webView = null;
+            }
+        } catch (Throwable ignored) {}
+        removeOverlayQuietly(expandedContainer);
+        removeOverlayQuietly(bubbleContainer);
+        expandedContainer = null;
+        bubbleContainer = null;
+    }
+
+    private void removeOverlayQuietly(View v) {
+        if (v != null && windowManager != null) {
+            try { windowManager.removeView(v); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void refreshScreenSize() {
+        DisplayMetrics dm = getResources().getDisplayMetrics();
+        screenW = Math.max(720, dm.widthPixels);
+        screenH = Math.max(1280, dm.heightPixels);
+    }
+
+    private int dp(int v) {
+        return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics());
+    }
+
+    private GradientDrawable roundedBg(int color, int radiusDp, int strokeColor, int strokeDp) {
+        GradientDrawable d = new GradientDrawable();
+        d.setColor(color);
+        d.setCornerRadius(dp(radiusDp));
+        if (strokeColor != 0 && strokeDp > 0) {
+            d.setStroke(dp(strokeDp), strokeColor);
+        }
+        return d;
+    }
+
+    private int overlayWindowType() {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            ? WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+            : WindowManager.LayoutParams.TYPE_PHONE;
+    }
+
+    private void createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            NotificationChannel ch = new NotificationChannel(
+                CHANNEL_ID, "手机 AI 悬浮控制窗", NotificationManager.IMPORTANCE_LOW
+            );
+            ch.setDescription("保持 AI 控制窗在后台实时运行，点击通知可随时恢复窗口");
+            ch.setShowBadge(false);
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (nm != null) nm.createNotificationChannel(ch);
+        }
+    }
+
+    private Notification buildNotification(String statusText) {
+        int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
+
+        Intent restoreIntent = new Intent(this, FloatingWindowService.class);
+        restoreIntent.setAction(ACTION_RESTORE);
+        PendingIntent piRestore = PendingIntent.getService(this, 1, restoreIntent, piFlags);
+
+        Intent minIntent = new Intent(this, FloatingWindowService.class);
+        minIntent.setAction(ACTION_MINIMIZE);
+        PendingIntent piMin = PendingIntent.getService(this, 2, minIntent, piFlags);
+
+        Intent stopIntent = new Intent(this, FloatingWindowService.class);
+        stopIntent.setAction(ACTION_STOP);
+        PendingIntent piStop = PendingIntent.getService(this, 3, stopIntent, piFlags);
+
+        Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+            ? new Notification.Builder(this, CHANNEL_ID)
+            : new Notification.Builder(this);
+
+        return b.setSmallIcon(R.drawable.ic_launcher)
+            .setContentTitle("AI 悬浮控制窗")
+            .setContentText(statusText)
+            .setOngoing(true)
+            .setContentIntent(piRestore)
+            .addAction(new Notification.Action.Builder(null, "恢复窗口", piRestore).build())
+            .addAction(new Notification.Action.Builder(null, "最小化", piMin).build())
+            .addAction(new Notification.Action.Builder(null, "关闭", piStop).build())
+            .build();
+    }
+
+    private void startAsForeground(String text) {
+        Notification notif = buildNotification(text);
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+        } else {
+            startForeground(NOTIF_ID, notif);
+        }
+    }
+
+    private void updateNotification(String text) {
+        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+        if (nm != null) {
+            nm.notify(NOTIF_ID, buildNotification(text));
+        }
+    }
+
+    @SuppressLint({"SetJavaScriptEnabled", "ClickableViewAccessibility"})
+    private void initExpandedWindow() {
+        expandedContainer = new LinearLayout(this) {
+            @Override
+            public boolean onInterceptTouchEvent(MotionEvent ev) {
+                if (ev.getAction() == MotionEvent.ACTION_DOWN) {
+                    setWindowFocusable(true);
+                }
+                return super.onInterceptTouchEvent(ev);
+            }
+
+            @Override
+            public boolean onTouchEvent(MotionEvent event) {
+                if (event.getAction() == MotionEvent.ACTION_OUTSIDE) {
+                    setWindowFocusable(false);
+                    hideKeyboard();
+                }
+                return super.onTouchEvent(event);
+            }
+        };
+        expandedContainer.setOrientation(LinearLayout.VERTICAL);
+        expandedContainer.setBackground(roundedBg(Color.parseColor("#0B101B"), 16, Color.parseColor("#3B82F6"), 1));
+        expandedContainer.setClipToOutline(true);
+        expandedContainer.setElevation(dp(14));
+
+        // Top native drag & control title bar
+        LinearLayout titleBar = new LinearLayout(this);
+        titleBar.setOrientation(LinearLayout.HORIZONTAL);
+        titleBar.setGravity(Gravity.CENTER_VERTICAL);
+        titleBar.setBackgroundColor(Color.parseColor("#162036"));
+        titleBar.setPadding(dp(12), dp(6), dp(8), dp(6));
+        expandedContainer.addView(titleBar, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        ));
+
+        headerDot = new TextView(this);
+        headerDot.setText("●");
+        headerDot.setTextColor(Color.parseColor("#10B981"));
+        headerDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        headerDot.setPadding(0, 0, dp(6), 0);
+        titleBar.addView(headerDot);
+
+        headerTitle = new TextView(this);
+        headerTitle.setText("AI 控制窗 · 拖动标题栏可移动");
+        headerTitle.setTextColor(Color.parseColor("#F1F5F9"));
+        headerTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        headerTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        headerTitle.setSingleLine(true);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        titleBar.addView(headerTitle, titleLp);
+
+        btnSizeToggle = makeBarBtn("半屏", "#1E293B", "#CBD5E1");
+        btnSizeToggle.setOnClickListener(v -> toggleWindowSize());
+        titleBar.addView(btnSizeToggle, barBtnLp());
+
+        TextView btnReload = makeBarBtn("⟳", "#1E293B", "#CBD5E1");
+        btnReload.setOnClickListener(v -> {
+            if (webView != null) webView.loadUrl(AppConfig.buildConsoleUrl(this));
+        });
+        titleBar.addView(btnReload, barBtnLp());
+
+        TextView btnSettings = makeBarBtn("⚙", "#1E293B", "#CBD5E1");
+        btnSettings.setOnClickListener(v -> openSettingsActivity());
+        titleBar.addView(btnSettings, barBtnLp());
+
+        TextView btnMinimize = makeBarBtn("—", "#1D4ED8", "#FFFFFF");
+        btnMinimize.setOnClickListener(v -> minimizeWindow());
+        titleBar.addView(btnMinimize, barBtnLp());
+
+        TextView btnClose = makeBarBtn("✕", "#7F1D1D", "#FCA5A5");
+        btnClose.setOnClickListener(v -> stopSelf());
+        titleBar.addView(btnClose, barBtnLp());
+
+        // Dragging on title bar moves the floating window smoothly
+        titleBar.setOnTouchListener(new View.OnTouchListener() {
+            int initX, initY;
+            float downX, downY;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                if (expandedParams == null) return false;
+                switch (e.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        initX = expandedParams.x;
+                        initY = expandedParams.y;
+                        downX = e.getRawX();
+                        downY = e.getRawY();
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        int nx = initX + (int) (e.getRawX() - downX);
+                        int ny = initY + (int) (e.getRawY() - downY);
+                        expandedParams.x = Math.max(0, Math.min(screenW - expandedParams.width, nx));
+                        expandedParams.y = Math.max(dp(24), Math.min(screenH - dp(120), ny));
+                        windowManager.updateViewLayout(expandedContainer, expandedParams);
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        // Embedded WebView
+        FrameLayout webWrap = new FrameLayout(this);
+        expandedContainer.addView(webWrap, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+        ));
+
+        webView = new WebView(this);
+        webView.setBackgroundColor(Color.parseColor("#0B101B"));
+        WebSettings ws = webView.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setDatabaseEnabled(true);
+        ws.setCacheMode(WebSettings.LOAD_DEFAULT);
+        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        ws.setUseWideViewPort(true);
+        ws.setLoadWithOverviewMode(true);
+
+        webView.addJavascriptInterface(new FloatJsBridge(), "AndroidFloat");
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                String html = "<html><body style='background:#0b101b;color:#f1f5f9;font-family:sans-serif;padding:24px'>"
+                    + "<h3 style='color:#fca5a5'>无法连接到 Mac 控制服务</h3>"
+                    + "<p style='color:#94a3b8;font-size:13px'>地址: " + AppConfig.getServerUrl(FloatingWindowService.this) + "</p>"
+                    + "<p style='color:#94a3b8;font-size:13px'>原因: " + description + "</p>"
+                    + "<p style='color:#cbd5e1;font-size:13px'>请确认手机 Tailscale 与 Mac 端服务正常运行，然后点右上角 ⟳ 重试或 ⚙ 检查地址。</p>"
+                    + "</body></html>";
+                view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
+            }
+        });
+        webView.setWebChromeClient(new OverlayWebChromeClient());
+        webWrap.addView(webView, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+
+        int w = (int) (screenW * 0.94f);
+        int h = (int) (screenH * 0.72f);
+        expandedParams = new WindowManager.LayoutParams(
+            w, h,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
+            PixelFormat.TRANSLUCENT
+        );
+        expandedParams.gravity = Gravity.TOP | Gravity.START;
+        expandedParams.x = (screenW - w) / 2;
+        expandedParams.y = dp(48);
+        expandedParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
+
+        windowManager.addView(expandedContainer, expandedParams);
+        webView.loadUrl(AppConfig.buildConsoleUrl(this));
+    }
+
+    private TextView makeBarBtn(String text, String bgHex, String fgHex) {
+        TextView tv = new TextView(this);
+        tv.setText(text);
+        tv.setTextColor(Color.parseColor(fgHex));
+        tv.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        tv.setTypeface(Typeface.DEFAULT_BOLD);
+        tv.setGravity(Gravity.CENTER);
+        tv.setBackground(roundedBg(Color.parseColor(bgHex), 8, 0, 0));
+        tv.setPadding(dp(8), dp(4), dp(8), dp(4));
+        return tv;
+    }
+
+    private LinearLayout.LayoutParams barBtnLp() {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, dp(28)
+        );
+        lp.leftMargin = dp(5);
+        return lp;
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private void initFloatingBubble() {
+        bubbleContainer = new LinearLayout(this);
+        bubbleContainer.setOrientation(LinearLayout.HORIZONTAL);
+        bubbleContainer.setGravity(Gravity.CENTER_VERTICAL);
+        bubbleContainer.setPadding(dp(11), dp(8), dp(12), dp(8));
+        bubbleContainer.setBackground(roundedBg(Color.parseColor("#E6131B2E"), 24, Color.parseColor("#3B82F6"), 2));
+        bubbleContainer.setElevation(dp(10));
+
+        bubbleDot = new TextView(this);
+        bubbleDot.setText("●");
+        bubbleDot.setTextColor(Color.parseColor("#10B981"));
+        bubbleDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        bubbleDot.setPadding(0, 0, dp(5), 0);
+        bubbleContainer.addView(bubbleDot);
+
+        bubbleLabel = new TextView(this);
+        bubbleLabel.setText("AI 待机");
+        bubbleLabel.setTextColor(Color.WHITE);
+        bubbleLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        bubbleLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        bubbleLabel.setSingleLine(true);
+        bubbleContainer.addView(bubbleLabel);
+
+        bubbleParams = new WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            overlayWindowType(),
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            PixelFormat.TRANSLUCENT
+        );
+        bubbleParams.gravity = Gravity.TOP | Gravity.START;
+        bubbleParams.x = screenW - dp(104);
+        bubbleParams.y = (int) (screenH * 0.38f);
+
+        bubbleContainer.setOnTouchListener(new View.OnTouchListener() {
+            int initX, initY;
+            float downX, downY;
+            boolean moved;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                switch (e.getAction()) {
+                    case MotionEvent.ACTION_DOWN:
+                        initX = bubbleParams.x;
+                        initY = bubbleParams.y;
+                        downX = e.getRawX();
+                        downY = e.getRawY();
+                        moved = false;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float dx = e.getRawX() - downX;
+                        float dy = e.getRawY() - downY;
+                        if (Math.hypot(dx, dy) > dp(8)) moved = true;
+                        bubbleParams.x = Math.max(0, Math.min(screenW - v.getWidth(), initX + (int) dx));
+                        bubbleParams.y = Math.max(dp(36), Math.min(screenH - dp(96), initY + (int) dy));
+                        windowManager.updateViewLayout(bubbleContainer, bubbleParams);
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!moved) {
+                            restoreWindow();
+                        } else {
+                            // 自动吸附到较近的左/右屏幕边缘
+                            int center = bubbleParams.x + v.getWidth() / 2;
+                            bubbleParams.x = (center < screenW / 2)
+                                ? dp(6)
+                                : Math.max(dp(6), screenW - v.getWidth() - dp(6));
+                            windowManager.updateViewLayout(bubbleContainer, bubbleParams);
+                        }
+                        return true;
+                }
+                return false;
+            }
+        });
+
+        bubbleContainer.setVisibility(View.GONE);
+        windowManager.addView(bubbleContainer, bubbleParams);
+    }
+
+    private void setWindowFocusable(boolean focusable) {
+        if (expandedContainer == null || expandedParams == null || isMinimized) return;
+        if (isWindowFocusable == focusable) return;
+        isWindowFocusable = focusable;
+        if (focusable) {
+            expandedParams.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+        } else {
+            expandedParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+        }
+        try {
+            windowManager.updateViewLayout(expandedContainer, expandedParams);
+        } catch (Throwable ignored) {}
+    }
+
+    private void hideKeyboard() {
+        try {
+            InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+            if (imm != null && webView != null) {
+                imm.hideSoftInputFromWindow(webView.getWindowToken(), 0);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void toggleWindowSize() {
+        if (expandedContainer == null || expandedParams == null || isMinimized) return;
+        isCompactHeight = !isCompactHeight;
+        expandedParams.height = (int) (screenH * (isCompactHeight ? 0.48f : 0.72f));
+        btnSizeToggle.setText(isCompactHeight ? "大窗" : "半屏");
+        windowManager.updateViewLayout(expandedContainer, expandedParams);
+    }
+
+    public void minimizeWindow() {
+        mainHandler.post(() -> {
+            if (expandedContainer == null || bubbleContainer == null) return;
+            isMinimized = true;
+            hideKeyboard();
+            // 保持 WebView 挂载在 WindowManager 内（0x0 不可触控），SSE 后台持续保活，恢复瞬间 0ms 零重连
+            expandedContainer.setVisibility(View.GONE);
+            expandedParams.width = 0;
+            expandedParams.height = 0;
+            expandedParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
+            isWindowFocusable = false;
+            try { windowManager.updateViewLayout(expandedContainer, expandedParams); } catch (Throwable ignored) {}
+
+            bubbleContainer.setVisibility(View.VISIBLE);
+            try { windowManager.updateViewLayout(bubbleContainer, bubbleParams); } catch (Throwable ignored) {}
+
+            if (webView != null) {
+                webView.evaluateJavascript("window.__onWindowMinimized && window.__onWindowMinimized()", null);
+            }
+            refreshVisualBadges();
+        });
+    }
+
+    public void restoreWindow() {
+        mainHandler.post(() -> {
+            if (expandedContainer == null || bubbleContainer == null) return;
+            isMinimized = false;
+            currentUnread = 0;
+            bubbleContainer.setVisibility(View.GONE);
+
+            int w = (int) (screenW * 0.94f);
+            int h = (int) (screenH * (isCompactHeight ? 0.48f : 0.72f));
+            expandedParams.width = w;
+            expandedParams.height = h;
+            expandedParams.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+                | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
+            isWindowFocusable = true;
+            expandedContainer.setVisibility(View.VISIBLE);
+            try { windowManager.updateViewLayout(expandedContainer, expandedParams); } catch (Throwable ignored) {}
+
+            if (webView != null) {
+                webView.evaluateJavascript("window.__onWindowRestored && window.__onWindowRestored()", null);
+            }
+            refreshVisualBadges();
+        });
+    }
+
+    private void openSettingsActivity() {
+        minimizeWindow();
+        Intent i = new Intent(this, MainActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        i.putExtra(MainActivity.EXTRA_OPEN_SETTINGS, true);
+        startActivity(i);
+    }
+
+    private void refreshVisualBadges() {
+        int dotColor = Color.parseColor("#10B981");
+        int borderColor = Color.parseColor("#3B82F6");
+        String pillText = "AI 待机";
+        String titleSuffix = "待机";
+
+        if (currentBlackScreen) {
+            dotColor = Color.parseColor("#A78BFA");
+            borderColor = Color.parseColor("#8B5CF6");
+            pillText = "AI 黑屏";
+            titleSuffix = "黑屏运行中";
+        } else if ("running".equals(currentStatus)) {
+            dotColor = Color.parseColor("#60A5FA");
+            borderColor = Color.parseColor("#2563EB");
+            pillText = "AI 运行中";
+            titleSuffix = currentShortLabel.isEmpty() ? "运行中" : currentShortLabel;
+        } else if ("paused".equals(currentStatus)) {
+            dotColor = Color.parseColor("#FBBF24");
+            borderColor = Color.parseColor("#D97706");
+            pillText = "AI 暂停";
+            titleSuffix = "已暂停";
+        } else if (currentUnread > 0 && isMinimized) {
+            dotColor = Color.parseColor("#34D399");
+            borderColor = Color.parseColor("#10B981");
+            pillText = "AI 待机";
+            titleSuffix = "待机（有新回复）";
+        }
+
+        if (headerDot != null) headerDot.setTextColor(dotColor);
+        if (headerTitle != null) {
+            String shortT = titleSuffix.length() > 14 ? titleSuffix.substring(0, 14) + "…" : titleSuffix;
+            headerTitle.setText("AI 控制窗 · " + shortT);
+        }
+        if (bubbleDot != null) bubbleDot.setTextColor(dotColor);
+        if (bubbleLabel != null) bubbleLabel.setText(pillText);
+        if (bubbleContainer != null) {
+            bubbleContainer.setBackground(roundedBg(Color.parseColor("#EB131B2E"), 24, borderColor, 2));
+        }
+
+        String notifText = isMinimized
+            ? (pillText + " · 点击恢复窗口")
+            : (titleSuffix + " · 窗口已展开");
+        updateNotification(notifText);
+    }
+
+    private class FloatJsBridge {
+        @JavascriptInterface
+        public void minimize() {
+            minimizeWindow();
+        }
+
+        @JavascriptInterface
+        public void restore() {
+            restoreWindow();
+        }
+
+        @JavascriptInterface
+        public void openSettings() {
+            mainHandler.post(FloatingWindowService.this::openSettingsActivity);
+        }
+
+        @JavascriptInterface
+        public void updateStatus(String status, String shortLabel, int unreadCount, boolean blackScreen) {
+            mainHandler.post(() -> {
+                currentStatus = status == null ? "idle" : status;
+                currentShortLabel = shortLabel == null ? "" : shortLabel;
+                currentUnread = unreadCount;
+                currentBlackScreen = blackScreen;
+                refreshVisualBadges();
+            });
+        }
+    }
+
+    private class OverlayWebChromeClient extends WebChromeClient {
+        @Override
+        public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
+            AlertDialog d = new AlertDialog.Builder(FloatingWindowService.this)
+                .setMessage(message)
+                .setPositiveButton("确定", (dialog, which) -> result.confirm())
+                .setOnCancelListener(dialog -> result.cancel())
+                .create();
+            if (d.getWindow() != null) d.getWindow().setType(overlayWindowType());
+            d.show();
+            return true;
+        }
+
+        @Override
+        public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
+            AlertDialog d = new AlertDialog.Builder(FloatingWindowService.this)
+                .setMessage(message)
+                .setPositiveButton("确定", (dialog, which) -> result.confirm())
+                .setNegativeButton("取消", (dialog, which) -> result.cancel())
+                .setOnCancelListener(dialog -> result.cancel())
+                .create();
+            if (d.getWindow() != null) d.getWindow().setType(overlayWindowType());
+            d.show();
+            return true;
+        }
+
+        @Override
+        public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, JsPromptResult result) {
+            EditText input = new EditText(FloatingWindowService.this);
+            input.setText(defaultValue == null ? "" : defaultValue);
+            input.setPadding(dp(16), dp(12), dp(16), dp(12));
+            AlertDialog d = new AlertDialog.Builder(FloatingWindowService.this)
+                .setTitle(message)
+                .setView(input)
+                .setPositiveButton("确定", (dialog, which) -> result.confirm(input.getText().toString()))
+                .setNegativeButton("取消", (dialog, which) -> result.cancel())
+                .setOnCancelListener(dialog -> result.cancel())
+                .create();
+            if (d.getWindow() != null) d.getWindow().setType(overlayWindowType());
+            d.show();
+            return true;
+        }
+    }
+}

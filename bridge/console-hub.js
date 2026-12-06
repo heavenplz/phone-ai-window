@@ -1,0 +1,889 @@
+const fs = require("node:fs/promises");
+const fsSync = require("node:fs");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+const ENGINE_LABELS = {
+  gemini: "Gemini (agy)",
+  codex: "Codex",
+  claude: "Claude Code"
+};
+
+function safeSessionId(value) {
+  return String(value || "main").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "main";
+}
+
+function isLocalAddress(remoteAddress) {
+  const addr = String(remoteAddress || "");
+  return addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+}
+
+function parseCookies(cookieHeader) {
+  const out = {};
+  for (const part of String(cookieHeader || "").split(";")) {
+    const idx = part.indexOf("=");
+    if (idx === -1) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    if (key) out[key] = decodeURIComponent(val);
+  }
+  return out;
+}
+
+function tokensEqual(a, b) {
+  const bufA = Buffer.from(String(a || ""), "utf8");
+  const bufB = Buffer.from(String(b || ""), "utf8");
+  if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+function createConsoleHub(deps) {
+  const {
+    dataDir,
+    htmlFile,
+    consoleToken = "",
+    coalesceMs = 650,
+    maxOutputChars = 12000,
+    storedMessages = 100,
+    runTask,
+    abortActiveTask,
+    getActiveTaskStatus,
+    getBlackScreenStatus,
+    ensurePhoneBlackScreen,
+    stopBlackScreenAndWake,
+    setAutoBlackScreen,
+    getPhoneStatus,
+    reconnectPhone,
+    parseInterruptCommand,
+    parseInstantPhoneScreenCommand
+  } = deps;
+
+  const sessionsFile = path.join(dataDir, "console-sessions.json");
+  const messagesDir = path.join(dataDir, "console-messages");
+  const sseClients = new Set();
+
+  let sessions = [];
+  let initialized = false;
+  let paused = false;
+  let pausedSessionId = "";
+  let runningConsole = false;
+  let coalesceTimer = null;
+  const sessionQueues = new Map(); // sessionId -> Array<{ msgId, text, createdAt }>
+
+  let liveProgress = {
+    running: false,
+    sessionId: "main",
+    engine: "gemini",
+    displayName: ENGINE_LABELS.gemini,
+    startedAt: 0,
+    currentStep: "待机中",
+    liveSteps: [],
+    streamingText: ""
+  };
+  let deltaFlushTimer = null;
+
+  async function ensureInit() {
+    if (initialized) return;
+    initialized = true;
+    await fs.mkdir(messagesDir, { recursive: true });
+    try {
+      const raw = JSON.parse(await fs.readFile(sessionsFile, "utf8"));
+      if (Array.isArray(raw) && raw.length > 0) {
+        sessions = raw;
+      }
+    } catch {
+      sessions = [];
+    }
+    if (!sessions.some((s) => s.id === "main")) {
+      const now = new Date().toISOString();
+      sessions.unshift({
+        id: "main",
+        title: "主控制窗",
+        engine: "gemini",
+        createdAt: now,
+        updatedAt: now
+      });
+      await saveSessions();
+    }
+  }
+
+  async function saveSessions() {
+    await fs.mkdir(dataDir, { recursive: true });
+    await fs.writeFile(sessionsFile, `${JSON.stringify(sessions, null, 2)}\n`, { mode: 0o600 });
+  }
+
+  function getSession(sessionId) {
+    const id = safeSessionId(sessionId || "main");
+    return sessions.find((s) => s.id === id) || sessions[0];
+  }
+
+  function messageFilePath(sessionId) {
+    return path.join(messagesDir, `${safeSessionId(sessionId)}.json`);
+  }
+
+  async function loadMessages(sessionId) {
+    await ensureInit();
+    try {
+      const parsed = JSON.parse(await fs.readFile(messageFilePath(sessionId), "utf8"));
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  }
+
+  async function saveMessages(sessionId, list) {
+    await fs.mkdir(messagesDir, { recursive: true });
+    const bounded = list.slice(-Math.max(20, storedMessages));
+    await fs.writeFile(messageFilePath(sessionId), `${JSON.stringify(bounded, null, 2)}\n`, { mode: 0o600 });
+    return bounded;
+  }
+
+  async function appendMessage(sessionId, entry) {
+    await ensureInit();
+    const sid = safeSessionId(sessionId);
+    const list = await loadMessages(sid);
+    const msg = {
+      id: entry.id || `m_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+      sessionId: sid,
+      role: entry.role || "system",
+      text: String(entry.text || ""),
+      engine: entry.engine || "",
+      status: entry.status || "ok",
+      steps: Array.isArray(entry.steps) ? entry.steps : undefined,
+      createdAt: entry.createdAt || new Date().toISOString()
+    };
+    list.push(msg);
+    await saveMessages(sid, list);
+    const s = getSession(sid);
+    if (s) {
+      s.updatedAt = msg.createdAt;
+      await saveSessions();
+    }
+    broadcast("chat_message", msg);
+    return msg;
+  }
+
+  function getQueue(sessionId) {
+    const sid = safeSessionId(sessionId);
+    if (!sessionQueues.has(sid)) sessionQueues.set(sid, []);
+    return sessionQueues.get(sid);
+  }
+
+  function totalQueuedCount() {
+    let n = 0;
+    for (const q of sessionQueues.values()) n += q.length;
+    return n;
+  }
+
+  function queueSummary(sessionId) {
+    const q = getQueue(sessionId);
+    return {
+      sessionId: safeSessionId(sessionId),
+      queuedCount: q.length,
+      totalQueued: totalQueuedCount(),
+      items: q.map((i) => ({ msgId: i.msgId, text: i.text, createdAt: i.createdAt }))
+    };
+  }
+
+  function broadcast(type, payload) {
+    if (sseClients.size === 0) return;
+    const frame = `data: ${JSON.stringify({ type, payload, ts: Date.now() })}\n\n`;
+    for (const res of Array.from(sseClients)) {
+      try {
+        res.write(frame);
+      } catch {
+        sseClients.delete(res);
+      }
+    }
+  }
+
+  function buildStateSnapshot(sessionId = "main") {
+    const sess = getSession(sessionId) || { id: "main", title: "主控制窗", engine: "gemini" };
+    const active = getActiveTaskStatus();
+    const isRunning = Boolean(liveProgress.running || active.active);
+    const elapsedSeconds = liveProgress.running && liveProgress.startedAt
+      ? Math.max(0, Math.floor((Date.now() - liveProgress.startedAt) / 1000))
+      : active.elapsedSeconds || 0;
+
+    return {
+      status: isRunning ? "running" : paused ? "paused" : "idle",
+      paused,
+      pausedSessionId,
+      activeTask: isRunning
+        ? {
+            active: true,
+            sessionId: liveProgress.running ? liveProgress.sessionId : (active.chatKey || ""),
+            engine: liveProgress.running ? liveProgress.engine : (active.engine || ""),
+            displayName: liveProgress.running ? liveProgress.displayName : (active.displayName || ""),
+            elapsedSeconds,
+            currentStep: liveProgress.running ? liveProgress.currentStep : `正在运行 ${active.displayName || "AI"}…`,
+            liveSteps: liveProgress.running ? liveProgress.liveSteps.slice(-30) : [],
+            streamingText: liveProgress.running ? liveProgress.streamingText : ""
+          }
+        : { active: false, currentStep: paused ? "已暂停（保留上下文）" : "待机中", liveSteps: [], streamingText: "" },
+      session: sess,
+      sessions,
+      queue: queueSummary(sess.id),
+      blackScreen: getBlackScreenStatus()
+    };
+  }
+
+  function broadcastState(sessionId = "main") {
+    broadcast("state_changed", buildStateSnapshot(sessionId));
+  }
+
+  function pushLiveProgress(update) {
+    if (!liveProgress.running) return;
+    const now = new Date().toISOString();
+    if (update.kind === "delta" && update.textDelta) {
+      liveProgress.streamingText = (liveProgress.streamingText + update.textDelta).slice(-maxOutputChars);
+      liveProgress.currentStep = update.summary || "正在生成回复…";
+      if (!deltaFlushTimer) {
+        deltaFlushTimer = setTimeout(() => {
+          deltaFlushTimer = null;
+          if (!liveProgress.running) return;
+          broadcast("task_progress", {
+            sessionId: liveProgress.sessionId,
+            currentStep: liveProgress.currentStep,
+            streamingText: liveProgress.streamingText,
+            liveSteps: liveProgress.liveSteps.slice(-30),
+            elapsedSeconds: Math.max(0, Math.floor((Date.now() - liveProgress.startedAt) / 1000))
+          });
+        }, 120);
+        deltaFlushTimer.unref();
+      }
+      return;
+    }
+
+    const summary = String(update.summary || "").trim();
+    if (!summary) return;
+    liveProgress.currentStep = summary;
+    const last = liveProgress.liveSteps[liveProgress.liveSteps.length - 1];
+    if (!last || last.text !== summary) {
+      liveProgress.liveSteps.push({ ts: now, kind: update.kind || "status", text: summary });
+      if (liveProgress.liveSteps.length > 40) {
+        liveProgress.liveSteps = liveProgress.liveSteps.slice(-40);
+      }
+    }
+    broadcast("task_progress", {
+      sessionId: liveProgress.sessionId,
+      currentStep: liveProgress.currentStep,
+      streamingText: liveProgress.streamingText,
+      liveSteps: liveProgress.liveSteps.slice(-30),
+      elapsedSeconds: Math.max(0, Math.floor((Date.now() - liveProgress.startedAt) / 1000))
+    });
+  }
+
+  function scheduleDrain(sessionId, delayMs = coalesceMs) {
+    if (paused || runningConsole) return;
+    if (coalesceTimer) clearTimeout(coalesceTimer);
+    coalesceTimer = setTimeout(() => {
+      coalesceTimer = null;
+      drainNext(sessionId).catch((err) => console.error("console drain failed", err));
+    }, Math.max(0, delayMs));
+    coalesceTimer.unref();
+  }
+
+  function findNextQueuedSession(preferredSessionId) {
+    const pref = safeSessionId(preferredSessionId || "main");
+    if (getQueue(pref).length > 0) return pref;
+    for (const [sid, q] of sessionQueues.entries()) {
+      if (q.length > 0) return sid;
+    }
+    return "";
+  }
+
+  async function drainNext(preferredSessionId) {
+    await ensureInit();
+    if (paused || runningConsole) return;
+    const sid = findNextQueuedSession(preferredSessionId);
+    if (!sid) return;
+
+    const q = getQueue(sid);
+    if (q.length === 0) return;
+
+    // 合并同一会话短时间连续追加的多句话
+    const batch = q.splice(0, q.length);
+    const combinedText = batch.map((b) => b.text).join("\n");
+    broadcast("queue_updated", queueSummary(sid));
+
+    const sess = getSession(sid);
+    const engine = sess?.engine || "gemini";
+    const displayName = ENGINE_LABELS[engine] || engine;
+
+    const existingMessages = await loadMessages(sid);
+    // 排除刚刚落库的本批次用户消息作为 history（避免重复出现在 prompt 的历史与当前消息里）
+    const batchIds = new Set(batch.map((b) => b.msgId));
+    const history = existingMessages
+      .filter((m) => !batchIds.has(m.id) && (m.role === "user" || m.role === "assistant") && m.status !== "error")
+      .map((m) => ({ role: m.role, text: m.text }));
+
+    runningConsole = true;
+    liveProgress = {
+      running: true,
+      sessionId: sid,
+      engine,
+      displayName,
+      startedAt: Date.now(),
+      currentStep: `正在启动 ${displayName}…`,
+      liveSteps: [{ ts: new Date().toISOString(), kind: "status", text: `正在启动 ${displayName}…` }],
+      streamingText: ""
+    };
+    broadcastState(sid);
+
+    let result;
+    try {
+      result = await runTask({
+        sessionId: sid,
+        engine,
+        text: combinedText,
+        history,
+        onProgress: pushLiveProgress
+      });
+    } catch (error) {
+      result = { ok: false, output: `执行出错：${error.message}` };
+    } finally {
+      if (deltaFlushTimer) {
+        clearTimeout(deltaFlushTimer);
+        deltaFlushTimer = null;
+      }
+      const finishedSteps = liveProgress.liveSteps.slice(-20);
+      liveProgress = {
+        running: false,
+        sessionId: sid,
+        engine,
+        displayName,
+        startedAt: 0,
+        currentStep: paused ? "已暂停" : "待机中",
+        liveSteps: [],
+        streamingText: ""
+      };
+      runningConsole = false;
+
+      if (result?.aborted) {
+        const label = result.stopMode === "pause" ? "暂停" : result.stopMode === "redirect" ? "纠偏切换" : "停止";
+        if (result.interruptedBy === "phone") {
+          paused = true;
+          pausedSessionId = sid;
+          await appendMessage(sid, {
+            role: "system",
+            status: "aborted",
+            text: `🛑 已触发手机物理急停（${result.abortReason || "连按音量键"}），已暂停当前任务。`
+          });
+        } else {
+          await appendMessage(sid, {
+            role: "assistant",
+            engine,
+            status: "aborted",
+            steps: finishedSteps,
+            text: `[本轮任务已中途${label}，上下文已保留]`
+          });
+        }
+      } else {
+        const finalText = result?.ok
+          ? String(result.output || "").slice(0, maxOutputChars)
+          : `${displayName} 执行失败：\n${String(result?.output || "未知错误").slice(0, maxOutputChars)}`;
+        await appendMessage(sid, {
+          role: "assistant",
+          engine,
+          status: result?.ok ? "ok" : "error",
+          steps: finishedSteps,
+          text: finalText
+        });
+      }
+
+      broadcastState(sid);
+    }
+
+    // 如果执行期间又有新追问排队且未暂停，自动接着执行下一批
+    if (!paused && findNextQueuedSession(sid)) {
+      scheduleDrain(sid, 150);
+    }
+  }
+
+  async function handlePause(sessionId = "main") {
+    await ensureInit();
+    const sid = safeSessionId(sessionId);
+    paused = true;
+    pausedSessionId = sid;
+    if (coalesceTimer) {
+      clearTimeout(coalesceTimer);
+      coalesceTimer = null;
+    }
+    const aborted = abortActiveTask({ mode: "pause", reason: "用户点击暂停", source: "console" });
+    await appendMessage(sid, {
+      role: "system",
+      status: "ok",
+      text: aborted.aborted
+        ? `⏸ 已暂停当前操作（${aborted.displayName}），上下文已保留。可继续发消息纠偏，或点「▶ 继续」。`
+        : "⏸ 已进入暂停状态，新发送的消息将先排队等待，点「▶ 继续」后执行。"
+    });
+    broadcastState(sid);
+    return buildStateSnapshot(sid);
+  }
+
+  async function handleResume(sessionId = "main") {
+    await ensureInit();
+    const sid = safeSessionId(sessionId || pausedSessionId || "main");
+    const wasPaused = paused;
+    paused = false;
+    pausedSessionId = "";
+
+    const q = getQueue(sid);
+    if (q.length > 0) {
+      await appendMessage(sid, { role: "system", status: "ok", text: `▶ 已恢复运行，马上执行队列中的 ${q.length} 条指令…` });
+      broadcastState(sid);
+      scheduleDrain(sid, 0);
+      return buildStateSnapshot(sid);
+    }
+
+    if (wasPaused && !runningConsole) {
+      const msg = await appendMessage(sid, { role: "user", status: "sent", text: "继续刚才暂停的任务" });
+      q.push({ msgId: msg.id, text: "请根据上面的上下文继续执行刚才暂停的任务。", createdAt: msg.createdAt });
+      broadcastState(sid);
+      scheduleDrain(sid, 0);
+      return buildStateSnapshot(sid);
+    }
+
+    broadcastState(sid);
+    return buildStateSnapshot(sid);
+  }
+
+  async function handleStop(sessionId = "main") {
+    await ensureInit();
+    const sid = safeSessionId(sessionId);
+    paused = false;
+    pausedSessionId = "";
+    if (coalesceTimer) {
+      clearTimeout(coalesceTimer);
+      coalesceTimer = null;
+    }
+    let cleared = 0;
+    for (const [k, q] of sessionQueues.entries()) {
+      cleared += q.length;
+      q.length = 0;
+      broadcast("queue_updated", queueSummary(k));
+    }
+    const aborted = abortActiveTask({ mode: "stop", reason: "用户点击停止", source: "console" });
+    await appendMessage(sid, {
+      role: "system",
+      status: "ok",
+      text: aborted.aborted
+        ? `⏹ 已立即停止当前操作（${aborted.displayName}）${cleared ? `，并清空 ${cleared} 条排队消息` : ""}。`
+        : cleared
+          ? `⏹ 已清空 ${cleared} 条排队消息。`
+          : "⏹ 当前处于待机状态。"
+    });
+    broadcastState(sid);
+    return buildStateSnapshot(sid);
+  }
+
+  async function handleSend({ sessionId = "main", text = "", interrupt = false }) {
+    await ensureInit();
+    const sid = safeSessionId(sessionId);
+    const trimmed = String(text || "").trim();
+    if (!trimmed) {
+      const err = new Error("消息不能为空");
+      err.status = 400;
+      throw err;
+    }
+
+    // 快捷引擎切换
+    const engineMatch = trimmed.match(/^\/?(gemini|codex|claude|cc)$/i);
+    if (engineMatch) {
+      const target = engineMatch[1].toLowerCase() === "cc" ? "claude" : engineMatch[1].toLowerCase();
+      await switchEngine(sid, target);
+      return { ok: true, instant: true, state: buildStateSnapshot(sid) };
+    }
+
+    // 快捷恢复指令
+    if (/^(?:继续|恢复|\/resume)[!！。.\s]*$/i.test(trimmed)) {
+      const st = await handleResume(sid);
+      return { ok: true, instant: true, state: st };
+    }
+
+    // 快捷黑屏/亮屏指令
+    const screenCmd = parseInstantPhoneScreenCommand(trimmed);
+    if (screenCmd) {
+      await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
+      if (screenCmd.type === "blackscreen_on") {
+        const res = await ensurePhoneBlackScreen();
+        await appendMessage(sid, {
+          role: "system",
+          status: res.ok ? "ok" : "error",
+          text: res.ok
+            ? `🌙 已开启物理黑屏防误触模式（${res.serial}），放兜里不误触，AI 照常操控。`
+            : `开启黑屏失败：${res.error}`
+        });
+      } else if (screenCmd.type === "blackscreen_off") {
+        await stopBlackScreenAndWake();
+        await appendMessage(sid, { role: "system", status: "ok", text: "☀️ 已退出黑屏模式并点亮手机屏幕。" });
+      } else if (screenCmd.type === "blackscreen_auto") {
+        await setAutoBlackScreen(screenCmd.enabled);
+        await appendMessage(sid, {
+          role: "system",
+          status: "ok",
+          text: screenCmd.enabled ? "已开启「执行任务自动黑屏防误触」。" : "已关闭「执行任务自动黑屏防误触」。"
+        });
+      }
+      broadcastState(sid);
+      return { ok: true, instant: true, state: buildStateSnapshot(sid) };
+    }
+
+    // 快捷停止/暂停/重定向指令
+    const interruptCmd = parseInterruptCommand(trimmed);
+    if (interruptCmd) {
+      if (!interruptCmd.nextText) {
+        const st = interruptCmd.mode === "pause" ? await handlePause(sid) : await handleStop(sid);
+        return { ok: true, instant: true, state: st };
+      }
+      // "停 <新指令>"：立即中止并按新指令执行
+      const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
+      paused = false;
+      pausedSessionId = "";
+      abortActiveTask({ mode: "redirect", reason: "用户发来新指令纠偏", source: "console" });
+      const q = getQueue(sid);
+      q.length = 0;
+      q.push({ msgId: userMsg.id, text: interruptCmd.nextText, createdAt: userMsg.createdAt });
+      broadcast("queue_updated", queueSummary(sid));
+      broadcastState(sid);
+      scheduleDrain(sid, 120);
+      return { ok: true, queued: true, redirected: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
+    }
+
+    // 普通对话消息（支持一句话一句话连续追加）
+    const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
+    const q = getQueue(sid);
+
+    if (interrupt) {
+      paused = false;
+      pausedSessionId = "";
+      abortActiveTask({ mode: "redirect", reason: "用户插话纠偏", source: "console" });
+      q.push({ msgId: userMsg.id, text: trimmed, createdAt: userMsg.createdAt });
+      broadcast("queue_updated", queueSummary(sid));
+      broadcastState(sid);
+      scheduleDrain(sid, 120);
+      return { ok: true, queued: true, redirected: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
+    }
+
+    q.push({ msgId: userMsg.id, text: trimmed, createdAt: userMsg.createdAt });
+    broadcast("queue_updated", queueSummary(sid));
+    if (!paused && !runningConsole) {
+      scheduleDrain(sid, coalesceMs);
+    }
+    return { ok: true, queued: true, userMessage: userMsg, queue: queueSummary(sid) };
+  }
+
+  async function switchEngine(sessionId, engine) {
+    await ensureInit();
+    const norm = String(engine || "").toLowerCase();
+    if (!["gemini", "codex", "claude"].includes(norm)) {
+      const err = new Error("engine 必须是 gemini / codex / claude");
+      err.status = 400;
+      throw err;
+    }
+    const sess = getSession(sessionId);
+    sess.engine = norm;
+    sess.updatedAt = new Date().toISOString();
+    await saveSessions();
+    await appendMessage(sess.id, { role: "system", status: "ok", text: `已切换 AI 引擎为：${ENGINE_LABELS[norm]}` });
+    broadcastState(sess.id);
+    return sess;
+  }
+
+  async function createSession({ title = "", engine = "gemini" } = {}) {
+    await ensureInit();
+    const normEngine = ["gemini", "codex", "claude"].includes(String(engine).toLowerCase())
+      ? String(engine).toLowerCase()
+      : "gemini";
+    const now = new Date().toISOString();
+    const sess = {
+      id: `s_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`,
+      title: String(title || "").trim().slice(0, 30) || `新对话 ${sessions.length}`,
+      engine: normEngine,
+      createdAt: now,
+      updatedAt: now
+    };
+    sessions.push(sess);
+    await saveSessions();
+    broadcastState(sess.id);
+    return sess;
+  }
+
+  async function deleteSession(sessionId) {
+    await ensureInit();
+    const sid = safeSessionId(sessionId);
+    if (sid === "main") {
+      const err = new Error("默认主控制窗不可删除，可点击清空消息");
+      err.status = 400;
+      throw err;
+    }
+    sessions = sessions.filter((s) => s.id !== sid);
+    sessionQueues.delete(sid);
+    await saveSessions();
+    await fs.rm(messageFilePath(sid), { force: true }).catch(() => {});
+    broadcastState("main");
+    return { deleted: true };
+  }
+
+  async function clearSessionMessages(sessionId) {
+    await ensureInit();
+    const sid = safeSessionId(sessionId);
+    await saveMessages(sid, []);
+    broadcast("session_cleared", { sessionId: sid });
+    broadcastState(sid);
+    return { cleared: true };
+  }
+
+  function isAuthorized(req, url) {
+    if (!consoleToken) return true;
+    const queryToken = url.searchParams.get("token") || "";
+    const headerToken = req.headers["x-console-token"] || "";
+    const authHeader = String(req.headers.authorization || "");
+    const bearerToken = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+    const cookieToken = parseCookies(req.headers.cookie).console_token || "";
+
+    if (
+      tokensEqual(queryToken, consoleToken) ||
+      tokensEqual(headerToken, consoleToken) ||
+      tokensEqual(bearerToken, consoleToken) ||
+      tokensEqual(cookieToken, consoleToken)
+    ) {
+      return true;
+    }
+    return isLocalAddress(req.socket?.remoteAddress);
+  }
+
+  function sendJson(res, status, body, extraHeaders = {}) {
+    const payload = Buffer.from(JSON.stringify(body));
+    res.writeHead(status, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": payload.length,
+      "Cache-Control": "no-store",
+      ...extraHeaders
+    });
+    res.end(payload);
+  }
+
+  async function readJsonBody(req) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      req.on("data", (c) => {
+        total += c.length;
+        if (total > 2 * 1024 * 1024) {
+          reject(Object.assign(new Error("request too large"), { status: 413 }));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8").trim();
+        if (!raw) return resolve({});
+        try {
+          resolve(JSON.parse(raw));
+        } catch {
+          reject(Object.assign(new Error("invalid json"), { status: 400 }));
+        }
+      });
+      req.on("error", reject);
+    });
+  }
+
+  async function handleRoute(req, res, url) {
+    const pathname = url.pathname;
+    if (pathname !== "/console" && !pathname.startsWith("/api/console/")) {
+      return false;
+    }
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, X-Console-Token, Authorization"
+      });
+      res.end();
+      return true;
+    }
+
+    if (!isAuthorized(req, url)) {
+      sendJson(res, 401, { error: "unauthorized: missing or invalid console token" });
+      return true;
+    }
+
+    await ensureInit();
+
+    if (req.method === "GET" && pathname === "/console") {
+      const html = fsSync.readFileSync(htmlFile, "utf8");
+      const headers = {
+        "Content-Type": "text/html; charset=utf-8",
+        "Cache-Control": "no-cache"
+      };
+      const queryToken = url.searchParams.get("token");
+      if (consoleToken && queryToken && tokensEqual(queryToken, consoleToken)) {
+        headers["Set-Cookie"] = `console_token=${encodeURIComponent(consoleToken)}; Path=/; SameSite=Lax; Max-Age=31536000`;
+      }
+      const buf = Buffer.from(html, "utf8");
+      headers["Content-Length"] = buf.length;
+      res.writeHead(200, headers);
+      res.end(buf);
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/console/events") {
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no"
+      });
+      const sid = url.searchParams.get("sessionId") || "main";
+      res.write(`data: ${JSON.stringify({ type: "state_changed", payload: buildStateSnapshot(sid), ts: Date.now() })}\n\n`);
+      sseClients.add(res);
+      const keepalive = setInterval(() => {
+        try {
+          res.write(": keepalive\n\n");
+        } catch {
+          clearInterval(keepalive);
+          sseClients.delete(res);
+        }
+      }, 15000);
+      keepalive.unref();
+      req.on("close", () => {
+        clearInterval(keepalive);
+        sseClients.delete(res);
+      });
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/console/state") {
+      const sid = safeSessionId(url.searchParams.get("sessionId") || "main");
+      const includePhone = url.searchParams.get("phone") === "1";
+      const snap = buildStateSnapshot(sid);
+      snap.messages = await loadMessages(sid);
+      if (includePhone) {
+        snap.phone = await getPhoneStatus();
+      }
+      sendJson(res, 200, snap);
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/console/phone/status") {
+      const phone = await getPhoneStatus();
+      sendJson(res, 200, { phone, blackScreen: getBlackScreenStatus() });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/phone/reconnect") {
+      const body = await readJsonBody(req);
+      const result = await reconnectPhone(body.address || "");
+      const phone = await getPhoneStatus();
+      sendJson(res, 200, { ...result, phone });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/send") {
+      const body = await readJsonBody(req);
+      const result = await handleSend({
+        sessionId: body.sessionId || "main",
+        text: body.text || "",
+        interrupt: Boolean(body.interrupt)
+      });
+      sendJson(res, 200, result);
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/pause") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await handlePause(body.sessionId || "main"));
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/resume") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await handleResume(body.sessionId || "main"));
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/stop") {
+      const body = await readJsonBody(req);
+      sendJson(res, 200, await handleStop(body.sessionId || "main"));
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/queue/clear") {
+      const body = await readJsonBody(req);
+      const sid = safeSessionId(body.sessionId || "main");
+      const q = getQueue(sid);
+      const cleared = q.length;
+      q.length = 0;
+      broadcast("queue_updated", queueSummary(sid));
+      sendJson(res, 200, { cleared, queue: queueSummary(sid) });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/engine") {
+      const body = await readJsonBody(req);
+      const sess = await switchEngine(body.sessionId || "main", body.engine);
+      sendJson(res, 200, { session: sess, state: buildStateSnapshot(sess.id) });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/sessions") {
+      const body = await readJsonBody(req);
+      const sess = await createSession(body);
+      sendJson(res, 200, { session: sess, sessions });
+      return true;
+    }
+
+    const clearMatch = pathname.match(/^\/api\/console\/sessions\/([^/]+)\/clear$/);
+    if (req.method === "POST" && clearMatch) {
+      sendJson(res, 200, await clearSessionMessages(decodeURIComponent(clearMatch[1])));
+      return true;
+    }
+
+    const delMatch = pathname.match(/^\/api\/console\/sessions\/([^/]+)$/);
+    if (req.method === "DELETE" && delMatch) {
+      sendJson(res, 200, await deleteSession(decodeURIComponent(delMatch[1])));
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/screen/black") {
+      const resBlack = await ensurePhoneBlackScreen();
+      broadcastState("main");
+      sendJson(res, resBlack.ok ? 200 : 500, { ...resBlack, blackScreen: getBlackScreenStatus() });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/screen/wake") {
+      const resWake = await stopBlackScreenAndWake();
+      broadcastState("main");
+      sendJson(res, 200, { ...resWake, blackScreen: getBlackScreenStatus() });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/screen/auto") {
+      const body = await readJsonBody(req);
+      await setAutoBlackScreen(Boolean(body.enabled));
+      broadcastState("main");
+      sendJson(res, 200, { blackScreen: getBlackScreenStatus() });
+      return true;
+    }
+
+    sendJson(res, 404, { error: "console route not found" });
+    return true;
+  }
+
+  function notifyExternalStateChange() {
+    broadcastState(liveProgress.sessionId || "main");
+  }
+
+  return {
+    handleRoute,
+    notifyExternalStateChange,
+    buildStateSnapshot
+  };
+}
+
+module.exports = { createConsoleHub };

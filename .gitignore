@@ -1,0 +1,9 @@
+.DS_Store
+.env
+data/
+node_modules/
+build/
+dist/
+*.keystore
+*.apk
+*.zip
