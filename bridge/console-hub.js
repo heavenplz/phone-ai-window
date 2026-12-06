@@ -67,6 +67,7 @@ function createConsoleHub(deps) {
   let paused = false;
   let pausedSessionId = "";
   let runningConsole = false;
+  let lastFinishedAt = "";
   let coalesceTimer = null;
   const sessionQueues = new Map(); // sessionId -> Array<{ msgId, text, createdAt }>
 
@@ -209,6 +210,7 @@ function createConsoleHub(deps) {
       status: isRunning ? "running" : paused ? "paused" : "idle",
       paused,
       pausedSessionId,
+      lastFinishedAt,
       activeTask: isRunning
         ? {
             active: true,
@@ -390,6 +392,7 @@ function createConsoleHub(deps) {
           steps: finishedSteps,
           text: finalText
         });
+        lastFinishedAt = new Date().toISOString();
       }
 
       broadcastState(sid);

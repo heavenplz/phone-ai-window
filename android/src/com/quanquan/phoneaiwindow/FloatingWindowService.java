@@ -80,6 +80,8 @@ public class FloatingWindowService extends Service {
     private String currentShortLabel = "待机中";
     private int currentUnread = 0;
     private boolean currentBlackScreen = false;
+    private String latestFinishedAt = "";
+    private String seenFinishedAt = "";
     private String lastNotifText = "";
     private ScheduledExecutorService statusPoller;
 
@@ -559,6 +561,7 @@ public class FloatingWindowService extends Service {
             if (expandedContainer == null || bubbleContainer == null) return;
             isMinimized = false;
             currentUnread = 0;
+            seenFinishedAt = latestFinishedAt;
             bubbleContainer.setVisibility(View.GONE);
 
             int w = (int) (screenW * 0.94f);
@@ -589,8 +592,14 @@ public class FloatingWindowService extends Service {
     private void refreshVisualBadges() {
         int dotColor = Color.parseColor("#10B981");
         int borderColor = Color.parseColor("#3B82F6");
+        int bubbleBg = Color.parseColor("#EB131B2E");
+        String dotChar = "●";
         String pillText = "AI 待机";
         String titleSuffix = "待机";
+
+        boolean hasCompletedUnread = isMinimized && (
+            currentUnread > 0 || (!latestFinishedAt.isEmpty() && !latestFinishedAt.equals(seenFinishedAt))
+        );
 
         if (currentBlackScreen) {
             dotColor = Color.parseColor("#A78BFA");
@@ -607,11 +616,13 @@ public class FloatingWindowService extends Service {
             borderColor = Color.parseColor("#D97706");
             pillText = "AI 暂停";
             titleSuffix = "已暂停";
-        } else if (currentUnread > 0 && isMinimized) {
-            dotColor = Color.parseColor("#34D399");
+        } else if (hasCompletedUnread) {
+            dotColor = Color.parseColor("#6EE7B7");
             borderColor = Color.parseColor("#10B981");
-            pillText = "AI 待机";
-            titleSuffix = "待机（有新回复）";
+            bubbleBg = Color.parseColor("#EB064E3B");
+            dotChar = "✓";
+            pillText = "AI 已完成";
+            titleSuffix = "已完成";
         }
 
         if (headerDot != null) headerDot.setTextColor(dotColor);
@@ -619,10 +630,13 @@ public class FloatingWindowService extends Service {
             String shortT = titleSuffix.length() > 14 ? titleSuffix.substring(0, 14) + "…" : titleSuffix;
             headerTitle.setText("AI 控制窗 · " + shortT);
         }
-        if (bubbleDot != null) bubbleDot.setTextColor(dotColor);
+        if (bubbleDot != null) {
+            bubbleDot.setText(dotChar);
+            bubbleDot.setTextColor(dotColor);
+        }
         if (bubbleLabel != null) bubbleLabel.setText(pillText);
         if (bubbleContainer != null) {
-            bubbleContainer.setBackground(roundedBg(Color.parseColor("#EB131B2E"), 24, borderColor, 2));
+            bubbleContainer.setBackground(roundedBg(bubbleBg, 24, borderColor, 2));
             if (isMinimized && bubbleContainer.getVisibility() == View.VISIBLE) {
                 bubbleContainer.post(() -> {
                     if (bubbleContainer == null || bubbleParams == null || !isMinimized) return;
@@ -674,18 +688,34 @@ public class FloatingWindowService extends Service {
                 }
                 JSONObject json = new JSONObject(sb.toString());
                 String st = json.optString("status", "idle");
+                String finAt = json.optString("lastFinishedAt", "");
                 JSONObject activeTask = json.optJSONObject("activeTask");
                 String step = activeTask != null ? activeTask.optString("currentStep", "") : "";
                 JSONObject bs = json.optJSONObject("blackScreen");
                 boolean bsActive = bs != null && bs.optBoolean("active", false);
 
                 mainHandler.post(() -> {
-                    if (!isMinimized) return;
-                    boolean justFinished = "running".equals(currentStatus) && "idle".equals(st);
+                    if (!isMinimized) {
+                        if (!finAt.isEmpty()) {
+                            latestFinishedAt = finAt;
+                            seenFinishedAt = finAt;
+                        }
+                        return;
+                    }
+                    boolean justFinished = ("running".equals(currentStatus) && "idle".equals(st))
+                        || (!finAt.isEmpty() && !finAt.equals(latestFinishedAt) && !finAt.equals(seenFinishedAt));
                     boolean changed = !st.equals(currentStatus)
                         || bsActive != currentBlackScreen
                         || !step.equals(currentShortLabel)
+                        || !finAt.equals(latestFinishedAt)
                         || justFinished;
+                    if (!finAt.isEmpty()) {
+                        if (seenFinishedAt.isEmpty() && !"running".equals(currentStatus) && latestFinishedAt.isEmpty()) {
+                            // 首次最小化初始化基线，不把历史旧消息误报成刚完成
+                            seenFinishedAt = finAt;
+                        }
+                        latestFinishedAt = finAt;
+                    }
                     if (justFinished) {
                         currentUnread = Math.max(1, currentUnread);
                     }
