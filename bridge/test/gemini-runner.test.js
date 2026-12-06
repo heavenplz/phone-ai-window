@@ -3,7 +3,7 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { runGeminiPrompt } = require("../gemini-runner");
+const { runGeminiPrompt, parseGeminiUsageOutput } = require("../gemini-runner");
 
 async function fakeCli(t, body) {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "feishu-agy-test-"));
@@ -80,4 +80,18 @@ test("timeoutMs=0 disables timeout and passes --print-timeout 0s", async (t) => 
   const args = JSON.parse(await fs.readFile(path.join(options.cwd, "args.json"), "utf8"));
   assert.deepEqual(args, ["--disable-slash-commands", "--input-format", "stream-json",
     "--output-format", "stream-json", "--print-timeout", "0s"]);
+});
+
+test("parseGeminiUsageOutput extracts 5-hour and weekly remaining quota", () => {
+  const sample = [
+    "Gemini Models\tWeekly Limit Remaining\t89%\t2026-12-13T02:47:06Z",
+    "Gemini Models\tFive Hour Limit Remaining\t83%\t2026-12-06T12:47:06Z",
+    "Claude and GPT models\tWeekly Limit Remaining\t100%\t1970-01-01T00:00:00Z"
+  ].join("\n");
+  const parsed = parseGeminiUsageOutput(sample);
+  assert.equal(parsed.ok, true);
+  assert.equal(parsed.fiveHourRemaining, 83);
+  assert.equal(parsed.fiveHourResetAt, "2026-12-06T12:47:06Z");
+  assert.equal(parsed.weeklyRemaining, 89);
+  assert.equal(parsed.weeklyResetAt, "2026-12-13T02:47:06Z");
 });

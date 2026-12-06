@@ -7,7 +7,7 @@ const crypto = require("crypto");
 const { spawn } = require("child_process");
 const Lark = require("@larksuiteoapi/node-sdk");
 const { trimHistoryForPrompt: boundedHistory, codexExecutionResult } = require("./bridge-runtime");
-const { runGeminiPrompt } = require("./gemini-runner");
+const { runGeminiPrompt, fetchGeminiQuota } = require("./gemini-runner");
 const { createConsoleHub } = require("./console-hub");
 const {
   startPhoneEmergencyStop,
@@ -2432,6 +2432,11 @@ const consoleHub = createConsoleHub({
   getPhoneStatus: () => getPhoneAdbStatus({
     adbBin: config.phoneEstopAdbBin,
     preferredSerial: config.phoneEstopSerial
+  }),
+  getGeminiQuota: () => fetchGeminiQuota({
+    bin: config.geminiBin,
+    cwd: config.codexWorkdir,
+    httpsProxy: config.geminiHttpsProxy
   }),
   reconnectPhone: async (address) => {
     const res = await reconnectPhoneAdb({

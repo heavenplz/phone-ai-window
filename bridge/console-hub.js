@@ -54,6 +54,7 @@ function createConsoleHub(deps) {
     setAutoBlackScreen,
     getPhoneStatus,
     reconnectPhone,
+    getGeminiQuota,
     parseInterruptCommand,
     parseInstantPhoneScreenCommand
   } = deps;
@@ -69,6 +70,8 @@ function createConsoleHub(deps) {
   let runningConsole = false;
   let lastFinishedAt = "";
   let coalesceTimer = null;
+  let quotaCache = null;
+  let quotaInflight = null;
   const sessionQueues = new Map(); // sessionId -> Array<{ msgId, text, createdAt }>
 
   let liveProgress = {
@@ -198,6 +201,28 @@ function createConsoleHub(deps) {
     }
   }
 
+  async function refreshGeminiQuota(force = false) {
+    if (typeof getGeminiQuota !== "function") return null;
+    if (!force && quotaCache && Date.now() - quotaCache._ts < 60000) {
+      return quotaCache.data;
+    }
+    if (quotaInflight) return quotaInflight;
+    quotaInflight = Promise.resolve()
+      .then(() => getGeminiQuota())
+      .then((data) => {
+        if (data && data.ok) {
+          quotaCache = { _ts: Date.now(), data };
+          broadcast("quota_updated", data);
+        }
+        return data;
+      })
+      .catch(() => quotaCache?.data || null)
+      .finally(() => {
+        quotaInflight = null;
+      });
+    return quotaInflight;
+  }
+
   function buildStateSnapshot(sessionId = "main") {
     const sess = getSession(sessionId) || { id: "main", title: "主控制窗", engine: "gemini" };
     const active = getActiveTaskStatus();
@@ -211,6 +236,7 @@ function createConsoleHub(deps) {
       paused,
       pausedSessionId,
       lastFinishedAt,
+      quota: quotaCache?.data || null,
       activeTask: isRunning
         ? {
             active: true,
@@ -396,6 +422,9 @@ function createConsoleHub(deps) {
       }
 
       broadcastState(sid);
+      if (engine === "gemini") {
+        refreshGeminiQuota(true).catch(() => {});
+      }
     }
 
     // 如果执行期间又有新追问排队且未暂停，自动接着执行下一批
@@ -778,6 +807,13 @@ function createConsoleHub(deps) {
     if (req.method === "GET" && pathname === "/api/console/phone/status") {
       const phone = await getPhoneStatus();
       sendJson(res, 200, { phone, blackScreen: getBlackScreenStatus() });
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/console/quota") {
+      const force = url.searchParams.get("refresh") === "1";
+      const quota = await refreshGeminiQuota(force);
+      sendJson(res, 200, { quota });
       return true;
     }
 

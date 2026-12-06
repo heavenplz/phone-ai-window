@@ -1,4 +1,4 @@
-const { spawn } = require("node:child_process");
+const { spawn, execFile } = require("node:child_process");
 const { createInterface } = require("node:readline");
 
 function geminiEnvironment(httpsProxy) {
@@ -183,4 +183,72 @@ function runGeminiPrompt(prompt, { bin, cwd, timeoutMs = 600000, httpsProxy, mod
   });
 }
 
-module.exports = { runGeminiPrompt };
+function parseGeminiUsageOutput(stdout) {
+  const items = [];
+  let fiveHourRemaining = null;
+  let fiveHourResetAt = "";
+  let weeklyRemaining = null;
+  let weeklyResetAt = "";
+
+  for (const rawLine of String(stdout || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const cols = line.split(/\t+/).map((s) => s.trim()).filter(Boolean);
+    if (cols.length < 3) continue;
+    const group = cols[0];
+    const metric = cols[1];
+    const pctMatch = cols[2].match(/(\d+(?:\.\d+)?)\s*%/);
+    if (!pctMatch) continue;
+    const remaining = Math.round(Number(pctMatch[1]));
+    const resetAt = cols[3] && !cols[3].startsWith("1970-01-01") ? cols[3] : "";
+    items.push({ group, metric, remaining, resetAt });
+
+    if (/gemini/i.test(group)) {
+      if (/five\s*hour|5\s*h/i.test(metric)) {
+        fiveHourRemaining = remaining;
+        fiveHourResetAt = resetAt;
+      } else if (/weekly|week/i.test(metric)) {
+        weeklyRemaining = remaining;
+        weeklyResetAt = resetAt;
+      }
+    }
+  }
+
+  return {
+    ok: fiveHourRemaining !== null || weeklyRemaining !== null || items.length > 0,
+    fiveHourRemaining,
+    fiveHourResetAt,
+    weeklyRemaining,
+    weeklyResetAt,
+    items
+  };
+}
+
+function fetchGeminiQuota({ bin, cwd, httpsProxy, timeoutMs = 15000 } = {}) {
+  return new Promise((resolve) => {
+    execFile(
+      bin,
+      ["-p", "/usage", "--print-timeout", `${Math.max(5, Math.ceil(timeoutMs / 1000))}s`],
+      { cwd, env: geminiEnvironment(httpsProxy), timeout: timeoutMs },
+      (error, stdout, stderr) => {
+        const parsed = parseGeminiUsageOutput(stdout);
+        if (parsed.ok) {
+          resolve({ ...parsed, fetchedAt: new Date().toISOString(), error: "" });
+          return;
+        }
+        resolve({
+          ok: false,
+          fiveHourRemaining: null,
+          fiveHourResetAt: "",
+          weeklyRemaining: null,
+          weeklyResetAt: "",
+          items: [],
+          fetchedAt: new Date().toISOString(),
+          error: (error?.message || String(stderr || "").trim() || "无法读取 Gemini 用量").slice(0, 160)
+        });
+      }
+    );
+  });
+}
+
+module.exports = { runGeminiPrompt, parseGeminiUsageOutput, fetchGeminiQuota };

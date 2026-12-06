@@ -54,19 +54,22 @@
   .status-pill.idle .dot { background: var(--green); }
   @keyframes pulse { 0%,100% { opacity: 1; transform: scale(1); } 50% { opacity: .45; transform: scale(.8); } }
 
-  .engine-seg {
-    display: inline-flex; align-items: center; gap: 2px;
-    background: rgba(15, 23, 42, 0.85); border: 1px solid var(--border);
-    border-radius: 8px; padding: 2px; flex-shrink: 0;
+  .quota-pill {
+    display: inline-flex; align-items: center; gap: 4px;
+    background: rgba(56, 189, 248, 0.14); color: #7dd3fc;
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: 999px; padding: 3px 9px; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; white-space: nowrap;
   }
-  .engine-opt {
-    border: none; background: transparent; color: var(--muted);
-    font-size: 11px; font-weight: 600; padding: 3px 6px; border-radius: 6px;
-    cursor: pointer; line-height: 1.1; white-space: nowrap;
+  .quota-pill.ok { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.32); }
+  .quota-pill.warn { background: rgba(245, 158, 11, 0.18); color: #fcd34d; border-color: rgba(245, 158, 11, 0.35); }
+  .quota-pill.low { background: rgba(239, 68, 68, 0.20); color: #fca5a5; border-color: rgba(239, 68, 68, 0.40); }
+  .quota-detail {
+    display: none; margin-top: 6px; padding: 5px 9px; border-radius: 8px;
+    background: rgba(15, 23, 42, 0.78); border: 1px solid var(--border);
+    font-size: 11.5px; color: #cbd5e1;
   }
-  .engine-opt.active {
-    background: var(--blue); color: #fff;
-  }
+  .quota-detail.open { display: block; }
   .phone-badge {
     margin-left: auto; font-size: 11.5px; padding: 3px 8px; border-radius: 999px;
     background: rgba(148,163,184,0.14); color: var(--muted); cursor: pointer;
@@ -257,12 +260,10 @@
   <div class="header">
     <div class="top-row">
       <span class="status-pill idle" id="statusPill"><span class="dot"></span><span id="statusLabel">AI 待机</span></span>
-      <div class="engine-seg" id="engineSeg">
-        <button type="button" class="engine-opt active" data-engine="gemini" onclick="changeEngine('gemini')">Gemini</button>
-        <button type="button" class="engine-opt" data-engine="codex" onclick="changeEngine('codex')">Codex</button>
-      </div>
+      <button type="button" class="quota-pill" id="quotaPill" onclick="onQuotaClick()">✦ Gemini 用量...</button>
       <button class="phone-badge" id="phoneBadge" onclick="reconnectPhone()">📱 检测手机...</button>
     </div>
+    <div class="quota-detail" id="quotaDetail"></div>
 
     <div class="ctrl-row">
       <button class="btn green" id="btnStart" onclick="doStart()">▶ 开始</button>
@@ -281,11 +282,10 @@
 
   <div class="chat-scroll" id="chatList">
     <div class="msg assistant" id="welcomeMsg">
-      <div>通用手机 AI 控制窗已连接 Mac（复用你已登录的 Gemini / Codex / Claude）。</div>
+      <div>通用手机 AI 控制窗已连接 Mac（Gemini）。</div>
       <div style="margin-top:4px;color:#cbd5e1;font-size:12.5px">
-        • 可直接下令操作手机任意 App（例如：回复微信、总结微信群聊、处理闲鱼、查资料）<br/>
-        • 支持一句话一句话连续追加；执行中可随时点 <b>⏸ 暂停 / ⚡ 纠偏 / ⏹ 停止 / 🌙 黑屏</b><br/>
-        • 点窗口顶部「<b>−</b>」即可最小化成悬浮球后台运行，不挡手机操作，点悬浮球随时恢复
+        • 可直接下令操作手机任意 App（微信回复、总结群聊、处理闲鱼、查资料等）<br/>
+        • 支持连续追加指令；点击窗口外部自动最小化成悬浮球，点悬浮球 0 延迟恢复
       </div>
     </div>
     <div class="working-card" id="workingCard">
@@ -489,9 +489,9 @@ function renderState(snap) {
     btnStart.disabled = isRunning;
   }
 
-  // Engine segmented toggle
-  if (state.session && state.session.id === currentSessionId && state.session.engine) {
-    renderEngineSeg(state.session.engine);
+  // Gemini quota
+  if (state.quota) {
+    renderQuota(state.quota);
   }
 
   // Black screen button
@@ -635,6 +635,8 @@ function connectSSE() {
         if (p.role === "assistant" && (document.hidden || window.__isMinimized)) {
           unreadWhileMinimized += 1;
         }
+      } else if (msg.type === "quota_updated") {
+        renderQuota(p);
       } else if (msg.type === "queue_updated") {
         if (!p.sessionId || p.sessionId === currentSessionId) renderQueue(p);
       } else if (msg.type === "session_cleared") {
@@ -680,17 +682,65 @@ async function doStop() {
 async function clearQueue() {
   try { const r = await api("/api/console/queue/clear", { sessionId: currentSessionId }); renderQueue(r.queue); } catch {}
 }
-function renderEngineSeg(engine) {
-  currentEngine = engine || "gemini";
-  document.querySelectorAll("#engineSeg .engine-opt").forEach(btn => {
-    btn.classList.toggle("active", btn.dataset.engine === currentEngine);
-  });
+function fmtResetTime(iso) {
+  if (!iso) return "";
+  try {
+    const d = new Date(iso);
+    const pad = (n) => String(n).padStart(2, "0");
+    const now = new Date();
+    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    return sameDay
+      ? `${pad(d.getHours())}:${pad(d.getMinutes())}`
+      : `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  } catch { return ""; }
 }
 
-async function changeEngine(engine) {
-  if (engine === currentEngine) return;
-  renderEngineSeg(engine);
-  try { const r = await api("/api/console/engine", { sessionId: currentSessionId, engine }); if (r.state) renderState(r.state); } catch (e) { alert(e.message); }
+function renderQuota(q) {
+  const pill = document.getElementById("quotaPill");
+  const detail = document.getElementById("quotaDetail");
+  if (!pill) return;
+  if (!q || !q.ok) {
+    pill.className = "quota-pill";
+    pill.textContent = "✦ Gemini 余量(点刷新)";
+    if (detail) detail.textContent = q && q.error ? `获取用量失败：${q.error}` : "点击上方胶囊刷新 Gemini 剩余额度";
+    return;
+  }
+  const h5 = q.fiveHourRemaining;
+  const wk = q.weeklyRemaining;
+  const parts = [];
+  if (h5 !== null && h5 !== undefined) parts.push(`5h ${h5}%`);
+  if (wk !== null && wk !== undefined) parts.push(`周 ${wk}%`);
+  const minPct = Math.min(h5 ?? 100, wk ?? 100);
+  pill.className = `quota-pill ${minPct < 15 ? "low" : minPct < 40 ? "warn" : "ok"}`;
+  pill.textContent = `✦ Gemini ${parts.join(" · ") || "在线"}`;
+
+  if (detail) {
+    const dParts = [];
+    if (h5 !== null && h5 !== undefined) {
+      const rt = fmtResetTime(q.fiveHourResetAt);
+      dParts.push(`5小时剩余 ${h5}%${rt ? `（${rt} 重置）` : ""}`);
+    }
+    if (wk !== null && wk !== undefined) {
+      const rt = fmtResetTime(q.weeklyResetAt);
+      dParts.push(`本周剩余 ${wk}%${rt ? `（${rt} 重置）` : ""}`);
+    }
+    detail.textContent = dParts.join(" · ") || "Gemini 额度正常";
+  }
+}
+
+async function refreshQuota(force = false) {
+  try {
+    const res = await api(`/api/console/quota?refresh=${force ? 1 : 0}`);
+    if (res && res.quota) renderQuota(res.quota);
+  } catch {}
+}
+
+async function onQuotaClick() {
+  const detail = document.getElementById("quotaDetail");
+  if (detail) detail.classList.toggle("open");
+  const pill = document.getElementById("quotaPill");
+  if (pill) pill.textContent = "✦ 刷新用量...";
+  await refreshQuota(true);
 }
 async function toggleBlackScreen() {
   const active = Boolean(state.blackScreen && state.blackScreen.active);
@@ -724,7 +774,7 @@ async function newSession() {
   const title = prompt("新会话名称（如：微信群聊、日常任务）", "");
   if (title === null) return;
   try {
-    const res = await api("/api/console/sessions", { title, engine: currentEngine });
+    const res = await api("/api/console/sessions", { title, engine: "gemini" });
     if (res.session) await switchSession(res.session.id);
   } catch (e) { alert(e.message); }
 }
@@ -746,8 +796,9 @@ composer.addEventListener("input", () => {
 });
 
 // 初始化
-loadState(true).then(() => connectSSE());
+loadState(true).then(() => { connectSSE(); refreshQuota(false); });
 setInterval(refreshPhone, 30000);
+setInterval(() => refreshQuota(false), 300000);
 </script>
 </body>
 </html>
