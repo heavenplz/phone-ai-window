@@ -138,4 +138,10 @@ test("createGeminiWorkerPool prewarms, reuses one agy process across turns, and 
   const r3 = await pool.runTurn({ sessionKey: "console:main", prompt: "FULL_3", warmPrompt: "WARM_3", timeoutMs: 5000 });
   assert.equal(r3.ok, true);
   assert.equal(r3.output, "T1:FULL_3");
+
+  // Switching model mid-session spawns a new worker with the requested model and sends full prompt (preserving history)
+  const r4 = await pool.runTurn({ sessionKey: "console:main", model: "gemini-4-neon-xhigh", prompt: "FULL_HIGH", warmPrompt: "WARM_HIGH", timeoutMs: 5000 });
+  assert.equal(r4.ok, true);
+  assert.equal(r4.output, "T1:FULL_HIGH");
+  assert.equal(r4.reusedSession, false);
 });

@@ -82,9 +82,9 @@
   }
   .sse-dot.ok { background: var(--green); }
 
-  /* Controls: 仅保留 2 个互斥按钮（开始/停止、黑屏/亮屏） */
+  /* Controls: 3 个精简按钮（开始/停止、黑屏/亮屏、低/中/高档位） */
   .ctrl-row {
-    display: grid; grid-template-columns: repeat(2, 1fr); gap: 7px; margin-top: 6px;
+    display: grid; grid-template-columns: repeat(3, 1fr); gap: 7px; margin-top: 6px;
   }
   body.in-float .ctrl-row { margin-top: 0; }
   .btn {
@@ -100,6 +100,9 @@
   .btn.purple { background: #7c3aed; }
   .btn.purple.lit { background: #0284c7; }
   .btn.blue { background: #2563eb; }
+  .btn.tier-low { background: #1e293b; color: #cbd5e1; border: 1px solid rgba(148,163,184,0.28); }
+  .btn.tier-mid { background: #1d4ed8; color: #eff6ff; border: 1px solid rgba(96,165,250,0.45); }
+  .btn.tier-high { background: #b45309; color: #fef3c7; border: 1px solid rgba(251,191,36,0.5); }
   .btn.ghost { background: var(--surface2); color: var(--text); border: 1px solid var(--border); }
 
   /* Live ticker */
@@ -314,6 +317,7 @@
     <div class="ctrl-row">
       <button class="btn green" id="btnRunToggle" onclick="toggleStartStop()"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg><span>开始</span></button>
       <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span>黑屏</span></button>
+      <button class="btn tier-low" id="btnTier" onclick="cycleTier()" title="切换模型档位：低(Hydrogen M) / 中(Neon M) / 高(Neon XHigh)"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="6" y1="19" x2="6" y2="14"/><line x1="12" y1="19" x2="12" y2="10" opacity="0.28"/><line x1="18" y1="19" x2="18" y2="5" opacity="0.28"/></svg><span>低档</span></button>
     </div>
 
     <div class="ticker hidden" id="tickerBar" onclick="toggleStepsDrawer()">
@@ -512,8 +516,10 @@ function appendMessageEl(msg) {
     }</details>`;
   }
   if (msg.role !== "system") {
+    const tierNames = { low: "低档", mid: "中档", high: "高档" };
+    const tierTag = msg.tier && tierNames[msg.tier] ? `<span>${tierNames[msg.tier]}</span>` : "";
     const tag = msg.engine ? `<span>${esc(msg.engine)}</span>` : "";
-    html += `<div class="msg-meta">${tag}<span>${esc(fmtTime(msg.createdAt))}</span></div>`;
+    html += `<div class="msg-meta">${tag}${tierTag}<span>${esc(fmtTime(msg.createdAt))}</span></div>`;
   }
   div.innerHTML = html;
 
@@ -576,6 +582,10 @@ function renderState(snap) {
   if (state.quota) {
     renderQuota(state.quota);
   }
+
+  // Tier button (低 / 中 / 高)
+  const tier = (state.session && state.session.tier) || "low";
+  renderTierButton(tier);
 
   // Black screen button
   const bs = state.blackScreen || {};
@@ -925,6 +935,30 @@ async function toggleBlackScreen() {
     const res = await api(active ? "/api/console/screen/wake" : "/api/console/screen/black", {});
     if (res.blackScreen) renderState({ blackScreen: res.blackScreen });
   } catch (e) { alert("切换黑屏失败: " + e.message); }
+}
+function renderTierButton(tier) {
+  const btn = document.getElementById("btnTier");
+  if (!btn) return;
+  const t = (tier === "mid" || tier === "high") ? tier : "low";
+  const cfg = {
+    low:  { cls: "btn tier-low",  label: "低档", o2: "0.28", o3: "0.28" },
+    mid:  { cls: "btn tier-mid",  label: "中档", o2: "1",    o3: "0.28" },
+    high: { cls: "btn tier-high", label: "高档", o2: "1",    o3: "1" }
+  }[t];
+  btn.className = cfg.cls;
+  btn.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="6" y1="19" x2="6" y2="14"/><line x1="12" y1="19" x2="12" y2="10" opacity="${cfg.o2}"/><line x1="18" y1="19" x2="18" y2="5" opacity="${cfg.o3}"/></svg><span>${cfg.label}</span>`;
+}
+async function cycleTier() {
+  const cur = (state.session && state.session.tier) || "low";
+  const next = cur === "low" ? "mid" : cur === "mid" ? "high" : "low";
+  renderTierButton(next);
+  try {
+    const res = await api("/api/console/tier", { sessionId: currentSessionId, tier: next });
+    if (res.state) renderState(res.state);
+  } catch (e) {
+    renderTierButton(cur);
+    alert("切换档位失败: " + e.message);
+  }
 }
 async function toggleAutoBlackScreen() {
   const next = !(state.blackScreen && state.blackScreen.auto);

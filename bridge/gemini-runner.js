@@ -267,14 +267,14 @@ function createGeminiWorkerPool({
   let prewarmTimer = null;
   let disposed = false;
 
-  function buildArgs() {
+  function buildArgs(workerModel = model) {
     const args = [
       "--disable-slash-commands",
       "--input-format", "stream-json",
       "--output-format", "stream-json",
       "--print-timeout", "0s"
     ];
-    if (model) args.push("--model", model);
+    if (workerModel) args.push("--model", workerModel);
     if (effort) args.push("--effort", effort);
     return args;
   }
@@ -306,8 +306,8 @@ function createGeminiWorkerPool({
     worker.idleTimer.unref();
   }
 
-  function spawnWorker() {
-    const child = spawn(bin, buildArgs(), {
+  function spawnWorker(workerModel = model) {
+    const child = spawn(bin, buildArgs(workerModel), {
       cwd,
       env: geminiEnvironment(httpsProxy),
       stdio: ["pipe", "pipe", "pipe"],
@@ -317,6 +317,7 @@ function createGeminiWorkerPool({
       child,
       lines: null,
       sessionKey: "",
+      model: workerModel || "",
       dead: false,
       busy: false,
       turnCount: 0,
@@ -498,19 +499,20 @@ function createGeminiWorkerPool({
     });
   }
 
-  async function runTurn({ sessionKey = "", prompt, warmPrompt = "", timeoutMs = 600000, signal, onProgress }) {
+  async function runTurn({ sessionKey = "", model: turnModel, prompt, warmPrompt = "", timeoutMs = 600000, signal, onProgress }) {
     if (signal?.aborted) {
       const abortReason = String(signal.reason || "用户主动停止");
       return { ok: false, aborted: true, abortReason, output: abortReason };
     }
     const key = String(sessionKey || "").trim();
+    const targetModel = turnModel !== undefined ? String(turnModel || "") : String(model || "");
     let worker = null;
     let reusedSession = false;
     let reusedStandby = false;
 
     if (key && sessionWorkers.has(key)) {
       const existing = sessionWorkers.get(key);
-      if (!existing.dead && !existing.busy && existing.turnCount < maxTurnsPerWorker) {
+      if (!existing.dead && !existing.busy && existing.model === targetModel && existing.turnCount < maxTurnsPerWorker) {
         worker = existing;
         reusedSession = existing.turnCount > 0;
       } else if (!existing.busy) {
@@ -518,14 +520,14 @@ function createGeminiWorkerPool({
       }
     }
 
-    if (!worker && standby && !standby.dead && !standby.busy) {
+    if (!worker && standby && !standby.dead && !standby.busy && standby.model === targetModel) {
       worker = standby;
       standby = null;
       reusedStandby = true;
     }
 
     if (!worker) {
-      worker = spawnWorker();
+      worker = spawnWorker(targetModel);
     }
 
     if (key) {
@@ -543,7 +545,7 @@ function createGeminiWorkerPool({
     });
 
     if (!first.ok && first.canRetryFresh && !signal?.aborted) {
-      const fresh = spawnWorker();
+      const fresh = spawnWorker(targetModel);
       if (key) {
         fresh.sessionKey = key;
         sessionWorkers.set(key, fresh);

@@ -26,6 +26,7 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
   const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "console-hub-test-"));
   const seenPrompts = [];
   const seenImages = [];
+  const seenTiers = [];
   let activeAbort = null;
   let blackScreen = { active: false, auto: false, serial: "" };
 
@@ -34,8 +35,9 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     htmlFile: path.resolve(__dirname, "..", "console-web.html"),
     consoleToken: "secret-tok-123",
     coalesceMs: 60,
-    runTask: async ({ text, images, onProgress }) => {
+    runTask: async ({ text, tier, images, onProgress }) => {
       seenPrompts.push(text);
+      seenTiers.push(tier);
       seenImages.push(images || []);
       onProgress({ kind: "tool", summary: "正在打开微信" });
       onProgress({ kind: "delta", textDelta: "收到：", summary: "正在生成回复…" });
@@ -155,6 +157,22 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(seenImages[seenImages.length - 1].length, 1);
     assert.ok(fsSync.existsSync(seenImages[seenImages.length - 1][0].path));
+
+    // 6. Tier switching (low -> mid -> high) persists and forwards tier to runTask
+    assert.equal(seenTiers[0], "low");
+    const tierRes = await (await fetch(`${baseUrl}/api/console/tier`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
+      body: JSON.stringify({ sessionId: "main", tier: "high" })
+    })).json();
+    assert.equal(tierRes.session.tier, "high");
+    await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
+      body: JSON.stringify({ sessionId: "main", text: "高难度任务" })
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    assert.equal(seenTiers[seenTiers.length - 1], "high");
   } finally {
     server.close();
     await fs.rm(dir, { recursive: true, force: true });

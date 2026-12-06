@@ -58,6 +58,11 @@ const config = {
   geminiTimeoutMs: parseTimeoutMs(process.env.GEMINI_CLI_TIMEOUT_MS || process.env.GEMINI_TIMEOUT_MS, codexTimeoutMs),
   geminiHttpsProxy: process.env.GEMINI_CLI_HTTPS_PROXY || "",
   geminiModel: process.env.GEMINI_CLI_MODEL !== undefined ? process.env.GEMINI_CLI_MODEL : "gemini-4-hydrogen-medium",
+  geminiTierModels: {
+    low: process.env.GEMINI_MODEL_LOW || (process.env.GEMINI_CLI_MODEL !== undefined ? process.env.GEMINI_CLI_MODEL : "gemini-4-hydrogen-medium"),
+    mid: process.env.GEMINI_MODEL_MID || "gemini-4-neon-medium",
+    high: process.env.GEMINI_MODEL_HIGH || "gemini-4-neon-xhigh"
+  },
   geminiEffort: process.env.GEMINI_CLI_EFFORT || "",
   geminiWarmPool: parseBool(process.env.GEMINI_WARM_POOL ?? "1"),
   claudePrefix: process.env.CLAUDE_CODE_PREFIX || "CC",
@@ -352,7 +357,7 @@ async function route(req, res) {
         geminiMs: config.geminiTimeoutMs,
         claudeMs: config.claudeTimeoutMs
       },
-      gemini: geminiPool.getStats(),
+      gemini: { ...geminiPool.getStats(), tiers: config.geminiTierModels },
       phoneEstopEnabled: config.phoneEstopEnabled,
       phoneBlackScreen: getBlackScreenStatus(),
       appIdHash: hashShort(config.appId),
@@ -1636,12 +1641,22 @@ async function runClaudeCode(event, runOptions = {}) {
 
 const FAST_PHONE_HELPER = path.join(__dirname, "scripts", "fast-phone.py");
 
+function resolveGeminiModelForTier(tier) {
+  const key = String(tier || "").trim().toLowerCase();
+  if (key && Object.prototype.hasOwnProperty.call(config.geminiTierModels, key)) {
+    return config.geminiTierModels[key];
+  }
+  return config.geminiModel;
+}
+
 async function runGemini(event, runOptions = {}) {
   const prompt = buildAgentPrompt(event, { agentName: "Gemini", imagesAreCliAttachments: false });
+  const targetModel = resolveGeminiModelForTier(event.tier);
   if (event.channel === "console" && config.geminiWarmPool) {
     const warmPrompt = buildWarmConsoleFollowUp(event);
     return geminiPool.runTurn({
       sessionKey: event.chatId || "console:main",
+      model: targetModel,
       prompt,
       warmPrompt,
       timeoutMs: config.geminiTimeoutMs,
@@ -1654,7 +1669,7 @@ async function runGemini(event, runOptions = {}) {
     cwd: config.codexWorkdir,
     timeoutMs: config.geminiTimeoutMs,
     httpsProxy: config.geminiHttpsProxy,
-    model: config.geminiModel,
+    model: targetModel,
     effort: config.geminiEffort,
     signal: runOptions.signal,
     onProgress: runOptions.onProgress
@@ -2397,7 +2412,7 @@ const consoleHub = createConsoleHub({
   onSessionReset: (sessionId) => {
     geminiPool.resetSession(`console:${sessionId}`);
   },
-  runTask: async ({ sessionId, engine, text, images = [], history, onProgress }) => {
+  runTask: async ({ sessionId, engine, tier = "low", text, images = [], history, onProgress }) => {
     if (readAutoBlackScreenPref() && !blackScreenState.active) {
       await ensurePhoneBlackScreen().catch(() => {});
     }
@@ -2409,6 +2424,7 @@ const consoleHub = createConsoleHub({
       channel: "console",
       chatId: `console:${sessionId}`,
       messageId: `console_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
+      tier,
       text,
       history,
       images: Array.isArray(images) ? images : []

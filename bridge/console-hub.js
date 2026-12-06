@@ -9,6 +9,13 @@ const ENGINE_LABELS = {
   claude: "Claude Code"
 };
 
+const VALID_TIERS = new Set(["low", "mid", "high"]);
+
+function normalizeTier(value) {
+  const v = String(value || "").trim().toLowerCase();
+  return VALID_TIERS.has(v) ? v : "low";
+}
+
 function safeSessionId(value) {
   return String(value || "main").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 64) || "main";
 }
@@ -106,10 +113,14 @@ function createConsoleHub(deps) {
         id: "main",
         title: "主控制窗",
         engine: "gemini",
+        tier: "low",
         createdAt: now,
         updatedAt: now
       });
       await saveSessions();
+    }
+    for (const s of sessions) {
+      if (!VALID_TIERS.has(s.tier)) s.tier = "low";
     }
   }
 
@@ -154,6 +165,7 @@ function createConsoleHub(deps) {
       role: entry.role || "system",
       text: String(entry.text || ""),
       engine: entry.engine || "",
+      tier: entry.tier || "",
       status: entry.status || "ok",
       images: Array.isArray(entry.images) && entry.images.length > 0 ? entry.images : undefined,
       steps: Array.isArray(entry.steps) ? entry.steps : undefined,
@@ -371,6 +383,7 @@ function createConsoleHub(deps) {
 
     const sess = getSession(sid);
     const engine = sess?.engine || "gemini";
+    const tier = normalizeTier(sess?.tier);
     const displayName = ENGINE_LABELS[engine] || engine;
 
     const existingMessages = await loadMessages(sid);
@@ -398,6 +411,7 @@ function createConsoleHub(deps) {
       result = await runTask({
         sessionId: sid,
         engine,
+        tier,
         text: combinedText,
         images: combinedImages,
         history,
@@ -449,6 +463,7 @@ function createConsoleHub(deps) {
         await appendMessage(sid, {
           role: "assistant",
           engine,
+          tier,
           status: result?.ok ? "ok" : "error",
           steps: finishedSteps,
           text: finalText
@@ -662,7 +677,23 @@ function createConsoleHub(deps) {
     return sess;
   }
 
-  async function createSession({ title = "", engine = "gemini" } = {}) {
+  async function switchTier(sessionId, tier) {
+    await ensureInit();
+    const norm = String(tier || "").trim().toLowerCase();
+    if (!VALID_TIERS.has(norm)) {
+      const err = new Error("tier 必须是 low / mid / high");
+      err.status = 400;
+      throw err;
+    }
+    const sess = getSession(sessionId);
+    sess.tier = norm;
+    sess.updatedAt = new Date().toISOString();
+    await saveSessions();
+    broadcastState(sess.id);
+    return sess;
+  }
+
+  async function createSession({ title = "", engine = "gemini", tier = "low" } = {}) {
     await ensureInit();
     const normEngine = ["gemini", "codex", "claude"].includes(String(engine).toLowerCase())
       ? String(engine).toLowerCase()
@@ -672,6 +703,7 @@ function createConsoleHub(deps) {
       id: `s_${Date.now().toString(36)}_${crypto.randomBytes(2).toString("hex")}`,
       title: String(title || "").trim().slice(0, 30) || `新对话 ${sessions.length}`,
       engine: normEngine,
+      tier: normalizeTier(tier),
       createdAt: now,
       updatedAt: now
     };
@@ -934,6 +966,13 @@ function createConsoleHub(deps) {
     if (req.method === "POST" && pathname === "/api/console/engine") {
       const body = await readJsonBody(req);
       const sess = await switchEngine(body.sessionId || "main", body.engine);
+      sendJson(res, 200, { session: sess, state: buildStateSnapshot(sess.id) });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/tier") {
+      const body = await readJsonBody(req);
+      const sess = await switchTier(body.sessionId || "main", body.tier);
       sendJson(res, 200, { session: sess, state: buildStateSnapshot(sess.id) });
       return true;
     }
