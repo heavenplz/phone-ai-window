@@ -1,0 +1,800 @@
+package com.quanquan.phoneaiwindow;
+
+import android.Manifest;
+import android.content.Context;
+import android.content.pm.PackageManager;
+import android.content.res.AssetFileDescriptor;
+import android.media.AudioAttributes;
+import android.media.AudioFocusRequest;
+import android.media.AudioFormat;
+import android.media.AudioManager;
+import android.media.AudioRecord;
+import android.media.MediaPlayer;
+import android.media.MediaRecorder;
+import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.os.VibrationEffect;
+import android.os.Vibrator;
+import android.speech.tts.TextToSpeech;
+
+import com.k2fsa.sherpa.onnx.FeatureConfig;
+import com.k2fsa.sherpa.onnx.KeywordSpotter;
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig;
+import com.k2fsa.sherpa.onnx.KeywordSpotterResult;
+import com.k2fsa.sherpa.onnx.OnlineModelConfig;
+import com.k2fsa.sherpa.onnx.OnlineStream;
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig;
+
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+/**
+ * 手机端语音核心控制器：
+ * 1. 离线「大白大白」唤醒词常驻监听（sherpa-onnx 3.8MB int8 KWS 模型，通话/微信语音自动让麦）
+ * 2. 0ms 本地「在呢」应答 + 自适应静音检测（VAD）录音
+ * 3. 上传 WAV 至 Mac 极速识别（SenseVoice ~120ms），即时语音确认并派发 AI 干活
+ * 4. 任务完成后自动播放自然人声汇报，若 AI 发起反问则自动连麦听下一句
+ */
+public class VoiceController {
+    public enum State {
+        IDLE,
+        WAKE_LISTENING,
+        RECORDING,
+        PROCESSING,
+        SPEAKING
+    }
+
+    public interface Callback {
+        void onVoiceStateChanged(State state, String hint);
+        void onCommandSubmitted(String transcript, String ackText);
+        String getPrimaryBaseUrl();
+        String getFallbackBaseUrl();
+        String getToken();
+        String getActiveSessionId();
+    }
+
+    private static final int SAMPLE_RATE = 16000;
+    private static final int CHUNK_SAMPLES = 1600; // 100ms
+
+    private final Context ctx;
+    private final Callback callback;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private final ExecutorService netExecutor = Executors.newSingleThreadExecutor();
+    private final AudioManager audioManager;
+
+    private volatile State state = State.IDLE;
+    private volatile boolean wakeDesired = false;
+    private volatile boolean isSpeaking = false;
+    private volatile boolean recordingCancelled = false;
+    private volatile boolean destroyed = false;
+
+    private final AtomicBoolean kwsLoopRunning = new AtomicBoolean(false);
+    private final AtomicBoolean captureRunning = new AtomicBoolean(false);
+    private Thread kwsThread;
+    private KeywordSpotter kws;
+    private OnlineStream kwsStream;
+
+    private MediaPlayer activePlayer;
+    private AudioFocusRequest focusRequest;
+    private TextToSpeech fallbackTts;
+    private boolean fallbackTtsReady = false;
+
+    public VoiceController(Context ctx, Callback callback) {
+        this.ctx = ctx.getApplicationContext();
+        this.callback = callback;
+        this.audioManager = (AudioManager) this.ctx.getSystemService(Context.AUDIO_SERVICE);
+    }
+
+    public State getState() {
+        return state;
+    }
+
+    public boolean isWakeEnabled() {
+        return wakeDesired;
+    }
+
+    public boolean hasMicPermission() {
+        return ctx.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED;
+    }
+
+    private void setState(State next, String hint) {
+        state = next;
+        mainHandler.post(() -> {
+            if (!destroyed && callback != null) {
+                callback.onVoiceStateChanged(next, hint);
+            }
+        });
+    }
+
+    public synchronized boolean setWakeWordEnabled(boolean enabled) {
+        if (enabled && !hasMicPermission()) {
+            return false;
+        }
+        wakeDesired = enabled;
+        if (enabled) {
+            if (!captureRunning.get() && !isSpeaking) {
+                startWakeLoop();
+            }
+        } else {
+            stopWakeLoop();
+            if (!captureRunning.get() && !isSpeaking) {
+                setState(State.IDLE, "");
+            }
+        }
+        return true;
+    }
+
+    /** 主动触发一次语音指令（长按小圆点或点语音按钮） */
+    public void triggerPushToTalk() {
+        if (!hasMicPermission()) return;
+        stopPlayback();
+        stopWakeLoop();
+        vibrateBrief(30);
+        playWakeAckThenRecord(false);
+    }
+
+    /** 取消正在进行的录音或播报 */
+    public void cancelActiveVoice() {
+        recordingCancelled = true;
+        stopPlayback();
+        if (wakeDesired) {
+            mainHandler.postDelayed(this::resumeWakeIfNeeded, 250);
+        } else {
+            setState(State.IDLE, "");
+        }
+    }
+
+    /** 播放后端推来的 AI 任务结果语音，若以问号结尾则播完自动连麦听下一句 */
+    public void speakRemoteReply(String audioUrlPath, String fallbackText, boolean expectFollowUp) {
+        if (destroyed) return;
+        if (captureRunning.get()) return; // 正在录音时不打断用户说话
+        stopWakeLoop();
+        setState(State.SPEAKING, "大白播报中…");
+        netExecutor.execute(() -> {
+            File mp3 = downloadVoiceAudio(audioUrlPath);
+            Runnable afterSpeak = () -> {
+                if (destroyed) return;
+                if (expectFollowUp && hasMicPermission()) {
+                    mainHandler.postDelayed(() -> startCommandRecording(true), 360);
+                } else {
+                    mainHandler.postDelayed(this::resumeWakeIfNeeded, 360);
+                }
+            };
+            if (mp3 != null) {
+                playFileMp3(mp3, afterSpeak);
+            } else if (fallbackText != null && !fallbackText.isEmpty()) {
+                speakLocalFallbackTts(fallbackText, afterSpeak);
+            } else {
+                afterSpeak.run();
+            }
+        });
+    }
+
+    private void resumeWakeIfNeeded() {
+        if (destroyed || captureRunning.get() || isSpeaking) return;
+        if (wakeDesired && hasMicPermission()) {
+            startWakeLoop();
+        } else {
+            setState(State.IDLE, "");
+        }
+    }
+
+    private boolean ensureKwsInitialized() {
+        if (kws != null) return true;
+        try {
+            FeatureConfig feat = new FeatureConfig();
+            feat.setSampleRate(SAMPLE_RATE);
+            feat.setFeatureDim(80);
+
+            OnlineTransducerModelConfig trans = new OnlineTransducerModelConfig();
+            trans.setEncoder("kws/encoder.int8.onnx");
+            trans.setDecoder("kws/decoder.onnx");
+            trans.setJoiner("kws/joiner.int8.onnx");
+
+            OnlineModelConfig model = new OnlineModelConfig();
+            model.setTransducer(trans);
+            model.setTokens("kws/tokens.txt");
+            model.setNumThreads(2);
+            model.setProvider("cpu");
+            model.setDebug(false);
+
+            KeywordSpotterConfig cfg = new KeywordSpotterConfig();
+            cfg.setFeatConfig(feat);
+            cfg.setModelConfig(model);
+            cfg.setMaxActivePaths(4);
+            cfg.setKeywordsFile("kws/keywords.txt");
+            cfg.setKeywordsScore(1.5f);
+            cfg.setKeywordsThreshold(0.25f);
+            cfg.setNumTrailingBlanks(1);
+
+            kws = new KeywordSpotter(ctx.getAssets(), cfg);
+            kwsStream = kws.createStream("");
+            return true;
+        } catch (Throwable err) {
+            err.printStackTrace();
+            return false;
+        }
+    }
+
+    private boolean isCallOrCommsActive() {
+        if (audioManager == null) return false;
+        try {
+            int mode = audioManager.getMode();
+            return mode == AudioManager.MODE_IN_CALL
+                || mode == AudioManager.MODE_IN_COMMUNICATION
+                || mode == AudioManager.MODE_RINGTONE;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void startWakeLoop() {
+        if (destroyed || !wakeDesired || !hasMicPermission()) return;
+        if (!kwsLoopRunning.compareAndSet(false, true)) return;
+
+        kwsThread = new Thread(() -> {
+            if (!ensureKwsInitialized()) {
+                kwsLoopRunning.set(false);
+                setState(State.IDLE, "唤醒模型加载失败");
+                return;
+            }
+            setState(State.WAKE_LISTENING, "喊「大白大白」唤醒");
+
+            AudioRecord rec = null;
+            short[] pcm = new short[CHUNK_SAMPLES];
+            float[] floats = new float[CHUNK_SAMPLES];
+
+            try {
+                while (kwsLoopRunning.get() && wakeDesired && !destroyed) {
+                    // 通话或微信语音时自动释放麦克风，绝不抢麦
+                    if (isCallOrCommsActive() || isSpeaking || captureRunning.get()) {
+                        if (rec != null) {
+                            safeReleaseRecord(rec);
+                            rec = null;
+                        }
+                        try { Thread.sleep(400); } catch (InterruptedException ignored) { break; }
+                        continue;
+                    }
+
+                    if (rec == null) {
+                        int minBuf = AudioRecord.getMinBufferSize(
+                            SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                        );
+                        int bufSize = Math.max(minBuf * 2, CHUNK_SAMPLES * 4);
+                        rec = new AudioRecord(
+                            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                            SAMPLE_RATE,
+                            AudioFormat.CHANNEL_IN_MONO,
+                            AudioFormat.ENCODING_PCM_16BIT,
+                            bufSize
+                        );
+                        if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                            safeReleaseRecord(rec);
+                            rec = null;
+                            try { Thread.sleep(1000); } catch (InterruptedException ignored) { break; }
+                            continue;
+                        }
+                        rec.startRecording();
+                        if (kws != null && kwsStream != null) {
+                            kws.reset(kwsStream);
+                        }
+                    }
+
+                    int read = rec.read(pcm, 0, pcm.length);
+                    if (read <= 0) {
+                        if (read < 0) {
+                            safeReleaseRecord(rec);
+                            rec = null;
+                            try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
+                        }
+                        continue;
+                    }
+
+                    if (isSpeaking || captureRunning.get()) continue;
+
+                    for (int i = 0; i < read; i++) {
+                        floats[i] = pcm[i] / 32768.0f;
+                    }
+                    float[] chunk = (read == floats.length) ? floats : java.util.Arrays.copyOf(floats, read);
+                    kwsStream.acceptWaveform(chunk, SAMPLE_RATE);
+
+                    String detected = "";
+                    while (kws.isReady(kwsStream)) {
+                        kws.decode(kwsStream);
+                        KeywordSpotterResult res = kws.getResult(kwsStream);
+                        if (res != null && res.getKeyword() != null && !res.getKeyword().trim().isEmpty()) {
+                            detected = res.getKeyword().trim();
+                            kws.reset(kwsStream);
+                            break;
+                        }
+                    }
+
+                    if (!detected.isEmpty()) {
+                        safeReleaseRecord(rec);
+                        rec = null;
+                        kwsLoopRunning.set(false);
+                        vibrateBrief(40);
+                        playWakeAckThenRecord(false);
+                        return;
+                    }
+                }
+            } catch (Throwable err) {
+                err.printStackTrace();
+            } finally {
+                safeReleaseRecord(rec);
+                kwsLoopRunning.set(false);
+            }
+        }, "dabai-kws");
+        kwsThread.setPriority(Thread.NORM_PRIORITY - 1);
+        kwsThread.start();
+    }
+
+    private void stopWakeLoop() {
+        kwsLoopRunning.set(false);
+        Thread t = kwsThread;
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+            try { t.join(350); } catch (InterruptedException ignored) {}
+        }
+        kwsThread = null;
+    }
+
+    private void playWakeAckThenRecord(boolean isFollowUp) {
+        if (destroyed) return;
+        setState(State.SPEAKING, "在呢");
+        playAssetMp3("wake_ack.mp3", () -> {
+            if (destroyed) return;
+            mainHandler.postDelayed(() -> startCommandRecording(isFollowUp), 140);
+        });
+    }
+
+    private void startCommandRecording(boolean isFollowUp) {
+        if (destroyed || !hasMicPermission()) return;
+        if (!captureRunning.compareAndSet(false, true)) return;
+        recordingCancelled = false;
+        stopWakeLoop();
+        setState(State.RECORDING, isFollowUp ? "继续听你说…" : "大白正在听…");
+
+        new Thread(() -> {
+            AudioRecord rec = null;
+            byte[] wavBytes = null;
+            try {
+                int minBuf = AudioRecord.getMinBufferSize(
+                    SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                );
+                int bufSize = Math.max(minBuf * 2, CHUNK_SAMPLES * 4);
+                rec = new AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+                );
+                if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                    throw new IllegalStateException("AudioRecord init failed");
+                }
+                rec.startRecording();
+
+                ByteArrayOutputStream pcmOut = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 6);
+                short[] buf = new short[CHUNK_SAMPLES]; // 100ms per frame
+
+                double noiseFloor = 400.0;
+                int calibFrames = 0;
+                boolean speechStarted = false;
+                int speechFrames = 0;
+                int silenceFrames = 0;
+                int totalFrames = 0;
+
+                int maxWaitStartFrames = isFollowUp ? 60 : 55; // 5.5~6.0s
+                int silenceStopFrames = 13; // 1.3s pause after speech
+                int maxTotalFrames = 180;   // 18s cap
+
+                while (!recordingCancelled && !destroyed && totalFrames < maxTotalFrames) {
+                    int n = rec.read(buf, 0, buf.length);
+                    if (n <= 0) break;
+                    totalFrames++;
+
+                    double sumSq = 0;
+                    for (int i = 0; i < n; i++) {
+                        int v = buf[i];
+                        sumSq += (double) v * v;
+                        pcmOut.write(v & 0xFF);
+                        pcmOut.write((v >> 8) & 0xFF);
+                    }
+                    double rms = Math.sqrt(sumSq / n);
+
+                    if (!speechStarted && calibFrames < 3) {
+                        noiseFloor = (calibFrames == 0) ? rms : (noiseFloor * 0.6 + rms * 0.4);
+                        calibFrames++;
+                    }
+                    double speechThresh = Math.max(520.0, Math.min(2600.0, noiseFloor * 2.3));
+
+                    if (rms >= speechThresh) {
+                        speechFrames++;
+                        silenceFrames = 0;
+                        if (speechFrames >= 2) {
+                            speechStarted = true;
+                        }
+                    } else {
+                        if (speechStarted) {
+                            silenceFrames++;
+                            if (silenceFrames >= silenceStopFrames) {
+                                break;
+                            }
+                        } else if (totalFrames >= maxWaitStartFrames) {
+                            break;
+                        }
+                    }
+                }
+
+                safeReleaseRecord(rec);
+                rec = null;
+
+                if (!recordingCancelled && speechStarted && speechFrames >= 2) {
+                    wavBytes = wrapPcmAsWav(pcmOut.toByteArray(), SAMPLE_RATE);
+                }
+            } catch (Throwable err) {
+                err.printStackTrace();
+            } finally {
+                safeReleaseRecord(rec);
+                captureRunning.set(false);
+            }
+
+            if (wavBytes == null || destroyed) {
+                resumeWakeIfNeeded();
+                return;
+            }
+            submitVoiceWav(wavBytes);
+        }, "dabai-record").start();
+    }
+
+    private void submitVoiceWav(byte[] wavBytes) {
+        setState(State.PROCESSING, "识别中…");
+        netExecutor.execute(() -> {
+            try {
+                String sessionId = callback != null ? callback.getActiveSessionId() : "main";
+                if (sessionId == null || sessionId.isEmpty()) sessionId = "main";
+                String respStr = postVoiceWavWithFallback(wavBytes, sessionId);
+                if (respStr == null) {
+                    resumeWakeIfNeeded();
+                    return;
+                }
+                JSONObject json = new JSONObject(respStr);
+                if (!json.optBoolean("ok", false) || json.optBoolean("empty", false)) {
+                    resumeWakeIfNeeded();
+                    return;
+                }
+                String text = json.optString("text", "").trim();
+                String ackText = json.optString("ackText", "").trim();
+                String ackAudioUrl = json.optString("ackAudioUrl", "").trim();
+
+                mainHandler.post(() -> {
+                    if (!destroyed && callback != null) {
+                        callback.onCommandSubmitted(text, ackText);
+                    }
+                });
+
+                if (!ackAudioUrl.isEmpty()) {
+                    setState(State.SPEAKING, ackText.isEmpty() ? "收到" : ackText);
+                    File mp3 = downloadVoiceAudio(ackAudioUrl);
+                    if (mp3 != null) {
+                        playFileMp3(mp3, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
+                        return;
+                    }
+                }
+                if (!ackText.isEmpty()) {
+                    speakLocalFallbackTts(ackText, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
+                    return;
+                }
+            } catch (Throwable err) {
+                err.printStackTrace();
+            }
+            resumeWakeIfNeeded();
+        });
+    }
+
+    private String postVoiceWavWithFallback(byte[] wavBytes, String sessionId) {
+        String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4370";
+        String fallback = callback != null ? callback.getFallbackBaseUrl() : "";
+        String tok = callback != null ? callback.getToken() : "";
+        String path = "/api/console/voice/command?sessionId=" + android.net.Uri.encode(sessionId);
+
+        String out = postBinary(primary + path, wavBytes, tok);
+        if (out != null) return out;
+        if (fallback != null && !fallback.isEmpty() && !fallback.equals(primary)) {
+            return postBinary(fallback + path, wavBytes, tok);
+        }
+        return null;
+    }
+
+    private String postBinary(String fullUrl, byte[] data, String tok) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+            conn.setRequestMethod("POST");
+            conn.setConnectTimeout(2500);
+            conn.setReadTimeout(20000);
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "audio/wav");
+            if (tok != null && !tok.isEmpty()) {
+                conn.setRequestProperty("X-Console-Token", tok);
+            }
+            conn.setFixedLengthStreamingMode(data.length);
+            try (OutputStream os = conn.getOutputStream()) {
+                os.write(data);
+            }
+            if (conn.getResponseCode() != 200) return null;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+            )) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private File downloadVoiceAudio(String audioUrlPath) {
+        if (audioUrlPath == null || audioUrlPath.isEmpty()) return null;
+        String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4370";
+        String fallback = callback != null ? callback.getFallbackBaseUrl() : "";
+        String tok = callback != null ? callback.getToken() : "";
+
+        File f = downloadToCache(primary + audioUrlPath, tok);
+        if (f != null) return f;
+        if (fallback != null && !fallback.isEmpty() && !fallback.equals(primary)) {
+            return downloadToCache(fallback + audioUrlPath, tok);
+        }
+        return null;
+    }
+
+    private File downloadToCache(String fullUrl, String tok) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(2500);
+            conn.setReadTimeout(12000);
+            if (tok != null && !tok.isEmpty()) {
+                conn.setRequestProperty("X-Console-Token", tok);
+            }
+            if (conn.getResponseCode() != 200) return null;
+            File outFile = new File(ctx.getCacheDir(), "dabai_tts_" + System.currentTimeMillis() + ".mp3");
+            try (InputStream is = conn.getInputStream(); FileOutputStream fos = new FileOutputStream(outFile)) {
+                byte[] buf = new byte[4096];
+                int r;
+                while ((r = is.read(buf)) != -1) fos.write(buf, 0, r);
+            }
+            return outFile.length() > 100 ? outFile : null;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void playAssetMp3(String assetName, Runnable onDone) {
+        mainHandler.post(() -> {
+            stopPlayback();
+            isSpeaking = true;
+            requestAudioFocus();
+            try {
+                AssetFileDescriptor afd = ctx.getAssets().openFd(assetName);
+                MediaPlayer mp = new MediaPlayer();
+                mp.setAudioAttributes(buildSpeechAudioAttrs());
+                mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
+                afd.close();
+                wirePlayerCallbacks(mp, null, onDone);
+                mp.prepare();
+                mp.start();
+                activePlayer = mp;
+            } catch (Throwable err) {
+                isSpeaking = false;
+                abandonAudioFocus();
+                if (onDone != null) onDone.run();
+            }
+        });
+    }
+
+    private void playFileMp3(File file, Runnable onDone) {
+        mainHandler.post(() -> {
+            stopPlayback();
+            isSpeaking = true;
+            requestAudioFocus();
+            try {
+                MediaPlayer mp = new MediaPlayer();
+                mp.setAudioAttributes(buildSpeechAudioAttrs());
+                mp.setDataSource(file.getAbsolutePath());
+                wirePlayerCallbacks(mp, file, onDone);
+                mp.prepare();
+                mp.start();
+                activePlayer = mp;
+            } catch (Throwable err) {
+                try { file.delete(); } catch (Throwable ignored) {}
+                isSpeaking = false;
+                abandonAudioFocus();
+                if (onDone != null) onDone.run();
+            }
+        });
+    }
+
+    private void wirePlayerCallbacks(MediaPlayer mp, File tempFile, Runnable onDone) {
+        final AtomicBoolean finished = new AtomicBoolean(false);
+        Runnable finish = () -> {
+            if (!finished.compareAndSet(false, true)) return;
+            if (activePlayer == mp) activePlayer = null;
+            try { mp.release(); } catch (Throwable ignored) {}
+            if (tempFile != null) {
+                try { tempFile.delete(); } catch (Throwable ignored) {}
+            }
+            isSpeaking = false;
+            abandonAudioFocus();
+            if (onDone != null) onDone.run();
+        };
+        mp.setOnCompletionListener(p -> finish.run());
+        mp.setOnErrorListener((p, w, e) -> {
+            finish.run();
+            return true;
+        });
+    }
+
+    private void speakLocalFallbackTts(String text, Runnable onDone) {
+        mainHandler.post(() -> {
+            isSpeaking = true;
+            if (fallbackTts == null) {
+                fallbackTts = new TextToSpeech(ctx, status -> {
+                    fallbackTtsReady = (status == TextToSpeech.SUCCESS);
+                    if (fallbackTtsReady) {
+                        fallbackTts.setLanguage(Locale.SIMPLIFIED_CHINESE);
+                        fallbackTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dabai_fb");
+                    }
+                    mainHandler.postDelayed(() -> {
+                        isSpeaking = false;
+                        if (onDone != null) onDone.run();
+                    }, Math.min(4500, Math.max(1200, text.length() * 190L)));
+                });
+            } else if (fallbackTtsReady) {
+                fallbackTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dabai_fb");
+                mainHandler.postDelayed(() -> {
+                    isSpeaking = false;
+                    if (onDone != null) onDone.run();
+                }, Math.min(4500, Math.max(1200, text.length() * 190L)));
+            } else {
+                isSpeaking = false;
+                if (onDone != null) onDone.run();
+            }
+        });
+    }
+
+    private void stopPlayback() {
+        MediaPlayer mp = activePlayer;
+        activePlayer = null;
+        if (mp != null) {
+            try { mp.stop(); } catch (Throwable ignored) {}
+            try { mp.release(); } catch (Throwable ignored) {}
+        }
+        isSpeaking = false;
+        abandonAudioFocus();
+    }
+
+    private AudioAttributes buildSpeechAudioAttrs() {
+        return new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ASSISTANT)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+            .build();
+    }
+
+    private void requestAudioFocus() {
+        if (audioManager == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                focusRequest = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(buildSpeechAudioAttrs())
+                    .build();
+                audioManager.requestAudioFocus(focusRequest);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void abandonAudioFocus() {
+        if (audioManager == null) return;
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && focusRequest != null) {
+                audioManager.abandonAudioFocusRequest(focusRequest);
+                focusRequest = null;
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private void vibrateBrief(int ms) {
+        try {
+            Vibrator vib = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            if (vib == null || !vib.hasVibrator()) return;
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE));
+            } else {
+                vib.vibrate(ms);
+            }
+        } catch (Throwable ignored) {}
+    }
+
+    private static void safeReleaseRecord(AudioRecord rec) {
+        if (rec == null) return;
+        try { rec.stop(); } catch (Throwable ignored) {}
+        try { rec.release(); } catch (Throwable ignored) {}
+    }
+
+    private static byte[] wrapPcmAsWav(byte[] pcm, int sampleRate) {
+        int channels = 1;
+        int bitsPerSample = 16;
+        int byteRate = sampleRate * channels * bitsPerSample / 8;
+        int totalDataLen = pcm.length + 36;
+        byte[] header = new byte[44];
+        header[0] = 'R'; header[1] = 'I'; header[2] = 'F'; header[3] = 'F';
+        header[4] = (byte) (totalDataLen & 0xff);
+        header[5] = (byte) ((totalDataLen >> 8) & 0xff);
+        header[6] = (byte) ((totalDataLen >> 16) & 0xff);
+        header[7] = (byte) ((totalDataLen >> 24) & 0xff);
+        header[8] = 'W'; header[9] = 'A'; header[10] = 'V'; header[11] = 'E';
+        header[12] = 'f'; header[13] = 'm'; header[14] = 't'; header[15] = ' ';
+        header[16] = 16; header[17] = 0; header[18] = 0; header[19] = 0;
+        header[20] = 1; header[21] = 0; // PCM
+        header[22] = (byte) channels; header[23] = 0;
+        header[24] = (byte) (sampleRate & 0xff);
+        header[25] = (byte) ((sampleRate >> 8) & 0xff);
+        header[26] = (byte) ((sampleRate >> 16) & 0xff);
+        header[27] = (byte) ((sampleRate >> 24) & 0xff);
+        header[28] = (byte) (byteRate & 0xff);
+        header[29] = (byte) ((byteRate >> 8) & 0xff);
+        header[30] = (byte) ((byteRate >> 16) & 0xff);
+        header[31] = (byte) ((byteRate >> 24) & 0xff);
+        header[32] = (byte) (channels * bitsPerSample / 8); header[33] = 0;
+        header[34] = (byte) bitsPerSample; header[35] = 0;
+        header[36] = 'd'; header[37] = 'a'; header[38] = 't'; header[39] = 'a';
+        header[40] = (byte) (pcm.length & 0xff);
+        header[41] = (byte) ((pcm.length >> 8) & 0xff);
+        header[42] = (byte) ((pcm.length >> 16) & 0xff);
+        header[43] = (byte) ((pcm.length >> 24) & 0xff);
+
+        byte[] wav = new byte[44 + pcm.length];
+        System.arraycopy(header, 0, wav, 0, 44);
+        System.arraycopy(pcm, 0, wav, 44, pcm.length);
+        return wav;
+    }
+
+    public void destroy() {
+        destroyed = true;
+        wakeDesired = false;
+        recordingCancelled = true;
+        stopWakeLoop();
+        stopPlayback();
+        try {
+            if (kwsStream != null) { kwsStream.release(); kwsStream = null; }
+            if (kws != null) { kws.release(); kws = null; }
+        } catch (Throwable ignored) {}
+        try {
+            if (fallbackTts != null) { fallbackTts.shutdown(); fallbackTts = null; }
+        } catch (Throwable ignored) {}
+        netExecutor.shutdownNow();
+    }
+}

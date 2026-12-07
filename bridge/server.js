@@ -9,6 +9,7 @@ const Lark = require("@larksuiteoapi/node-sdk");
 const { trimHistoryForPrompt: boundedHistory, codexExecutionResult } = require("./bridge-runtime");
 const { runGeminiPrompt, createGeminiWorkerPool, fetchGeminiQuota } = require("./gemini-runner");
 const { createConsoleHub } = require("./console-hub");
+const { createVoiceRuntime } = require("./voice-runtime");
 const {
   startPhoneEmergencyStop,
   reconnectPhoneAdb,
@@ -142,6 +143,12 @@ async function main() {
       geminiPool.prewarm();
     }, 1200);
     warmTimer.unref();
+  }
+  if (voiceRuntime.isAvailable()) {
+    const voiceWarmTimer = setTimeout(() => {
+      voiceRuntime.warm().catch(() => {});
+    }, 2600);
+    voiceWarmTimer.unref();
   }
 
   if (config.eventMode === "websocket" || config.eventMode === "both") {
@@ -2434,7 +2441,13 @@ function cleanupBackgroundHelpers() {
   stopBlackScreenSession();
   stopKeepAwakeProcess();
   geminiPool.disposeAll();
+  voiceRuntime.stop();
 }
+
+const voiceRuntime = createVoiceRuntime({
+  bridgeDir: __dirname,
+  dataDir: DATA_DIR
+});
 
 const geminiPool = createGeminiWorkerPool({
   bin: config.geminiBin,
@@ -2460,6 +2473,7 @@ const consoleHub = createConsoleHub({
   consoleToken: config.consoleToken,
   maxOutputChars: config.maxOutputChars,
   storedMessages: config.storedMessages,
+  voiceRuntime,
   onSessionReset: (sessionId) => {
     geminiPool.resetSession(`console:${sessionId}`);
   },

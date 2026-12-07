@@ -8,8 +8,30 @@ public final class AppConfig {
     private static final String PREFS = "phone_ai_window_prefs";
     private static final String KEY_URL = "server_url";
     private static final String KEY_TOKEN = "console_token";
+    private static final String KEY_WAKE_WORD = "wake_word_enabled";
+    private static final String KEY_AUTO_SPEAK = "voice_auto_speak";
 
     private AppConfig() {}
+
+    public static boolean isWakeWordEnabled(Context ctx) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return sp.getBoolean(KEY_WAKE_WORD, false);
+    }
+
+    public static void setWakeWordEnabled(Context ctx, boolean enabled) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        sp.edit().putBoolean(KEY_WAKE_WORD, enabled).apply();
+    }
+
+    public static boolean isAutoSpeakEnabled(Context ctx) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return sp.getBoolean(KEY_AUTO_SPEAK, true);
+    }
+
+    public static void setAutoSpeakEnabled(Context ctx, boolean enabled) {
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        sp.edit().putBoolean(KEY_AUTO_SPEAK, enabled).apply();
+    }
 
     public static String getServerUrl(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);

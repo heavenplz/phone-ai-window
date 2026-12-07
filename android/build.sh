@@ -28,6 +28,10 @@ EOF
 
 echo "==> 1. Compiling Android resources with aapt2"
 aapt2 compile --dir "$PROJECT_DIR/res" -o "$OUT_DIR/res_compiled/res.zip"
+AAPT_ASSETS_ARGS=()
+if [ -d "$PROJECT_DIR/apk_assets" ]; then
+  AAPT_ASSETS_ARGS=(-A "$PROJECT_DIR/apk_assets")
+fi
 aapt2 link \
   -o "$OUT_DIR/unsigned.apk" \
   -I "$ANDROID_JAR" \
@@ -35,12 +39,23 @@ aapt2 link \
   --java "$OUT_DIR/gen" \
   --min-sdk-version 26 \
   --target-sdk-version 35 \
+  "${AAPT_ASSETS_ARGS[@]}" \
   "$OUT_DIR/res_compiled/res.zip"
+
+SHERPA_JAR="$PROJECT_DIR/third_party/sherpa/aar_extracted/classes.jar"
+KOTLIN_JAR="$PROJECT_DIR/third_party/sherpa/kotlin-stdlib.jar"
+SHERPA_SO="$PROJECT_DIR/third_party/sherpa/aar_extracted/jni/arm64-v8a/libsherpa-onnx-jni.so"
+EXTRA_CP=""
+D8_JARS=()
+if [ -f "$SHERPA_JAR" ] && [ -f "$KOTLIN_JAR" ]; then
+  EXTRA_CP=":$SHERPA_JAR:$KOTLIN_JAR"
+  D8_JARS=("$SHERPA_JAR" "$KOTLIN_JAR")
+fi
 
 echo "==> 2. Compiling Java sources (JDK -> Java 11 bytecode)"
 find "$PROJECT_DIR/src" "$OUT_DIR/gen" -name "*.java" > "$OUT_DIR/sources.list"
 javac --release 11 \
-  -classpath "$ANDROID_JAR" \
+  -classpath "$ANDROID_JAR$EXTRA_CP" \
   -d "$OUT_DIR/classes" \
   @"$OUT_DIR/sources.list"
 
@@ -50,12 +65,17 @@ while IFS= read -r -d '' f; do
   CLASS_FILES+=("$f")
 done < <(find "$OUT_DIR/classes" -name "*.class" -print0)
 
-d8 --min-api 26 --lib "$ANDROID_JAR" --output "$OUT_DIR/dex" "${CLASS_FILES[@]}"
+d8 --min-api 26 --lib "$ANDROID_JAR" --output "$OUT_DIR/dex" "${CLASS_FILES[@]}" "${D8_JARS[@]}"
 
 echo "==> 4. Packaging, aligning, and signing APK"
 cp "$OUT_DIR/unsigned.apk" "$OUT_DIR/unaligned.apk"
-(cd "$OUT_DIR/dex" && zip -q -u "$OUT_DIR/unaligned.apk" classes.dex)
-zipalign -f 4 "$OUT_DIR/unaligned.apk" "$OUT_DIR/aligned.apk"
+(cd "$OUT_DIR/dex" && zip -q -u "$OUT_DIR/unaligned.apk" classes*.dex)
+if [ -f "$SHERPA_SO" ]; then
+  mkdir -p "$OUT_DIR/native/lib/arm64-v8a"
+  cp "$SHERPA_SO" "$OUT_DIR/native/lib/arm64-v8a/libsherpa-onnx-jni.so"
+  (cd "$OUT_DIR/native" && zip -q -u "$OUT_DIR/unaligned.apk" lib/arm64-v8a/libsherpa-onnx-jni.so)
+fi
+zipalign -p -f 4 "$OUT_DIR/unaligned.apk" "$OUT_DIR/aligned.apk"
 
 KEYSTORE="$PROJECT_DIR/debug.keystore"
 if [ ! -f "$KEYSTORE" ]; then

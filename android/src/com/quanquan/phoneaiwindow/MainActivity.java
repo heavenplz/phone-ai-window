@@ -28,6 +28,7 @@ public class MainActivity extends Activity {
     private TextView overlayStatusText;
     private Button btnOverlayPerm;
     private Button btnStart;
+    private Button btnWakeToggle;
     private EditText inputUrl;
     private EditText inputToken;
     private boolean openSettingsOnly = false;
@@ -199,6 +200,30 @@ public class MainActivity extends Activity {
         });
         root.addView(btnStart, startLp);
 
+        btnWakeToggle = new Button(this);
+        btnWakeToggle.setAllCaps(false);
+        btnWakeToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        btnWakeToggle.setTypeface(Typeface.DEFAULT_BOLD);
+        LinearLayout.LayoutParams wakeLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(44)
+        );
+        wakeLp.topMargin = dp(10);
+        btnWakeToggle.setOnClickListener(v -> {
+            boolean next = !AppConfig.isWakeWordEnabled(this);
+            if (next) {
+                Intent perm = new Intent(this, VoicePermissionActivity.class);
+                perm.putExtra(VoicePermissionActivity.EXTRA_MODE, VoicePermissionActivity.MODE_WAKE);
+                startActivity(perm);
+            } else {
+                AppConfig.setWakeWordEnabled(this, false);
+                Intent svc = new Intent(this, FloatingWindowService.class);
+                svc.setAction(FloatingWindowService.ACTION_DISABLE_WAKE);
+                try { startService(svc); } catch (Throwable ignored) {}
+                refreshWakeButton();
+            }
+        });
+        root.addView(btnWakeToggle, wakeLp);
+
         Button btnStartTs = new Button(this);
         btnStartTs.setText("一键启动 / 重连 Tailscale（免输入）");
         btnStartTs.setTextColor(Color.parseColor("#7DD3FC"));
@@ -231,7 +256,7 @@ public class MainActivity extends Activity {
         root.addView(btnStop, stopLp);
 
         TextView tip = new TextView(this);
-        tip.setText("提示：最小化后悬浮球会吸附在屏幕边缘，不拦截下方微信/闲鱼操作；通知栏也可随时点「恢复窗口」。");
+        tip.setText("提示：长按悬浮圆点可随时语音下达指令；开启「大白大白」唤醒后可免提喊名字对话并自动语音汇报。");
         tip.setTextColor(Color.parseColor("#64748B"));
         tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tip.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -253,6 +278,19 @@ public class MainActivity extends Activity {
             overlayStatusText.setTextColor(Color.parseColor("#FCD34D"));
             btnOverlayPerm.setVisibility(View.VISIBLE);
         }
+        refreshWakeButton();
+    }
+
+    private void refreshWakeButton() {
+        if (btnWakeToggle == null) return;
+        boolean on = AppConfig.isWakeWordEnabled(this);
+        btnWakeToggle.setText(on ? "「大白大白」免提语音唤醒：已开启（点击关闭）" : "开启「大白大白」免提语音唤醒");
+        btnWakeToggle.setTextColor(Color.parseColor(on ? "#ECFEFF" : "#CBD5E1"));
+        btnWakeToggle.setBackground(roundedBg(
+            Color.parseColor(on ? "#0E7490" : "#1E293B"),
+            10,
+            Color.parseColor(on ? "#22D3EE" : "#475569")
+        ));
     }
 
     private void launchFloatingWindow() {

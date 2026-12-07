@@ -44,6 +44,8 @@ function tokensEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
+const { buildInstantAck, formatForSpeech } = require("./voice-runtime");
+
 function createConsoleHub(deps) {
   const {
     dataDir,
@@ -52,6 +54,7 @@ function createConsoleHub(deps) {
     coalesceMs = 250,
     maxOutputChars = 12000,
     storedMessages = 100,
+    voiceRuntime = null,
     runTask,
     onSessionReset,
     abortActiveTask,
@@ -78,6 +81,7 @@ function createConsoleHub(deps) {
   let pausedSessionId = "";
   let runningConsole = false;
   let lastFinishedAt = "";
+  let lastVoiceReply = null;
   let coalesceTimer = null;
   let quotaCache = null;
   let quotaInflight = null;
@@ -252,6 +256,8 @@ function createConsoleHub(deps) {
       paused,
       pausedSessionId,
       lastFinishedAt,
+      voiceAvailable: Boolean(voiceRuntime && voiceRuntime.isAvailable()),
+      lastVoiceReply,
       quota: quotaCache?.data || null,
       activeTask: isRunning
         ? {
@@ -376,6 +382,7 @@ function createConsoleHub(deps) {
     // 合并同一会话短时间连续追加的多句话与图片
     const batch = q.splice(0, q.length);
     const combinedText = batch.map((b) => b.text).filter(Boolean).join("\n");
+    const wantsVoiceReply = batch.some((b) => Boolean(b.voiceReply));
     const combinedImages = [];
     for (const b of batch) {
       if (Array.isArray(b.images)) combinedImages.push(...b.images);
@@ -484,6 +491,26 @@ function createConsoleHub(deps) {
           text: finalText
         });
         lastFinishedAt = new Date().toISOString();
+        if (wantsVoiceReply && voiceRuntime && voiceRuntime.isAvailable()) {
+          const replyId = `vr_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+          const formatted = formatForSpeech(finalText);
+          voiceRuntime
+            .synthesizeSpeech(formatted.spokenText, { format: false })
+            .then((ttsRes) => {
+              if (!ttsRes || !ttsRes.ok) return;
+              lastVoiceReply = {
+                id: replyId,
+                sessionId: sid,
+                spokenText: formatted.spokenText,
+                audioUrl: ttsRes.audioUrl,
+                expectFollowUp: formatted.expectFollowUp,
+                createdAt: new Date().toISOString()
+              };
+              broadcast("voice_reply", lastVoiceReply);
+              broadcastState(sid);
+            })
+            .catch(() => {});
+        }
       }
 
       broadcastState(sid);
@@ -574,7 +601,7 @@ function createConsoleHub(deps) {
     return buildStateSnapshot(sid);
   }
 
-  async function handleSend({ sessionId = "main", text = "", images = [], interrupt = false }) {
+  async function handleSend({ sessionId = "main", text = "", images = [], interrupt = false, voiceReply = false }) {
     await ensureInit();
     const sid = safeSessionId(sessionId);
     const trimmed = String(text || "").trim();
@@ -642,7 +669,7 @@ function createConsoleHub(deps) {
         abortActiveTask({ mode: "redirect", reason: "用户发来新指令纠偏", source: "console" });
         const q = getQueue(sid);
         q.length = 0;
-        q.push({ msgId: userMsg.id, text: interruptCmd.nextText, images: [], createdAt: userMsg.createdAt });
+        q.push({ msgId: userMsg.id, text: interruptCmd.nextText, images: [], voiceReply, createdAt: userMsg.createdAt });
         broadcast("queue_updated", queueSummary(sid));
         broadcastState(sid);
         scheduleDrain(sid, 120);
@@ -660,13 +687,13 @@ function createConsoleHub(deps) {
       paused = false;
       pausedSessionId = "";
       abortActiveTask({ mode: "redirect", reason: "用户新消息直接介入", source: "console" });
-      q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, createdAt: userMsg.createdAt });
+      q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, voiceReply, createdAt: userMsg.createdAt });
       broadcastState(sid);
       scheduleDrain(sid, 30);
       return { ok: true, intervened: true, redirected: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
     }
 
-    q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, createdAt: userMsg.createdAt });
+    q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, voiceReply, createdAt: userMsg.createdAt });
     if (!paused && !runningConsole) {
       scheduleDrain(sid, coalesceMs);
     }
@@ -786,6 +813,24 @@ function createConsoleHub(deps) {
       ...extraHeaders
     });
     res.end(payload);
+  }
+
+  async function readRawBody(req, maxBytes = 20 * 1024 * 1024) {
+    return new Promise((resolve, reject) => {
+      const chunks = [];
+      let total = 0;
+      req.on("data", (c) => {
+        total += c.length;
+        if (total > maxBytes) {
+          reject(Object.assign(new Error("request too large"), { status: 413 }));
+          req.destroy();
+          return;
+        }
+        chunks.push(c);
+      });
+      req.on("end", () => resolve(Buffer.concat(chunks)));
+      req.on("error", reject);
+    });
   }
 
   async function readJsonBody(req) {
@@ -1029,6 +1074,114 @@ function createConsoleHub(deps) {
       await setAutoBlackScreen(Boolean(body.enabled));
       broadcastState("main");
       sendJson(res, 200, { blackScreen: getBlackScreenStatus() });
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/console/voice/status") {
+      sendJson(res, 200, {
+        available: Boolean(voiceRuntime && voiceRuntime.isAvailable()),
+        wakeWord: voiceRuntime ? voiceRuntime.wakeWord : "大白大白",
+        voice: voiceRuntime ? voiceRuntime.voiceName : "",
+        lastVoiceReply
+      });
+      return true;
+    }
+
+    const voiceAudioMatch = pathname.match(/^\/api\/console\/voice\/audio\/([a-fA-F0-9]{12,32})$/);
+    if (req.method === "GET" && voiceAudioMatch) {
+      const audioPath = voiceRuntime ? voiceRuntime.getCachedAudioPath(voiceAudioMatch[1]) : "";
+      if (!audioPath) {
+        sendJson(res, 404, { error: "voice audio not found" });
+        return true;
+      }
+      try {
+        const buf = await fs.readFile(audioPath);
+        res.writeHead(200, {
+          "Content-Type": "audio/mpeg",
+          "Content-Length": buf.length,
+          "Cache-Control": "private, max-age=3600"
+        });
+        res.end(buf);
+      } catch {
+        sendJson(res, 404, { error: "voice audio read failed" });
+      }
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/voice/tts") {
+      if (!voiceRuntime || !voiceRuntime.isAvailable()) {
+        sendJson(res, 503, { ok: false, error: "voice_runtime_not_installed" });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const ttsRes = await voiceRuntime.synthesizeSpeech(body.text || "", {
+        format: Boolean(body.format),
+        voice: body.voice || undefined,
+        rate: body.rate || undefined
+      });
+      sendJson(res, ttsRes.ok ? 200 : 500, ttsRes);
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/voice/command") {
+      if (!voiceRuntime || !voiceRuntime.isAvailable()) {
+        sendJson(res, 503, { ok: false, error: "voice_runtime_not_installed" });
+        return true;
+      }
+      const ct = String(req.headers["content-type"] || "").toLowerCase();
+      let audioBuf;
+      let sid = safeSessionId(url.searchParams.get("sessionId") || "main");
+      let ext = ".wav";
+      if (ct.includes("application/json")) {
+        const body = await readJsonBody(req);
+        if (body.sessionId) sid = safeSessionId(body.sessionId);
+        if (body.ext) ext = String(body.ext);
+        audioBuf = Buffer.from(String(body.audioBase64 || ""), "base64");
+      } else {
+        audioBuf = await readRawBody(req, 15 * 1024 * 1024);
+        if (ct.includes("mp4") || ct.includes("m4a")) ext = ".m4a";
+        else if (ct.includes("mpeg") || ct.includes("mp3")) ext = ".mp3";
+        else if (ct.includes("ogg")) ext = ".ogg";
+      }
+
+      const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ext);
+      if (!sttRes || !sttRes.ok) {
+        sendJson(res, 500, { ok: false, error: sttRes?.error || "stt_failed" });
+        return true;
+      }
+      const text = String(sttRes.text || "").trim();
+      if (!text) {
+        sendJson(res, 200, { ok: true, empty: true, text: "", sttMs: sttRes.elapsedMs || 0 });
+        return true;
+      }
+
+      const interruptCmd = parseInterruptCommand(text);
+      const screenCmd = parseInstantPhoneScreenCommand(text);
+      const isResume = /^(?:继续|恢复|\/resume)[!！。.\s]*$/i.test(text);
+      const ackText = buildInstantAck(text, {
+        isStop: Boolean(interruptCmd && !interruptCmd.nextText && interruptCmd.mode !== "pause"),
+        isPause: Boolean(interruptCmd && !interruptCmd.nextText && interruptCmd.mode === "pause"),
+        isResume,
+        isScreen: screenCmd ? screenCmd.type : ""
+      });
+
+      // 并行：一边立刻派发任务让 AI 开干，一边合成即时语音确认
+      const [sendResult, ackTts] = await Promise.all([
+        handleSend({ sessionId: sid, text, voiceReply: true }),
+        voiceRuntime.synthesizeSpeech(ackText, { format: false }).catch(() => ({ ok: false }))
+      ]);
+
+      sendJson(res, 200, {
+        ok: true,
+        empty: false,
+        text,
+        sttMs: sttRes.elapsedMs || 0,
+        ackText,
+        ackAudioUrl: ackTts && ackTts.ok ? ackTts.audioUrl : "",
+        instant: Boolean(sendResult?.instant),
+        taskStarted: !sendResult?.instant,
+        state: sendResult?.state || buildStateSnapshot(sid)
+      });
       return true;
     }
 

@@ -59,6 +59,9 @@ public class FloatingWindowService extends Service {
     public static final String ACTION_RESTORE = "com.quanquan.phoneaiwindow.RESTORE";
     public static final String ACTION_MINIMIZE = "com.quanquan.phoneaiwindow.MINIMIZE";
     public static final String ACTION_STOP = "com.quanquan.phoneaiwindow.STOP";
+    public static final String ACTION_VOICE_TALK = "com.quanquan.phoneaiwindow.VOICE_TALK";
+    public static final String ACTION_ENABLE_WAKE = "com.quanquan.phoneaiwindow.ENABLE_WAKE";
+    public static final String ACTION_DISABLE_WAKE = "com.quanquan.phoneaiwindow.DISABLE_WAKE";
 
     private static final String CHANNEL_ID = "phone_ai_window_channel";
     private static final int NOTIF_ID = 4370;
@@ -71,6 +74,8 @@ public class FloatingWindowService extends Service {
     private WindowManager.LayoutParams expandedParams;
     private TextView headerDot;
     private TextView headerTitle;
+    private TextView btnVoiceTalk;
+    private TextView btnWakeToggle;
     private TextView btnSizeToggle;
     private WebView webView;
 
@@ -103,6 +108,12 @@ public class FloatingWindowService extends Service {
     private String latestFinishedAt = "";
     private String seenFinishedAt = "";
     private String lastNotifText = "";
+    private String lastSpokenReplyId = "";
+    private boolean voiceReplyBaselineReady = false;
+    private volatile boolean pendingVoiceReply = false;
+    private volatile VoiceController.State voiceState = VoiceController.State.IDLE;
+    private volatile String voiceHint = "";
+    private VoiceController voiceController;
     private ScheduledExecutorService statusPoller;
     private BroadcastReceiver usbReconnectReceiver;
 
@@ -119,12 +130,18 @@ public class FloatingWindowService extends Service {
         mainHandler = new Handler(Looper.getMainLooper());
         refreshScreenSize();
         createNotificationChannel();
-        startAsForeground("待机中 · 点击恢复窗口");
+        initVoiceController();
+        boolean restoreWake = AppConfig.isWakeWordEnabled(this) && voiceController.hasMicPermission();
+        startAsForeground("待机中 · 点击恢复窗口", restoreWake);
 
         if (Settings.canDrawOverlays(this)) {
             initExpandedWindow();
             initFloatingBubble();
             restoreWindow();
+        }
+        if (restoreWake) {
+            voiceController.setWakeWordEnabled(true);
+            refreshVoiceButtons();
         }
         startNativeStatusPoller();
         registerUsbReconnectReceiver();
@@ -147,6 +164,18 @@ public class FloatingWindowService extends Service {
             initExpandedWindow();
             initFloatingBubble();
         }
+        if (ACTION_VOICE_TALK.equals(action)) {
+            startVoiceTalkWithPermission();
+            return START_STICKY;
+        }
+        if (ACTION_ENABLE_WAKE.equals(action)) {
+            setWakeWordMode(true);
+            return START_STICKY;
+        }
+        if (ACTION_DISABLE_WAKE.equals(action)) {
+            setWakeWordMode(false);
+            return START_STICKY;
+        }
         if (reload && webView != null) {
             activeBaseUrl = "";
             webView.loadUrl(buildEffectiveConsoleUrl());
@@ -164,6 +193,10 @@ public class FloatingWindowService extends Service {
         super.onDestroy();
         if (activeInstance == this) activeInstance = null;
         stopBubblePulse();
+        if (voiceController != null) {
+            try { voiceController.destroy(); } catch (Throwable ignored) {}
+            voiceController = null;
+        }
         if (statusPoller != null) {
             try { statusPoller.shutdownNow(); } catch (Throwable ignored) {}
             statusPoller = null;
@@ -270,13 +303,133 @@ public class FloatingWindowService extends Service {
             .build();
     }
 
-    private void startAsForeground(String text) {
+    private void startAsForeground(String text, boolean withMic) {
         Notification notif = buildNotification(text);
         if (Build.VERSION.SDK_INT >= 34) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
+            if (withMic && voiceController != null && voiceController.hasMicPermission()) {
+                fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
+            }
+            try {
+                startForeground(NOTIF_ID, notif, fgsType);
+            } catch (SecurityException err) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+            }
         } else {
             startForeground(NOTIF_ID, notif);
         }
+    }
+
+    private void initVoiceController() {
+        voiceController = new VoiceController(this, new VoiceController.Callback() {
+            @Override
+            public void onVoiceStateChanged(VoiceController.State state, String hint) {
+                voiceState = state;
+                voiceHint = hint == null ? "" : hint;
+                refreshVoiceButtons();
+                refreshVisualBadges();
+            }
+
+            @Override
+            public void onCommandSubmitted(String transcript, String ackText) {
+                pendingVoiceReply = true;
+                if (webView != null && !webViewOnErrorPage) {
+                    webView.evaluateJavascript("window.__autoReconnectNow && window.__autoReconnectNow()", null);
+                }
+            }
+
+            @Override
+            public String getPrimaryBaseUrl() {
+                return AppConfig.getServerUrl(FloatingWindowService.this);
+            }
+
+            @Override
+            public String getFallbackBaseUrl() {
+                return FloatingWindowService.this.getFallbackBaseUrl(AppConfig.getServerUrl(FloatingWindowService.this));
+            }
+
+            @Override
+            public String getToken() {
+                return AppConfig.getToken(FloatingWindowService.this);
+            }
+
+            @Override
+            public String getActiveSessionId() {
+                return "main";
+            }
+        });
+    }
+
+    private void requestMicPermissionAndRun(String mode) {
+        Intent i = new Intent(this, VoicePermissionActivity.class);
+        i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        i.putExtra(VoicePermissionActivity.EXTRA_MODE, mode);
+        startActivity(i);
+    }
+
+    private void startVoiceTalkWithPermission() {
+        if (voiceController == null) return;
+        if (!voiceController.hasMicPermission()) {
+            requestMicPermissionAndRun(VoicePermissionActivity.MODE_TALK);
+            return;
+        }
+        if (voiceState == VoiceController.State.RECORDING || voiceState == VoiceController.State.SPEAKING) {
+            voiceController.cancelActiveVoice();
+            return;
+        }
+        startAsForeground(lastNotifText.isEmpty() ? "大白正在听…" : lastNotifText, true);
+        voiceController.triggerPushToTalk();
+    }
+
+    private void setWakeWordMode(boolean enabled) {
+        if (voiceController == null) return;
+        if (enabled && !voiceController.hasMicPermission()) {
+            requestMicPermissionAndRun(VoicePermissionActivity.MODE_WAKE);
+            return;
+        }
+        AppConfig.setWakeWordEnabled(this, enabled);
+        startAsForeground(
+            enabled ? "大白待命中 · 喊「大白大白」唤醒" : "待机中 · 点击恢复窗口",
+            enabled
+        );
+        voiceController.setWakeWordEnabled(enabled);
+        refreshVoiceButtons();
+        refreshVisualBadges();
+    }
+
+    private void refreshVoiceButtons() {
+        if (btnVoiceTalk != null) {
+            boolean listening = (voiceState == VoiceController.State.RECORDING);
+            boolean busy = (voiceState == VoiceController.State.PROCESSING || voiceState == VoiceController.State.SPEAKING);
+            if (listening) {
+                btnVoiceTalk.setText("听中");
+                btnVoiceTalk.setTextColor(Color.WHITE);
+                btnVoiceTalk.setBackground(roundedBg(Color.parseColor("#0891B2"), 7, 0, 0));
+            } else if (busy) {
+                btnVoiceTalk.setText("播报");
+                btnVoiceTalk.setTextColor(Color.parseColor("#E0F2FE"));
+                btnVoiceTalk.setBackground(roundedBg(Color.parseColor("#0369A1"), 7, 0, 0));
+            } else {
+                btnVoiceTalk.setText("语音");
+                btnVoiceTalk.setTextColor(Color.parseColor("#7DD3FC"));
+                btnVoiceTalk.setBackground(roundedBg(Color.parseColor("#0F2942"), 7, 0, 0));
+            }
+        }
+        if (btnWakeToggle != null) {
+            boolean on = voiceController != null && voiceController.isWakeEnabled();
+            btnWakeToggle.setText("大白");
+            btnWakeToggle.setTextColor(on ? Color.parseColor("#ECFEFF") : Color.parseColor("#94A3B8"));
+            btnWakeToggle.setBackground(roundedBg(Color.parseColor(on ? "#0E7490" : "#1E293B"), 7, 0, 0));
+        }
+    }
+
+    private void handleIncomingVoiceReply(String replyId, String audioUrl, String spokenText, boolean expectFollowUp) {
+        if (replyId == null || replyId.isEmpty()) return;
+        if (replyId.equals(lastSpokenReplyId)) return;
+        lastSpokenReplyId = replyId;
+        pendingVoiceReply = false;
+        if (!AppConfig.isAutoSpeakEnabled(this) || voiceController == null) return;
+        voiceController.speakRemoteReply(audioUrl, spokenText, expectFollowUp);
     }
 
     private void updateNotification(String text) {
@@ -346,6 +499,17 @@ public class FloatingWindowService extends Service {
         headerTitle.setSingleLine(true);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         titleBar.addView(headerTitle, titleLp);
+
+        btnVoiceTalk = makeBarBtn("语音", "#0F2942", "#7DD3FC");
+        btnVoiceTalk.setOnClickListener(v -> startVoiceTalkWithPermission());
+        titleBar.addView(btnVoiceTalk, barBtnLp());
+
+        btnWakeToggle = makeBarBtn("大白", "#1E293B", "#94A3B8");
+        btnWakeToggle.setOnClickListener(v -> {
+            boolean next = !(voiceController != null && voiceController.isWakeEnabled());
+            setWakeWordMode(next);
+        });
+        titleBar.addView(btnWakeToggle, barBtnLp());
 
         btnSizeToggle = makeBarBtn("半屏", "#1E293B", "#CBD5E1");
         btnSizeToggle.setOnClickListener(v -> toggleWindowSize());
@@ -598,6 +762,13 @@ public class FloatingWindowService extends Service {
             int initX, initY;
             float downX, downY;
             boolean moved;
+            boolean longPressed;
+            final Runnable longPressTask = () -> {
+                if (!moved) {
+                    longPressed = true;
+                    startVoiceTalkWithPermission();
+                }
+            };
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
@@ -608,16 +779,28 @@ public class FloatingWindowService extends Service {
                         downX = e.getRawX();
                         downY = e.getRawY();
                         moved = false;
+                        longPressed = false;
+                        mainHandler.postDelayed(longPressTask, 420);
                         return true;
                     case MotionEvent.ACTION_MOVE:
                         float dx = e.getRawX() - downX;
                         float dy = e.getRawY() - downY;
-                        if (Math.hypot(dx, dy) > dp(6)) moved = true;
-                        bubbleParams.x = Math.max(0, Math.min(screenW - hitSize, initX + (int) dx));
-                        bubbleParams.y = Math.max(dp(36), Math.min(screenH - dp(96), initY + (int) dy));
-                        windowManager.updateViewLayout(bubbleContainer, bubbleParams);
+                        if (Math.hypot(dx, dy) > dp(6)) {
+                            moved = true;
+                            mainHandler.removeCallbacks(longPressTask);
+                        }
+                        if (!longPressed) {
+                            bubbleParams.x = Math.max(0, Math.min(screenW - hitSize, initX + (int) dx));
+                            bubbleParams.y = Math.max(dp(36), Math.min(screenH - dp(96), initY + (int) dy));
+                            windowManager.updateViewLayout(bubbleContainer, bubbleParams);
+                        }
                         return true;
                     case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        mainHandler.removeCallbacks(longPressTask);
+                        if (longPressed) {
+                            return true;
+                        }
                         if (!moved) {
                             restoreWindow();
                         } else {
@@ -852,7 +1035,27 @@ public class FloatingWindowService extends Service {
             currentUnread > 0 || (!latestFinishedAt.isEmpty() && !latestFinishedAt.equals(seenFinishedAt))
         );
 
-        if (currentBlackScreen) {
+        boolean isVoiceRecording = (voiceState == VoiceController.State.RECORDING);
+        boolean isVoiceBusy = (voiceState == VoiceController.State.PROCESSING || voiceState == VoiceController.State.SPEAKING);
+        boolean isWakeStandby = (voiceController != null && voiceController.isWakeEnabled());
+
+        if (isVoiceRecording) {
+            headerDotColor = Color.parseColor("#22D3EE");
+            bubbleCoreColor = Color.parseColor("#22D3EE");
+            bubbleRingColor = Color.parseColor("#67E8F9");
+            bubbleHaloFill = Color.parseColor("#E0083344");
+            shouldPulse = true;
+            statusLabel = "大白正在听";
+            titleSuffix = "正在听你说";
+        } else if (isVoiceBusy) {
+            headerDotColor = Color.parseColor("#38BDF8");
+            bubbleCoreColor = Color.parseColor("#38BDF8");
+            bubbleRingColor = Color.parseColor("#7DD3FC");
+            bubbleHaloFill = Color.parseColor("#D80C4A6E");
+            shouldPulse = true;
+            statusLabel = voiceHint.isEmpty() ? "大白处理中" : voiceHint;
+            titleSuffix = statusLabel;
+        } else if (currentBlackScreen) {
             headerDotColor = Color.parseColor("#A78BFA");
             bubbleCoreColor = Color.parseColor("#A78BFA");
             bubbleRingColor = Color.parseColor("#7C3AED");
@@ -886,11 +1089,18 @@ public class FloatingWindowService extends Service {
             bubbleHaloFill = Color.parseColor("#D8064E3B");
             statusLabel = "AI 已完成";
             titleSuffix = "已完成";
+        } else if (isWakeStandby) {
+            bubbleRingColor = Color.parseColor("#06B6D4");
+            statusLabel = "大白待命中";
         }
 
         String quotaSuffix = currentQuotaShort.isEmpty() ? "" : (" · " + currentQuotaShort);
         String titleText = (currentPhoneConnected ? "已连接" : "未连接") + quotaSuffix;
-        if (currentBlackScreen) {
+        if (isVoiceRecording) {
+            titleText = "正在听你说…";
+        } else if (isVoiceBusy) {
+            titleText = voiceHint.isEmpty() ? "大白回复中…" : voiceHint;
+        } else if (currentBlackScreen) {
             titleText = "黑屏中" + quotaSuffix;
         } else if (isRunning) {
             titleText = "运行中" + quotaSuffix;
@@ -978,8 +1188,8 @@ public class FloatingWindowService extends Service {
         if (statusPoller != null) return;
         statusPoller = Executors.newSingleThreadScheduledExecutor();
         statusPoller.scheduleWithFixedDelay(() -> {
-            // 最小化时持续刷新圆点；展开但处于断线/错误页时也自动探测，连上瞬间自动恢复
-            if (!isMinimized && !webViewOnErrorPage && currentPhoneConnected && serverReachable) return;
+            // 最小化、等待语音播报、或展开但断线/错误页时持续探测
+            if (!isMinimized && !pendingVoiceReply && !webViewOnErrorPage && currentPhoneConnected && serverReachable) return;
             try {
                 String primary = AppConfig.getServerUrl(FloatingWindowService.this);
                 String fallback = getFallbackBaseUrl(primary);
@@ -1000,9 +1210,22 @@ public class FloatingWindowService extends Service {
                 String step = activeTask != null ? activeTask.optString("currentStep", "") : "";
                 JSONObject bs = json.optJSONObject("blackScreen");
                 boolean bsActive = bs != null && bs.optBoolean("active", false);
+                JSONObject vr = json.optJSONObject("lastVoiceReply");
+                final String vrId = vr != null ? vr.optString("id", "") : "";
+                final String vrAudio = vr != null ? vr.optString("audioUrl", "") : "";
+                final String vrText = vr != null ? vr.optString("spokenText", "") : "";
+                final boolean vrFollow = vr != null && vr.optBoolean("expectFollowUp", false);
                 final String targetBase = chosenBase;
 
                 mainHandler.post(() -> {
+                    if (!voiceReplyBaselineReady) {
+                        voiceReplyBaselineReady = true;
+                        if (!vrId.isEmpty() && !pendingVoiceReply) {
+                            lastSpokenReplyId = vrId;
+                        }
+                    } else if (!vrId.isEmpty() && !vrId.equals(lastSpokenReplyId)) {
+                        handleIncomingVoiceReply(vrId, vrAudio, vrText, vrFollow);
+                    }
                     boolean wasServerDown = !serverReachable || webViewOnErrorPage;
                     boolean baseChanged = !targetBase.equals(activeBaseUrl);
                     serverReachable = true;
@@ -1138,6 +1361,14 @@ public class FloatingWindowService extends Service {
                         webView.loadUrl(buildEffectiveConsoleUrl());
                     }
                 }, 9000);
+            });
+        }
+
+        @JavascriptInterface
+        public void onVoiceReply(String replyId, String audioUrl, String spokenText, boolean expectFollowUp) {
+            mainHandler.post(() -> {
+                voiceReplyBaselineReady = true;
+                handleIncomingVoiceReply(replyId, audioUrl, spokenText, expectFollowUp);
             });
         }
 

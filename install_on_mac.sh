@@ -56,14 +56,14 @@ mkdir -p "$TARGET_DIR/scripts" "$TARGET_DIR/launchd" "$TARGET_DIR/test" "$TARGET
 if [ -f "$TARGET_DIR/server.js" ]; then
   BACKUP_DIR="$TARGET_DIR/backup-before-console-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$BACKUP_DIR"
-  for f in server.js console-hub.js console-web.html gemini-runner.js phone-estop.js bridge-runtime.js package.json; do
+  for f in server.js console-hub.js console-web.html gemini-runner.js phone-estop.js bridge-runtime.js voice-runtime.js package.json; do
     [ -f "$TARGET_DIR/$f" ] && cp "$TARGET_DIR/$f" "$BACKUP_DIR/$f"
   done
   echo "==> 已备份旧代码到: $BACKUP_DIR（保留你原有的 .env 和聊天记录 data/）"
 fi
 
 echo "==> 1. 同步最新版桥接与实时悬浮窗控制台代码"
-for f in server.js console-hub.js console-web.html gemini-runner.js phone-estop.js bridge-runtime.js package.json package-lock.json .env.example .gitignore README.md; do
+for f in server.js console-hub.js console-web.html gemini-runner.js phone-estop.js bridge-runtime.js voice-runtime.js package.json package-lock.json .env.example .gitignore README.md; do
   cp "$KIT_DIR/bridge/$f" "$TARGET_DIR/$f"
 done
 cp "$KIT_DIR/bridge/scripts/"* "$TARGET_DIR/scripts/"

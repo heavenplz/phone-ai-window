@@ -850,6 +850,17 @@ function connectSSE() {
       const p = msg.payload || {};
       if (msg.type === "state_changed") {
         renderState(p);
+      } else if (msg.type === "voice_reply") {
+        if (window.AndroidFloat && typeof window.AndroidFloat.onVoiceReply === "function" && p.id) {
+          try {
+            window.AndroidFloat.onVoiceReply(
+              String(p.id),
+              String(p.audioUrl || ""),
+              String(p.spokenText || ""),
+              Boolean(p.expectFollowUp)
+            );
+          } catch {}
+        }
       } else if (msg.type === "task_progress") {
         if (!state.activeTask) state.activeTask = { active: true };
         state.status = "running";
