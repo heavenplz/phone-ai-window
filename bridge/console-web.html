@@ -1074,6 +1074,12 @@ composer.addEventListener("keydown", (e) => {
     sendChat(false);
   }
 });
+composer.addEventListener("focus", () => {
+  if (window.AndroidFloat && typeof window.AndroidFloat.onInputFocus === "function") {
+    try { window.AndroidFloat.onInputFocus(); } catch {}
+  }
+  setTimeout(scrollBottom, 240);
+});
 composer.addEventListener("input", () => {
   composer.style.height = "auto";
   composer.style.height = Math.min(composer.scrollHeight, 90) + "px";

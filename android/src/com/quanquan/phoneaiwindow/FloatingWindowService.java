@@ -14,6 +14,7 @@ import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
@@ -28,6 +29,7 @@ import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.view.WindowMetrics;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
@@ -81,6 +83,9 @@ public class FloatingWindowService extends Service {
     private boolean isWindowFocusable = true;
     private volatile boolean isImeOpen = false;
     private volatile long imeLastOpenAtMs = 0L;
+    private int effectiveImeBottomPx = 0;
+    private int statusBarTopPx = 0;
+    private int savedWindowY = -1;
     private int screenW = 1080;
     private int screenH = 2400;
 
@@ -175,6 +180,17 @@ public class FloatingWindowService extends Service {
     }
 
     private void refreshScreenSize() {
+        if (Build.VERSION.SDK_INT >= 30 && windowManager != null) {
+            try {
+                WindowMetrics wm = windowManager.getCurrentWindowMetrics();
+                Rect b = wm.getBounds();
+                if (b.width() > 0 && b.height() > 0) {
+                    screenW = Math.max(720, b.width());
+                    screenH = Math.max(1280, b.height());
+                    return;
+                }
+            } catch (Throwable ignored) {}
+        }
         DisplayMetrics dm = getResources().getDisplayMetrics();
         screenW = Math.max(720, dm.widthPixels);
         screenH = Math.max(1280, dm.heightPixels);
@@ -284,10 +300,7 @@ public class FloatingWindowService extends Service {
         };
         expandedContainer.setOnApplyWindowInsetsListener((v, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
-                boolean open = insets.isVisible(WindowInsets.Type.ime())
-                    || insets.getInsets(WindowInsets.Type.ime()).bottom > 0;
-                isImeOpen = open;
-                if (open) imeLastOpenAtMs = System.currentTimeMillis();
+                syncImeFromInsets(insets);
             }
             return v.onApplyWindowInsets(insets);
         });
@@ -364,6 +377,7 @@ public class FloatingWindowService extends Service {
                         int ny = initY + (int) (e.getRawY() - downY);
                         expandedParams.x = Math.max(0, Math.min(screenW - expandedParams.width, nx));
                         expandedParams.y = Math.max(dp(24), Math.min(screenH - dp(120), ny));
+                        if (!isImeOpen) savedWindowY = expandedParams.y;
                         windowManager.updateViewLayout(expandedContainer, expandedParams);
                         return true;
                 }
@@ -417,7 +431,8 @@ public class FloatingWindowService extends Service {
         );
         expandedParams.gravity = Gravity.TOP | Gravity.START;
         expandedParams.x = (screenW - w) / 2;
-        expandedParams.y = dp(48);
+        savedWindowY = dp(48);
+        expandedParams.y = savedWindowY;
         expandedParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
 
         windowManager.addView(expandedContainer, expandedParams);
@@ -598,18 +613,97 @@ public class FloatingWindowService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    private void syncImeFromInsets(WindowInsets viewInsets) {
+        if (Build.VERSION.SDK_INT < 30 || expandedContainer == null) return;
+        refreshScreenSize();
+        int viewImeBottom = viewInsets != null ? viewInsets.getInsets(WindowInsets.Type.ime()).bottom : 0;
+        int wmImeBottom = 0;
+        int stTop = viewInsets != null ? viewInsets.getInsets(WindowInsets.Type.statusBars()).top : 0;
+        boolean wmVisible = false;
+        try {
+            WindowInsets wmInsets = windowManager.getCurrentWindowMetrics().getWindowInsets();
+            wmImeBottom = wmInsets.getInsets(WindowInsets.Type.ime()).bottom;
+            wmVisible = wmInsets.isVisible(WindowInsets.Type.ime());
+            if (stTop <= 0) stTop = wmInsets.getInsets(WindowInsets.Type.statusBars()).top;
+        } catch (Throwable ignored) {}
+        if (stTop > 0) statusBarTopPx = stTop;
+
+        boolean viewVisible = viewInsets != null && viewInsets.isVisible(WindowInsets.Type.ime());
+        boolean open = viewVisible || wmVisible || wmImeBottom > 0 || viewImeBottom > 0;
+        isImeOpen = open;
+        if (open) {
+            imeLastOpenAtMs = System.currentTimeMillis();
+            if (wmImeBottom > 0) {
+                effectiveImeBottomPx = wmImeBottom;
+            } else if (viewImeBottom > 0) {
+                int[] loc = new int[2];
+                expandedContainer.getLocationOnScreen(loc);
+                int realWinBottom = loc[1] + expandedContainer.getHeight();
+                int fromScreenBottom = Math.max(viewImeBottom, screenH - (realWinBottom - viewImeBottom));
+                effectiveImeBottomPx = Math.max(effectiveImeBottomPx, fromScreenBottom);
+            } else if (effectiveImeBottomPx <= 0) {
+                effectiveImeBottomPx = (int) (screenH * 0.42f);
+            }
+        } else {
+            effectiveImeBottomPx = 0;
+        }
+        mainHandler.post(this::applyExpandedWindowBounds);
+    }
+
+    private void applyExpandedWindowBounds() {
+        if (expandedContainer == null || expandedParams == null || isMinimized) return;
+        refreshScreenSize();
+        int normalW = (int) (screenW * 0.94f);
+        int normalH = (int) (screenH * (isCompactHeight ? 0.48f : 0.72f));
+        int baseY = savedWindowY >= 0 ? savedWindowY : dp(20);
+
+        int targetY = baseY;
+        int targetH = normalH;
+
+        if (isImeOpen && effectiveImeBottomPx > 0) {
+            // expandedParams.y 在无 FLAG_LAYOUT_IN_SCREEN 时以状态栏底部 (stTop) 为原点
+            int stTop = statusBarTopPx > 0 ? statusBarTopPx : dp(36);
+            int minParamsY = dp(4);
+            int availBottomScreen = screenH - effectiveImeBottomPx - dp(10);
+            int maxH = Math.max(dp(180), availBottomScreen - (stTop + minParamsY));
+            targetH = Math.min(normalH, maxH);
+            int maxParamsY = Math.max(minParamsY, availBottomScreen - stTop - targetH);
+            targetY = Math.max(minParamsY, Math.min(baseY, maxParamsY));
+        }
+
+        boolean changed = expandedParams.width != normalW
+            || Math.abs(expandedParams.height - targetH) > 2
+            || Math.abs(expandedParams.y - targetY) > 2;
+        if (!changed) return;
+
+        expandedParams.width = normalW;
+        expandedParams.height = targetH;
+        expandedParams.y = targetY;
+        try {
+            windowManager.updateViewLayout(expandedContainer, expandedParams);
+        } catch (Throwable ignored) {}
+        if (isImeOpen && webView != null) {
+            webView.postDelayed(() -> {
+                if (webView != null && !isMinimized) {
+                    webView.evaluateJavascript("window.scrollBottom && window.scrollBottom()", null);
+                }
+            }, 80);
+        }
+    }
+
     private void toggleWindowSize() {
         if (expandedContainer == null || expandedParams == null || isMinimized) return;
         isCompactHeight = !isCompactHeight;
-        expandedParams.height = (int) (screenH * (isCompactHeight ? 0.48f : 0.72f));
         btnSizeToggle.setText(isCompactHeight ? "大窗" : "半屏");
-        windowManager.updateViewLayout(expandedContainer, expandedParams);
+        applyExpandedWindowBounds();
     }
 
     public void minimizeWindow() {
         mainHandler.post(() -> {
             if (expandedContainer == null || bubbleContainer == null) return;
             isMinimized = true;
+            isImeOpen = false;
+            effectiveImeBottomPx = 0;
             hideKeyboard();
             // 保持 WebView 挂载在 WindowManager 内（0x0 不可触控），SSE 后台持续保活，恢复瞬间 0ms 零重连
             expandedContainer.setVisibility(View.GONE);
@@ -634,14 +728,18 @@ public class FloatingWindowService extends Service {
         mainHandler.post(() -> {
             if (expandedContainer == null || bubbleContainer == null) return;
             isMinimized = false;
+            isImeOpen = false;
+            effectiveImeBottomPx = 0;
             currentUnread = 0;
             seenFinishedAt = latestFinishedAt;
             bubbleContainer.setVisibility(View.GONE);
 
+            refreshScreenSize();
             int w = (int) (screenW * 0.94f);
             int h = (int) (screenH * (isCompactHeight ? 0.48f : 0.72f));
             expandedParams.width = w;
             expandedParams.height = h;
+            expandedParams.y = savedWindowY >= 0 ? savedWindowY : dp(48);
             expandedParams.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
             isWindowFocusable = true;
@@ -874,6 +972,17 @@ public class FloatingWindowService extends Service {
         @JavascriptInterface
         public void capturePhoto() {
             mainHandler.post(() -> launchImagePicker(ImagePickerActivity.MODE_CAMERA));
+        }
+
+        @JavascriptInterface
+        public void onInputFocus() {
+            Runnable probe = () -> {
+                if (Build.VERSION.SDK_INT >= 30 && expandedContainer != null && !isMinimized) {
+                    syncImeFromInsets(expandedContainer.getRootWindowInsets());
+                }
+            };
+            mainHandler.postDelayed(probe, 220);
+            mainHandler.postDelayed(probe, 520);
         }
     }
 
