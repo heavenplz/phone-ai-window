@@ -264,12 +264,12 @@ public class VoiceController {
             cfg.setMaxActivePaths(4);
             cfg.setKeywordsFile("kws/keywords.txt");
             cfg.setKeywordsScore(2.2f);
-            cfg.setKeywordsThreshold(0.16f);
+            cfg.setKeywordsThreshold(0.20f);
             cfg.setNumTrailingBlanks(1);
 
             kws = new KeywordSpotter(ctx.getAssets(), cfg);
             kwsStream = kws.createStream("");
-            Log.i(TAG, "KWS initialized cleanly (大白大白, score=2.2, threshold=0.16, threads=1)");
+            Log.i(TAG, "KWS initialized cleanly (大白大白, continuous AGC, score=2.2, threshold=0.20, threads=1)");
             return true;
         } catch (Throwable err) {
             err.printStackTrace();
@@ -305,13 +305,15 @@ public class VoiceController {
             short[] pcm = new short[CHUNK_SAMPLES];
             float[] floats = new float[CHUNK_SAMPLES];
             ArrayDeque<byte[]> preRoll = new ArrayDeque<>(5);
+            ArrayDeque<short[]> kwsPreRoll = new ArrayDeque<>(4);
             ByteArrayOutputStream utterancePcm = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 6);
             boolean inUtterance = false;
             int speechFrames = 0;
             int quietFrames = 0;
             int uttTotalFrames = 0;
-            int kwsQuietFrames = 0;
-            boolean kwsHadAudio = false;
+            int kwsDeadSilentFrames = 0;
+            boolean kwsStreaming = false;
+            float kwsSmoothGain = 3.0f;
             double ambientRms = 180.0;
             long lastRmsLogMs = 0L;
 
@@ -324,11 +326,14 @@ public class VoiceController {
                             rec = null;
                         }
                         preRoll.clear();
+                        kwsPreRoll.clear();
                         utterancePcm.reset();
                         inUtterance = false;
                         speechFrames = 0;
                         quietFrames = 0;
                         uttTotalFrames = 0;
+                        kwsStreaming = false;
+                        kwsDeadSilentFrames = 0;
                         try { Thread.sleep(400); } catch (InterruptedException ignored) { break; }
                         continue;
                     }
@@ -338,28 +343,24 @@ public class VoiceController {
                             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
                         );
                         int bufSize = Math.max(minBuf * 2, CHUNK_SAMPLES * 4);
-                        rec = new AudioRecord(
-                            MediaRecorder.AudioSource.MIC,
-                            SAMPLE_RATE,
-                            AudioFormat.CHANNEL_IN_MONO,
-                            AudioFormat.ENCODING_PCM_16BIT,
-                            bufSize
-                        );
-                        if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
-                            Log.w(TAG, "AudioRecord MIC init failed, retrying...");
-                            safeReleaseRecord(rec);
-                            rec = null;
+                        rec = openBestAudioRecord(bufSize);
+                        if (rec == null) {
+                            Log.w(TAG, "AudioRecord init failed, retrying...");
                             try { Thread.sleep(1000); } catch (InterruptedException ignored) { break; }
                             continue;
                         }
                         rec.startRecording();
-                        Log.i(TAG, "AudioRecord MIC started for hybrid 大白大白 wake-word");
+                        Log.i(TAG, "AudioRecord started (src=" + rec.getAudioSource() + ") for hybrid 大白大白 wake-word");
                         preRoll.clear();
+                        kwsPreRoll.clear();
                         utterancePcm.reset();
                         inUtterance = false;
                         speechFrames = 0;
                         quietFrames = 0;
                         uttTotalFrames = 0;
+                        kwsStreaming = false;
+                        kwsDeadSilentFrames = 0;
+                        kwsSmoothGain = 3.0f;
                         if (kws != null && kwsStream != null) {
                             kws.reset(kwsStream);
                         }
@@ -386,23 +387,30 @@ public class VoiceController {
                         frameBytes[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
                     }
                     double rms = Math.sqrt(sumSq / read);
-                    // 上限收紧到 360，防止电视/旁人说话把触发阈值顶高导致叫不醒
-                    double speechThresh = Math.max(320.0, Math.min(720.0, ambientRms * 2.0));
+                    // 上限收紧到 340，防止电视/旁人说话把触发阈值顶高导致叫不醒
+                    double speechThresh = Math.max(220.0, Math.min(680.0, ambientRms * 1.9));
 
-                    // 1. 本地离线 KWS 独立低门槛运行（只要 rms >= 150 就送入），绝不被电视底噪或远程请求阻塞！
-                    if (rms >= 150.0) {
-                        kwsHadAudio = true;
-                        kwsQuietFrames = 0;
-                        float gain = rms < 2500.0 ? 2.6f : 1.0f;
-                        for (int i = 0; i < read; i++) {
-                            float sample = (pcm[i] / 32768.0f) * gain;
-                            if (sample > 1.0f) sample = 1.0f;
-                            else if (sample < -1.0f) sample = -1.0f;
-                            floats[i] = sample;
+                    // 1. 本地离线 KWS 连续流式喂帧 + 平滑 AGC（绝不在说完瞬间截断尾静音，确保 Zipformer 完整冲刷出「白」字！）
+                    if (rms > 30.0) {
+                        float targetGain = (float) Math.max(1.0, Math.min(6.0, 2600.0 / rms));
+                        float alpha = targetGain < kwsSmoothGain ? 0.35f : 0.12f;
+                        kwsSmoothGain = kwsSmoothGain * (1.0f - alpha) + targetGain * alpha;
+                    }
+                    if (!kwsStreaming) {
+                        if (rms >= 45.0) {
+                            kwsStreaming = true;
+                            kwsDeadSilentFrames = 0;
+                            for (short[] prev : kwsPreRoll) {
+                                feedShortChunkToKws(prev, prev.length, kwsSmoothGain, floats);
+                            }
+                            kwsPreRoll.clear();
+                        } else {
+                            if (kwsPreRoll.size() >= 3) kwsPreRoll.removeFirst();
+                            kwsPreRoll.addLast(java.util.Arrays.copyOf(pcm, read));
                         }
-                        float[] chunk = (read == floats.length) ? floats : java.util.Arrays.copyOf(floats, read);
-                        kwsStream.acceptWaveform(chunk, SAMPLE_RATE);
-
+                    }
+                    if (kwsStreaming) {
+                        feedShortChunkToKws(pcm, read, kwsSmoothGain, floats);
                         String detected = "";
                         while (kws.isReady(kwsStream)) {
                             kws.decode(kwsStream);
@@ -414,7 +422,7 @@ public class VoiceController {
                             }
                         }
                         if (!detected.isEmpty()) {
-                            Log.i(TAG, "Local KWS wake hit: " + detected + " rms=" + (int) rms);
+                            Log.i(TAG, "Local KWS wake hit: " + detected + " rms=" + (int) rms + " gain=" + String.format(Locale.US, "%.1f", kwsSmoothGain));
                             pendingWakeWav.set(null);
                             safeReleaseRecord(rec);
                             rec = null;
@@ -423,16 +431,20 @@ public class VoiceController {
                             playWakeAckThenRecord(false);
                             return;
                         }
-                    } else if (kwsHadAudio) {
-                        kwsQuietFrames++;
-                        if (kwsQuietFrames >= 15) {
-                            kws.reset(kwsStream);
-                            kwsQuietFrames = 0;
-                            kwsHadAudio = false;
+                        if (rms < 35.0) {
+                            kwsDeadSilentFrames++;
+                            // 持续纯静音满 3.0 秒才休眠重置（已足够冲刷任何尾音）
+                            if (kwsDeadSilentFrames >= 30) {
+                                kws.reset(kwsStream);
+                                kwsStreaming = false;
+                                kwsDeadSilentFrames = 0;
+                            }
+                        } else {
+                            kwsDeadSilentFrames = 0;
                         }
                     }
 
-                    // 2. 远程 SenseVoice 复核窗口（3.6s 上限 + 0.6s 断句，防电视长对话霸占窗口）
+                    // 2. 远程 SenseVoice 复核窗口（3.6s 上限 + 0.5s 断句，作为嘈杂电视场景双保险）
                     if (!inUtterance) {
                         if (rms >= speechThresh) {
                             inUtterance = true;
@@ -452,7 +464,7 @@ public class VoiceController {
                                 Log.i(TAG, "Speech start rms=" + (int) rms + " thresh=" + (int) speechThresh);
                             }
                         } else {
-                            ambientRms = Math.max(100.0, Math.min(360.0, ambientRms * 0.92 + rms * 0.08));
+                            ambientRms = Math.max(90.0, Math.min(340.0, ambientRms * 0.92 + rms * 0.08));
                             lastAmbientRms = ambientRms;
                             if (preRoll.size() >= 4) preRoll.removeFirst();
                             preRoll.addLast(frameBytes);
@@ -461,7 +473,7 @@ public class VoiceController {
                     } else {
                         utterancePcm.write(frameBytes, 0, frameBytes.length);
                         uttTotalFrames++;
-                        double contThresh = Math.max(150.0, Math.min(550.0, ambientRms * 1.35));
+                        double contThresh = Math.max(140.0, Math.min(520.0, ambientRms * 1.35));
                         if (rms >= contThresh) {
                             speechFrames++;
                             quietFrames = 0;
@@ -470,7 +482,7 @@ public class VoiceController {
                         }
                     }
 
-                    if (quietFrames >= 6 || uttTotalFrames >= 36) {
+                    if (quietFrames >= 5 || uttTotalFrames >= 36) {
                         byte[] wavToCheck = (speechFrames >= 3)
                             ? wrapPcmAsWav(normalizePcm16(utterancePcm.toByteArray()), SAMPLE_RATE)
                             : null;
@@ -495,20 +507,41 @@ public class VoiceController {
         kwsThread.start();
     }
 
-    private void feedPcmBytesToKws(byte[] frameBytes, float gain) {
-        if (kws == null || kwsStream == null || frameBytes == null || frameBytes.length < 2) return;
-        int n = frameBytes.length / 2;
-        float[] f = new float[n];
-        for (int i = 0; i < n; i++) {
-            int lo = frameBytes[i * 2] & 0xFF;
-            int hi = frameBytes[i * 2 + 1];
-            short s = (short) ((hi << 8) | lo);
-            float v = (s / 32768.0f) * gain;
-            if (v > 1.0f) v = 1.0f;
-            else if (v < -1.0f) v = -1.0f;
-            f[i] = v;
+    private AudioRecord openBestAudioRecord(int bufSize) {
+        // 优先 VOICE_RECOGNITION：绕开手机近场降噪/CrystalTalk 压制，远场拾音高 +12dB；失败自动降级 MIC
+        int[] sources = new int[] {
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        };
+        for (int src : sources) {
+            AudioRecord cand = null;
+            try {
+                cand = new AudioRecord(
+                    src,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+                );
+                if (cand.getState() == AudioRecord.STATE_INITIALIZED) {
+                    return cand;
+                }
+            } catch (Throwable ignored) {}
+            safeReleaseRecord(cand);
         }
-        kwsStream.acceptWaveform(f, SAMPLE_RATE);
+        return null;
+    }
+
+    private void feedShortChunkToKws(short[] src, int len, float gain, float[] scratch) {
+        if (kws == null || kwsStream == null || src == null || len <= 0) return;
+        float[] dst = (len == scratch.length) ? scratch : new float[len];
+        for (int i = 0; i < len; i++) {
+            float sample = (src[i] / 32768.0f) * gain;
+            if (sample > 1.0f) sample = 1.0f;
+            else if (sample < -1.0f) sample = -1.0f;
+            dst[i] = sample;
+        }
+        kwsStream.acceptWaveform(dst, SAMPLE_RATE);
     }
 
     private void dispatchRemoteWakeCheck(byte[] wavBytes) {
@@ -635,14 +668,8 @@ public class VoiceController {
                     SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
                 );
                 int bufSize = Math.max(minBuf * 2, CHUNK_SAMPLES * 4);
-                rec = new AudioRecord(
-                    MediaRecorder.AudioSource.MIC,
-                    SAMPLE_RATE,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT,
-                    bufSize
-                );
-                if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                rec = openBestAudioRecord(bufSize);
+                if (rec == null) {
                     throw new IllegalStateException("AudioRecord init failed");
                 }
                 rec.startRecording();

@@ -17,6 +17,9 @@ test("scoreVoiceprint distinguishes owner embeddings from stranger embeddings", 
 
 test("parseWakeTranscript matches 大白大白 and extracts one-breath commands without false positives", () => {
   assert.deepEqual(parseWakeTranscript("大白大白"), { matched: true, command: "", raw: "大白大白" });
+  assert.deepEqual(parseWakeTranscript("大来大来"), { matched: true, command: "", raw: "大来大来" });
+  assert.deepEqual(parseWakeTranscript("大别大白"), { matched: true, command: "", raw: "大别大白" });
+  assert.deepEqual(parseWakeTranscript("白大白"), { matched: true, command: "", raw: "白大白" });
   assert.deepEqual(parseWakeTranscript("大白大白，帮我看看闲鱼"), { matched: true, command: "帮我看看闲鱼", raw: "大白大白，帮我看看闲鱼" });
   assert.deepEqual(parseWakeTranscript("大白，打开微信"), { matched: true, command: "打开微信", raw: "大白，打开微信" });
   assert.equal(parseWakeTranscript("大白菜多少钱一斤").matched, false);
