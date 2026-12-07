@@ -200,6 +200,18 @@ async function reconnectPhoneAdb({ adbBin = "adb", knownEndpoints = [], extraAdd
     if (!candidates.includes(withPort)) candidates.push(withPort);
   };
 
+  // 先清理处于 offline 状态的无线 ADB 连接，否则 adb connect 会直接返回 already connected 而永远卡在 offline
+  const initialRes = await execAdb(adbBin, ["devices"], 3000);
+  if (initialRes.ok) {
+    for (const rawLine of initialRes.stdout.split(/\r?\n/)) {
+      const parts = rawLine.trim().split(/\s+/);
+      if (parts.length >= 2 && parts[0].includes(":") && parts[1] !== "device") {
+        await execAdb(adbBin, ["disconnect", parts[0]], 2000);
+        addCandidate(parts[0]);
+      }
+    }
+  }
+
   if (extraAddress) addCandidate(extraAddress);
 
   const mdns = await execAdb(adbBin, ["mdns", "services"], 3000);
