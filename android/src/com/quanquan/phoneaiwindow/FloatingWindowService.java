@@ -377,7 +377,7 @@ public class FloatingWindowService extends Service {
             voiceController.cancelActiveVoice();
             return;
         }
-        startAsForeground(lastNotifText.isEmpty() ? "Gemini 正在听…" : lastNotifText, true);
+        startAsForeground(lastNotifText.isEmpty() ? "大白正在听…" : lastNotifText, true);
         voiceController.triggerPushToTalk();
     }
 
@@ -389,7 +389,7 @@ public class FloatingWindowService extends Service {
         }
         AppConfig.setWakeWordEnabled(this, enabled);
         startAsForeground(
-            enabled ? "待命中 · 喊「Hi Gemini」唤醒" : "待机中 · 点击恢复窗口",
+            enabled ? "大白待命中 · 喊「大白大白」唤醒" : "待机中 · 点击恢复窗口",
             enabled
         );
         voiceController.setWakeWordEnabled(enabled);
@@ -417,7 +417,7 @@ public class FloatingWindowService extends Service {
         }
         if (btnWakeToggle != null) {
             boolean on = voiceController != null && voiceController.isWakeEnabled();
-            btnWakeToggle.setText("唤醒");
+            btnWakeToggle.setText("大白");
             btnWakeToggle.setTextColor(on ? Color.parseColor("#ECFEFF") : Color.parseColor("#94A3B8"));
             btnWakeToggle.setBackground(roundedBg(Color.parseColor(on ? "#0E7490" : "#1E293B"), 7, 0, 0));
         }
@@ -504,7 +504,7 @@ public class FloatingWindowService extends Service {
         btnVoiceTalk.setOnClickListener(v -> startVoiceTalkWithPermission());
         titleBar.addView(btnVoiceTalk, barBtnLp());
 
-        btnWakeToggle = makeBarBtn("唤醒", "#1E293B", "#94A3B8");
+        btnWakeToggle = makeBarBtn("大白", "#1E293B", "#94A3B8");
         btnWakeToggle.setOnClickListener(v -> {
             boolean next = !(voiceController != null && voiceController.isWakeEnabled());
             setWakeWordMode(next);
@@ -1045,7 +1045,7 @@ public class FloatingWindowService extends Service {
             bubbleRingColor = Color.parseColor("#67E8F9");
             bubbleHaloFill = Color.parseColor("#E0083344");
             shouldPulse = true;
-            statusLabel = "Gemini 正在听";
+            statusLabel = "大白正在听";
             titleSuffix = "正在听你说";
         } else if (isVoiceBusy) {
             headerDotColor = Color.parseColor("#38BDF8");
@@ -1053,7 +1053,7 @@ public class FloatingWindowService extends Service {
             bubbleRingColor = Color.parseColor("#7DD3FC");
             bubbleHaloFill = Color.parseColor("#D80C4A6E");
             shouldPulse = true;
-            statusLabel = voiceHint.isEmpty() ? "Gemini 处理中" : voiceHint;
+            statusLabel = voiceHint.isEmpty() ? "大白处理中" : voiceHint;
             titleSuffix = statusLabel;
         } else if (currentBlackScreen) {
             headerDotColor = Color.parseColor("#A78BFA");
@@ -1091,7 +1091,7 @@ public class FloatingWindowService extends Service {
             titleSuffix = "已完成";
         } else if (isWakeStandby) {
             bubbleRingColor = Color.parseColor("#06B6D4");
-            statusLabel = "Hi Gemini 待命中";
+            statusLabel = "大白待命中";
         }
 
         String quotaSuffix = currentQuotaShort.isEmpty() ? "" : (" · " + currentQuotaShort);
@@ -1099,7 +1099,7 @@ public class FloatingWindowService extends Service {
         if (isVoiceRecording) {
             titleText = "正在听你说…";
         } else if (isVoiceBusy) {
-            titleText = voiceHint.isEmpty() ? "Gemini 回复中…" : voiceHint;
+            titleText = voiceHint.isEmpty() ? "大白回复中…" : voiceHint;
         } else if (currentBlackScreen) {
             titleText = "黑屏中" + quotaSuffix;
         } else if (isRunning) {

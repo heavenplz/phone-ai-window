@@ -57,21 +57,18 @@ function parseWakeTranscript(rawText) {
   const txt = String(rawText || "").trim();
   if (!txt) return { matched: false, command: "", raw: "" };
 
-  // 1. 带问候词（Hi / Hey / 嗨 / 嘿 / 海）时，宽容匹配各类中英口音及远场弱音节被 SenseVoice 转写出的常见近音词
-  const withGreetingRe = /(?:^|[\s，,。！？!?.])(?:hi|hey|hello|hai|嗨|嘿|海|哈喽)\s*[-,，.\s]*(?:gemini|jemini|gemeni|geminy|gemmini|germini|jemi|gemi|gimi|jemmy|jimmy|jimmie|jamie|gemmy|gemma|germany|genie|gem|jem|jmn|jm|杰米奈|杰米尼|杰米|杰姆奈|杰姆尼|杰姆|洁米奈|洁米尼|吉米奈|吉米尼|吉米|哲米奈|哲米尼|折米奈|盖米奈|加米奈|姐米奈|节米奈|节米|接米奈|热米奈)(?:[，,、。.\s:：!！?？]*)(.*)$/i;
-  const gm = txt.match(withGreetingRe);
-  if (gm) {
-    return { matched: true, command: String(gm[1] || "").trim(), raw: txt };
+  // 1. 主唤醒词「大白大白」（含首字轻吞音「白大白」及常见轻读近音）
+  const dabaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:大白大白|大白[，,\s]+大白|白大白|哒白大白|大白哒白|大白大拜|大白大百|大白大伯|打白打白)(?:[，,、。.\s:：!！?？]*)(.*)$/;
+  const dm = txt.match(dabaiRe);
+  if (dm) {
+    return { matched: true, command: String(dm[1] || "").trim(), raw: txt };
   }
 
-  // 2. 不带问候词但明确开头喊了 Gemini / 杰米奈 / 杰米尼（排除纯英文科普长句）
-  const bareRe = /^(?:[嗯啊哦呃，,。.\s]*)(?:gemini|jemini|gemeni|geminy|gemmini|杰米奈|杰米尼|洁米奈|洁米尼|吉米奈|吉米尼)(?:[，,、。.\s:：!！?？]*)(.*)$/i;
-  const bm = txt.match(bareRe);
-  if (bm) {
-    const cmd = String(bm[1] || "").trim();
-    if (!/^[a-zA-Z\s]{15,}$/.test(cmd)) {
-      return { matched: true, command: cmd, raw: txt };
-    }
+  // 2. 开头单喊「大白，帮我...」（后面明确接指令时也顺手支持，避免纯聊「大白菜」误触）
+  const singleDabaiRe = /^(?:[嗯啊哦呃，,。.\s]*)大白[，,、\s]+(.{2,})$/;
+  const sm = txt.match(singleDabaiRe);
+  if (sm && !/^[菜兔鹅熊鲨]/.test(sm[1].trim())) {
+    return { matched: true, command: sm[1].trim(), raw: txt };
   }
 
   return { matched: false, command: "", raw: txt };
@@ -98,7 +95,7 @@ function createVoiceRuntime({
   dataDir = path.join(__dirname, "data"),
   voiceName = process.env.VOICE_TTS_VOICE || "zh-CN-YunxiNeural",
   voiceRate = process.env.VOICE_TTS_RATE || "+6%",
-  wakeWord = process.env.VOICE_WAKE_WORD || "Hi Gemini"
+  wakeWord = process.env.VOICE_WAKE_WORD || "大白大白"
 } = {}) {
   const venvPython = path.join(bridgeDir, ".voice-venv", "bin", "python");
   const workerScript = path.join(bridgeDir, "scripts", "voice-worker.py");

@@ -4,16 +4,13 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const { formatForSpeech, buildInstantAck, parseWakeTranscript } = require("../voice-runtime");
 
-test("parseWakeTranscript matches Hi Gemini across accents and extracts one-breath commands", () => {
-  assert.deepEqual(parseWakeTranscript("Hi Gemini"), { matched: true, command: "", raw: "Hi Gemini" });
-  assert.deepEqual(parseWakeTranscript("HI JEMMY"), { matched: true, command: "", raw: "HI JEMMY" });
-  assert.deepEqual(parseWakeTranscript("嗨 JM"), { matched: true, command: "", raw: "嗨 JM" });
-  assert.deepEqual(parseWakeTranscript("嗨 Gemini，帮我看看闲鱼"), { matched: true, command: "帮我看看闲鱼", raw: "嗨 Gemini，帮我看看闲鱼" });
-  assert.deepEqual(parseWakeTranscript("海杰米奈，打开微信"), { matched: true, command: "打开微信", raw: "海杰米奈，打开微信" });
-  assert.equal(parseWakeTranscript("Hey Gemini check my messages").matched, true);
+test("parseWakeTranscript matches 大白大白 and extracts one-breath commands without false positives", () => {
+  assert.deepEqual(parseWakeTranscript("大白大白"), { matched: true, command: "", raw: "大白大白" });
+  assert.deepEqual(parseWakeTranscript("大白大白，帮我看看闲鱼"), { matched: true, command: "帮我看看闲鱼", raw: "大白大白，帮我看看闲鱼" });
+  assert.deepEqual(parseWakeTranscript("大白，打开微信"), { matched: true, command: "打开微信", raw: "大白，打开微信" });
+  assert.equal(parseWakeTranscript("大白菜多少钱一斤").matched, false);
   assert.equal(parseWakeTranscript("今天天气真不错").matched, false);
   assert.equal(parseWakeTranscript("你好请问这个还在吗").matched, false);
-  assert.equal(parseWakeTranscript("Gemini is a model by Google").matched, false);
 });
 
 test("formatForSpeech strips markdown, links, code blocks and detects follow-up questions", () => {

@@ -10,7 +10,7 @@ import android.widget.Toast;
 
 /**
  * 透明权限请求页：按 Android 标准流程向用户请求麦克风权限（RECORD_AUDIO），
- * 授权后立即回调 FloatingWindowService 启动语音对话或「Hi Gemini」免提唤醒。
+ * 授权后立即回调 FloatingWindowService 启动语音对话或「大白大白」免提唤醒。
  */
 public class VoicePermissionActivity extends Activity {
     public static final String EXTRA_MODE = "voice_mode";
@@ -41,7 +41,7 @@ public class VoicePermissionActivity extends Activity {
         if (requestCode == REQ_RECORD_AUDIO && grantResults.length > 0 && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
             dispatchGranted();
         } else {
-            Toast.makeText(this, "未授麦克风权限，无法使用语音对话或「Hi Gemini」唤醒", Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "未授麦克风权限，无法使用语音对话或「大白大白」唤醒", Toast.LENGTH_LONG).show();
         }
         finish();
     }

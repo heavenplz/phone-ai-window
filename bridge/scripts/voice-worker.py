@@ -104,8 +104,8 @@ def read_wav_16k_mono(audio_path: Path):
 
 def clean_transcript(raw: str) -> str:
     txt = re.sub(r"<\|[^|]*\|>", "", str(raw or "")).strip()
-    # Strip leading wake word if user spoke "Hi Gemini，帮我..." in one breath
-    txt = re.sub(r"^(?:hi|hey|嗨|嘿|海)\s*gemini[，,、。.\s]*", "", txt, flags=re.IGNORECASE).strip()
+    # Strip leading wake word if user spoke "大白大白，帮我..." in one breath
+    txt = re.sub(r"^(?:大白大白|大白[，,\s]+大白|大白)[，,、。.\s]*", "", txt).strip()
     # Common phone-assistant homophone fix: 咸鱼 -> 闲鱼
     if "咸鱼" in txt and any(k in txt for k in ("消息", "回复", "买家", "卖", "问价", "打开", "看看", "帮我", "发", "聊", "砍价", "订单")):
         txt = txt.replace("咸鱼", "闲鱼")
