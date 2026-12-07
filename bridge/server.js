@@ -163,11 +163,12 @@ function startPhoneReverseTunnelLoop() {
         preferredSerial: config.phoneEstopSerial,
         port: PORT
       });
-      if (!res.ok && res.error === "no_device" && Date.now() - lastAutoReconnectAt >= 25000) {
+      if (!res.ok && Date.now() - lastAutoReconnectAt >= 10000) {
         lastAutoReconnectAt = Date.now();
         const reconn = await reconnectPhoneAdb({
           adbBin: config.phoneEstopAdbBin,
-          knownEndpoints: config.phoneAdbEndpoints
+          knownEndpoints: config.phoneAdbEndpoints,
+          forceDisconnectAll: res.error !== "no_device"
         });
         if (reconn.devices.length > 0) {
           res = await ensurePhoneReverseTunnel({

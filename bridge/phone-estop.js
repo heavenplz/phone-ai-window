@@ -191,7 +191,7 @@ function execAdb(adbBin, args, timeout = 5000) {
   });
 }
 
-async function reconnectPhoneAdb({ adbBin = "adb", knownEndpoints = [], extraAddress = "" } = {}) {
+async function reconnectPhoneAdb({ adbBin = "adb", knownEndpoints = [], extraAddress = "", forceDisconnectAll = false } = {}) {
   const candidates = [];
   const addCandidate = (addr) => {
     const normalized = String(addr || "").trim();
@@ -200,12 +200,12 @@ async function reconnectPhoneAdb({ adbBin = "adb", knownEndpoints = [], extraAdd
     if (!candidates.includes(withPort)) candidates.push(withPort);
   };
 
-  // 先清理处于 offline 状态的无线 ADB 连接，否则 adb connect 会直接返回 already connected 而永远卡在 offline
+  // 先清理处于 offline（或反向隧道失败需要强制重连）的无线 ADB 连接，避免 adb connect 卡死在 already connected
   const initialRes = await execAdb(adbBin, ["devices"], 3000);
   if (initialRes.ok) {
     for (const rawLine of initialRes.stdout.split(/\r?\n/)) {
       const parts = rawLine.trim().split(/\s+/);
-      if (parts.length >= 2 && parts[0].includes(":") && parts[1] !== "device") {
+      if (parts.length >= 2 && parts[0].includes(":") && (forceDisconnectAll || parts[1] !== "device")) {
         await execAdb(adbBin, ["disconnect", parts[0]], 2000);
         addCandidate(parts[0]);
       }
