@@ -82,7 +82,7 @@ public class FloatingWindowService extends Service {
     private boolean isCompactHeight = false;
     private boolean isWindowFocusable = true;
     private volatile boolean isImeOpen = false;
-    private volatile long imeLastOpenAtMs = 0L;
+    private volatile long imeLastClosedAtMs = 0L;
     private int effectiveImeBottomPx = 0;
     private int statusBarTopPx = 0;
     private int savedWindowY = -1;
@@ -288,7 +288,7 @@ public class FloatingWindowService extends Service {
             @Override
             public boolean onTouchEvent(MotionEvent event) {
                 if (event.getAction() == MotionEvent.ACTION_OUTSIDE && !isMinimized) {
-                    if (isImeCurrentlyOpen() || (System.currentTimeMillis() - imeLastOpenAtMs) < 350L) {
+                    if (isImeCurrentlyOpen() || (System.currentTimeMillis() - imeLastClosedAtMs) < 220L) {
                         // 软键盘弹出期间打字也会触发 ACTION_OUTSIDE，绝不误最小化
                         return false;
                     }
@@ -589,19 +589,24 @@ public class FloatingWindowService extends Service {
     }
 
     private boolean isImeCurrentlyOpen() {
-        if (isImeOpen) return true;
         if (Build.VERSION.SDK_INT >= 30 && expandedContainer != null) {
             try {
                 WindowInsets wi = expandedContainer.getRootWindowInsets();
                 if (wi != null) {
-                    boolean open = wi.isVisible(WindowInsets.Type.ime())
-                        || wi.getInsets(WindowInsets.Type.ime()).bottom > 0;
-                    if (open) imeLastOpenAtMs = System.currentTimeMillis();
+                    boolean open = wi.isVisible(WindowInsets.Type.ime());
+                    if (isImeOpen && !open) {
+                        imeLastClosedAtMs = System.currentTimeMillis();
+                    }
+                    isImeOpen = open;
+                    if (!open && effectiveImeBottomPx != 0) {
+                        effectiveImeBottomPx = 0;
+                        mainHandler.post(this::applyExpandedWindowBounds);
+                    }
                     return open;
                 }
             } catch (Throwable ignored) {}
         }
-        return false;
+        return isImeOpen;
     }
 
     private void hideKeyboard() {
@@ -617,22 +622,25 @@ public class FloatingWindowService extends Service {
         if (Build.VERSION.SDK_INT < 30 || expandedContainer == null) return;
         refreshScreenSize();
         int viewImeBottom = viewInsets != null ? viewInsets.getInsets(WindowInsets.Type.ime()).bottom : 0;
-        int wmImeBottom = 0;
         int stTop = viewInsets != null ? viewInsets.getInsets(WindowInsets.Type.statusBars()).top : 0;
-        boolean wmVisible = false;
-        try {
-            WindowInsets wmInsets = windowManager.getCurrentWindowMetrics().getWindowInsets();
-            wmImeBottom = wmInsets.getInsets(WindowInsets.Type.ime()).bottom;
-            wmVisible = wmInsets.isVisible(WindowInsets.Type.ime());
-            if (stTop <= 0) stTop = wmInsets.getInsets(WindowInsets.Type.statusBars()).top;
-        } catch (Throwable ignored) {}
+        if (stTop <= 0) {
+            try {
+                WindowInsets wmInsets = windowManager.getCurrentWindowMetrics().getWindowInsets();
+                stTop = wmInsets.getInsets(WindowInsets.Type.statusBars()).top;
+            } catch (Throwable ignored) {}
+        }
         if (stTop > 0) statusBarTopPx = stTop;
 
-        boolean viewVisible = viewInsets != null && viewInsets.isVisible(WindowInsets.Type.ime());
-        boolean open = viewVisible || wmVisible || wmImeBottom > 0 || viewImeBottom > 0;
+        // 仅以当前悬浮窗自身的实时 IME 可见性为准，绝不被 Service WindowMetrics 的陈旧值锁死
+        boolean open = viewInsets != null && (viewInsets.isVisible(WindowInsets.Type.ime()) || viewImeBottom > 0);
+        boolean wasOpen = isImeOpen;
         isImeOpen = open;
         if (open) {
-            imeLastOpenAtMs = System.currentTimeMillis();
+            int wmImeBottom = 0;
+            try {
+                wmImeBottom = windowManager.getCurrentWindowMetrics().getWindowInsets()
+                    .getInsets(WindowInsets.Type.ime()).bottom;
+            } catch (Throwable ignored) {}
             if (wmImeBottom > 0) {
                 effectiveImeBottomPx = wmImeBottom;
             } else if (viewImeBottom > 0) {
@@ -645,6 +653,7 @@ public class FloatingWindowService extends Service {
                 effectiveImeBottomPx = (int) (screenH * 0.42f);
             }
         } else {
+            if (wasOpen) imeLastClosedAtMs = System.currentTimeMillis();
             effectiveImeBottomPx = 0;
         }
         mainHandler.post(this::applyExpandedWindowBounds);
