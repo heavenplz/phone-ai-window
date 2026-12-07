@@ -1080,7 +1080,7 @@ function createConsoleHub(deps) {
     if (req.method === "GET" && pathname === "/api/console/voice/status") {
       sendJson(res, 200, {
         available: Boolean(voiceRuntime && voiceRuntime.isAvailable()),
-        wakeWord: voiceRuntime ? voiceRuntime.wakeWord : "大白大白",
+        wakeWord: voiceRuntime ? voiceRuntime.wakeWord : "Hi Gemini",
         voice: voiceRuntime ? voiceRuntime.voiceName : "",
         lastVoiceReply
       });

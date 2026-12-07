@@ -256,7 +256,7 @@ public class MainActivity extends Activity {
         root.addView(btnStop, stopLp);
 
         TextView tip = new TextView(this);
-        tip.setText("提示：长按悬浮圆点可随时语音下达指令；开启「大白大白」唤醒后可免提喊名字对话并自动语音汇报。");
+        tip.setText("提示：长按悬浮圆点可随时语音下达指令；开启「Hi Gemini」唤醒后可免提喊名字对话并自动语音汇报。");
         tip.setTextColor(Color.parseColor("#64748B"));
         tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tip.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -284,7 +284,7 @@ public class MainActivity extends Activity {
     private void refreshWakeButton() {
         if (btnWakeToggle == null) return;
         boolean on = AppConfig.isWakeWordEnabled(this);
-        btnWakeToggle.setText(on ? "「大白大白」免提语音唤醒：已开启（点击关闭）" : "开启「大白大白」免提语音唤醒");
+        btnWakeToggle.setText(on ? "「Hi Gemini」免提语音唤醒：已开启（点击关闭）" : "开启「Hi Gemini」免提语音唤醒");
         btnWakeToggle.setTextColor(Color.parseColor(on ? "#ECFEFF" : "#CBD5E1"));
         btnWakeToggle.setBackground(roundedBg(
             Color.parseColor(on ? "#0E7490" : "#1E293B"),

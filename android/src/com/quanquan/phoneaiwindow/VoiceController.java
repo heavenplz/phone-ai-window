@@ -45,7 +45,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * 手机端语音核心控制器：
- * 1. 离线「大白大白」唤醒词常驻监听（sherpa-onnx 3.8MB int8 KWS 模型，通话/微信语音自动让麦）
+ * 1. 离线「Hi Gemini」唤醒词常驻监听（sherpa-onnx 中英双语 int8 KWS 模型，通话/微信语音自动让麦）
  * 2. 0ms 本地「在呢」应答 + 自适应静音检测（VAD）录音
  * 3. 上传 WAV 至 Mac 极速识别（SenseVoice ~120ms），即时语音确认并派发 AI 干活
  * 4. 任务完成后自动播放自然人声汇报，若 AI 发起反问则自动连麦听下一句
@@ -164,7 +164,7 @@ public class VoiceController {
         if (destroyed) return;
         if (captureRunning.get()) return; // 正在录音时不打断用户说话
         stopWakeLoop();
-        setState(State.SPEAKING, "大白播报中…");
+        setState(State.SPEAKING, "Gemini 播报中…");
         netExecutor.execute(() -> {
             File mp3 = downloadVoiceAudio(audioUrlPath);
             Runnable afterSpeak = () -> {
@@ -253,7 +253,7 @@ public class VoiceController {
                 setState(State.IDLE, "唤醒模型加载失败");
                 return;
             }
-            setState(State.WAKE_LISTENING, "喊「大白大白」唤醒");
+            setState(State.WAKE_LISTENING, "喊「Hi Gemini」唤醒");
 
             AudioRecord rec = null;
             short[] pcm = new short[CHUNK_SAMPLES];
@@ -368,7 +368,7 @@ public class VoiceController {
         if (!captureRunning.compareAndSet(false, true)) return;
         recordingCancelled = false;
         stopWakeLoop();
-        setState(State.RECORDING, isFollowUp ? "继续听你说…" : "大白正在听…");
+        setState(State.RECORDING, isFollowUp ? "继续听你说…" : "Gemini 正在听…");
 
         new Thread(() -> {
             AudioRecord rec = null;

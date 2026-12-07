@@ -74,7 +74,7 @@ function createVoiceRuntime({
   dataDir = path.join(__dirname, "data"),
   voiceName = process.env.VOICE_TTS_VOICE || "zh-CN-YunxiNeural",
   voiceRate = process.env.VOICE_TTS_RATE || "+6%",
-  wakeWord = process.env.VOICE_WAKE_WORD || "大白大白"
+  wakeWord = process.env.VOICE_WAKE_WORD || "Hi Gemini"
 } = {}) {
   const venvPython = path.join(bridgeDir, ".voice-venv", "bin", "python");
   const workerScript = path.join(bridgeDir, "scripts", "voice-worker.py");
