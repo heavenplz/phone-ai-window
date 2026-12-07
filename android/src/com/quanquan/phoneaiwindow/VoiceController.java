@@ -87,6 +87,7 @@ public class VoiceController {
     private volatile boolean isSpeaking = false;
     private volatile boolean recordingCancelled = false;
     private volatile boolean destroyed = false;
+    private volatile double lastAmbientRms = 180.0;
 
     private final AtomicBoolean kwsLoopRunning = new AtomicBoolean(false);
     private final AtomicBoolean captureRunning = new AtomicBoolean(false);
@@ -397,6 +398,7 @@ public class VoiceController {
                         } else {
                             // 静音期间仅更新环境底噪，不跑 ONNX 推理（待机 CPU < 1%）
                             ambientRms = Math.max(100.0, Math.min(800.0, ambientRms * 0.92 + rms * 0.08));
+                            lastAmbientRms = ambientRms;
                             if (preRoll.size() >= 4) preRoll.removeFirst();
                             preRoll.addLast(frameBytes);
                             continue;
@@ -568,7 +570,7 @@ public class VoiceController {
         setState(State.SPEAKING, "在呢");
         playAssetMp3("wake_ack.mp3", () -> {
             if (destroyed) return;
-            mainHandler.postDelayed(() -> startCommandRecording(isFollowUp), 140);
+            mainHandler.postDelayed(() -> startCommandRecording(isFollowUp), 80);
         });
     }
 
@@ -602,15 +604,18 @@ public class VoiceController {
                 ByteArrayOutputStream pcmOut = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 6);
                 short[] buf = new short[CHUNK_SAMPLES]; // 100ms per frame
 
-                double noiseFloor = 400.0;
-                int calibFrames = 0;
+                // 直接复用静音待机阶段测得的真实底噪，绝不在用户刚开口的前 300ms 把人声误算成底噪！
+                double baseNoise = Math.max(100.0, Math.min(450.0, lastAmbientRms));
+                double startThresh = Math.max(260.0, Math.min(800.0, baseNoise * 1.8));
+                double contThresh = Math.max(150.0, Math.min(550.0, baseNoise * 1.3));
                 boolean speechStarted = false;
                 int speechFrames = 0;
                 int silenceFrames = 0;
                 int totalFrames = 0;
+                double maxRms = 0.0;
 
                 int maxWaitStartFrames = isFollowUp ? 60 : 55; // 5.5~6.0s
-                int silenceStopFrames = 13; // 1.3s pause after speech
+                int silenceStopFrames = 12; // 1.2s pause after speech
                 int maxTotalFrames = 180;   // 18s cap
 
                 while (!recordingCancelled && !destroyed && totalFrames < maxTotalFrames) {
@@ -626,14 +631,10 @@ public class VoiceController {
                         pcmOut.write((v >> 8) & 0xFF);
                     }
                     double rms = Math.sqrt(sumSq / n);
+                    if (rms > maxRms) maxRms = rms;
 
-                    if (!speechStarted && calibFrames < 3) {
-                        noiseFloor = (calibFrames == 0) ? rms : (noiseFloor * 0.6 + rms * 0.4);
-                        calibFrames++;
-                    }
-                    double speechThresh = Math.max(520.0, Math.min(2600.0, noiseFloor * 2.3));
-
-                    if (rms >= speechThresh) {
+                    double activeThresh = speechStarted ? contThresh : startThresh;
+                    if (rms >= activeThresh) {
                         speechFrames++;
                         silenceFrames = 0;
                         if (speechFrames >= 2) {
@@ -654,7 +655,9 @@ public class VoiceController {
                 safeReleaseRecord(rec);
                 rec = null;
 
-                if (!recordingCancelled && speechStarted && speechFrames >= 2) {
+                Log.i(TAG, "Command rec done: frames=" + totalFrames + " speechFrames=" + speechFrames + " maxRms=" + (int) maxRms + " startThresh=" + (int) startThresh);
+                // 只要检测到有效人声（或兜底峰值达标），归一化后送 Mac SenseVoice 识别
+                if (!recordingCancelled && ((speechStarted && speechFrames >= 2) || (maxRms >= 240.0 && totalFrames >= 6))) {
                     wavBytes = wrapPcmAsWav(normalizePcm16(pcmOut.toByteArray()), SAMPLE_RATE);
                 }
             } catch (Throwable err) {
