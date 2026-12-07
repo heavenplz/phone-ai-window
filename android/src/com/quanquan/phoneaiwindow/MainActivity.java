@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.util.TypedValue;
@@ -29,6 +30,7 @@ public class MainActivity extends Activity {
     private Button btnOverlayPerm;
     private Button btnStart;
     private Button btnWakeToggle;
+    private Button btnBatteryOpt;
     private EditText inputUrl;
     private EditText inputToken;
     private boolean openSettingsOnly = false;
@@ -224,6 +226,29 @@ public class MainActivity extends Activity {
         });
         root.addView(btnWakeToggle, wakeLp);
 
+        btnBatteryOpt = new Button(this);
+        btnBatteryOpt.setText("关闭电池优化（锁屏/息屏保持「Hi Gemini」唤醒）");
+        btnBatteryOpt.setTextColor(Color.parseColor("#FDE68A"));
+        btnBatteryOpt.setAllCaps(false);
+        btnBatteryOpt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        btnBatteryOpt.setBackground(roundedBg(Color.parseColor("#292524"), 10, Color.parseColor("#F59E0B")));
+        LinearLayout.LayoutParams batLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        );
+        batLp.topMargin = dp(8);
+        btnBatteryOpt.setOnClickListener(v -> {
+            try {
+                Intent bi = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                bi.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(bi);
+            } catch (Throwable err) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                } catch (Throwable ignored) {}
+            }
+        });
+        root.addView(btnBatteryOpt, batLp);
+
         Button btnStartTs = new Button(this);
         btnStartTs.setText("一键启动 / 重连 Tailscale（免输入）");
         btnStartTs.setTextColor(Color.parseColor("#7DD3FC"));
@@ -279,6 +304,22 @@ public class MainActivity extends Activity {
             btnOverlayPerm.setVisibility(View.VISIBLE);
         }
         refreshWakeButton();
+        refreshBatteryButton();
+    }
+
+    private void refreshBatteryButton() {
+        if (btnBatteryOpt == null) return;
+        PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+        boolean ignoring = pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+        if (ignoring) {
+            btnBatteryOpt.setText("✅ 已关闭电池优化（锁屏息屏可保持唤醒）");
+            btnBatteryOpt.setTextColor(Color.parseColor("#6EE7B7"));
+            btnBatteryOpt.setBackground(roundedBg(Color.parseColor("#064E3B"), 10, Color.parseColor("#10B981")));
+        } else {
+            btnBatteryOpt.setText("关闭电池优化（锁屏/息屏保持「Hi Gemini」唤醒）");
+            btnBatteryOpt.setTextColor(Color.parseColor("#FDE68A"));
+            btnBatteryOpt.setBackground(roundedBg(Color.parseColor("#292524"), 10, Color.parseColor("#F59E0B")));
+        }
     }
 
     private void refreshWakeButton() {

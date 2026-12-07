@@ -14,9 +14,11 @@ import android.media.MediaRecorder;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 import android.speech.tts.TextToSpeech;
+import android.util.Log;
 
 import com.k2fsa.sherpa.onnx.FeatureConfig;
 import com.k2fsa.sherpa.onnx.KeywordSpotter;
@@ -68,6 +70,7 @@ public class VoiceController {
         String getActiveSessionId();
     }
 
+    private static final String TAG = "HiGeminiVoice";
     private static final int SAMPLE_RATE = 16000;
     private static final int CHUNK_SAMPLES = 1600; // 100ms
 
@@ -76,6 +79,7 @@ public class VoiceController {
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService netExecutor = Executors.newSingleThreadExecutor();
     private final AudioManager audioManager;
+    private final PowerManager.WakeLock cpuWakeLock;
 
     private volatile State state = State.IDLE;
     private volatile boolean wakeDesired = false;
@@ -98,6 +102,30 @@ public class VoiceController {
         this.ctx = ctx.getApplicationContext();
         this.callback = callback;
         this.audioManager = (AudioManager) this.ctx.getSystemService(Context.AUDIO_SERVICE);
+        PowerManager pm = (PowerManager) this.ctx.getSystemService(Context.POWER_SERVICE);
+        PowerManager.WakeLock wl = null;
+        if (pm != null) {
+            wl = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "PhoneAIWindow:HiGeminiWake");
+            wl.setReferenceCounted(false);
+        }
+        this.cpuWakeLock = wl;
+    }
+
+    private void syncWakeLock() {
+        if (cpuWakeLock == null) return;
+        boolean needCpu = !destroyed && (wakeDesired || captureRunning.get() || isSpeaking || state == State.PROCESSING);
+        try {
+            if (needCpu) {
+                if (!cpuWakeLock.isHeld()) {
+                    // 仅保持 CPU 不深度休眠（屏幕保持熄灭），用于锁屏/息屏持续监听「Hi Gemini」
+                    cpuWakeLock.acquire();
+                }
+            } else {
+                if (cpuWakeLock.isHeld()) {
+                    cpuWakeLock.release();
+                }
+            }
+        } catch (Throwable ignored) {}
     }
 
     public State getState() {
@@ -114,6 +142,7 @@ public class VoiceController {
 
     private void setState(State next, String hint) {
         state = next;
+        syncWakeLock();
         mainHandler.post(() -> {
             if (!destroyed && callback != null) {
                 callback.onVoiceStateChanged(next, hint);
@@ -126,6 +155,7 @@ public class VoiceController {
             return false;
         }
         wakeDesired = enabled;
+        syncWakeLock();
         if (enabled) {
             if (!captureRunning.get() && !isSpeaking) {
                 startWakeLoop();
@@ -325,6 +355,7 @@ public class VoiceController {
                     }
 
                     if (!detected.isEmpty()) {
+                        Log.i(TAG, "Wake word detected: " + detected);
                         safeReleaseRecord(rec);
                         rec = null;
                         kwsLoopRunning.set(false);
@@ -601,6 +632,7 @@ public class VoiceController {
             try {
                 AssetFileDescriptor afd = ctx.getAssets().openFd(assetName);
                 MediaPlayer mp = new MediaPlayer();
+                mp.setWakeMode(ctx, PowerManager.PARTIAL_WAKE_LOCK);
                 mp.setAudioAttributes(buildSpeechAudioAttrs());
                 mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
                 afd.close();
@@ -623,6 +655,7 @@ public class VoiceController {
             requestAudioFocus();
             try {
                 MediaPlayer mp = new MediaPlayer();
+                mp.setWakeMode(ctx, PowerManager.PARTIAL_WAKE_LOCK);
                 mp.setAudioAttributes(buildSpeechAudioAttrs());
                 mp.setDataSource(file.getAbsolutePath());
                 wirePlayerCallbacks(mp, file, onDone);
@@ -788,6 +821,7 @@ public class VoiceController {
         recordingCancelled = true;
         stopWakeLoop();
         stopPlayback();
+        syncWakeLock();
         try {
             if (kwsStream != null) { kwsStream.release(); kwsStream = null; }
             if (kws != null) { kws.release(); kws = null; }
