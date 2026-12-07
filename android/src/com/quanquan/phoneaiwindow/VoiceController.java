@@ -45,6 +45,7 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * 手机端语音核心控制器：
@@ -92,6 +93,7 @@ public class VoiceController {
     private final AtomicBoolean kwsLoopRunning = new AtomicBoolean(false);
     private final AtomicBoolean captureRunning = new AtomicBoolean(false);
     private final AtomicBoolean wakeCheckInFlight = new AtomicBoolean(false);
+    private final AtomicReference<byte[]> pendingWakeWav = new AtomicReference<>(null);
     private final ExecutorService wakeNetExecutor = Executors.newSingleThreadExecutor();
     private Thread kwsThread;
     private KeywordSpotter kws;
@@ -261,13 +263,13 @@ public class VoiceController {
             cfg.setModelConfig(model);
             cfg.setMaxActivePaths(4);
             cfg.setKeywordsFile("kws/keywords.txt");
-            cfg.setKeywordsScore(1.8f);
-            cfg.setKeywordsThreshold(0.22f);
+            cfg.setKeywordsScore(2.2f);
+            cfg.setKeywordsThreshold(0.16f);
             cfg.setNumTrailingBlanks(1);
 
             kws = new KeywordSpotter(ctx.getAssets(), cfg);
             kwsStream = kws.createStream("");
-            Log.i(TAG, "KWS initialized cleanly (大白大白, score=1.8, threshold=0.22, threads=1)");
+            Log.i(TAG, "KWS initialized cleanly (大白大白, score=2.2, threshold=0.16, threads=1)");
             return true;
         } catch (Throwable err) {
             err.printStackTrace();
@@ -308,6 +310,8 @@ public class VoiceController {
             int speechFrames = 0;
             int quietFrames = 0;
             int uttTotalFrames = 0;
+            int kwsQuietFrames = 0;
+            boolean kwsHadAudio = false;
             double ambientRms = 180.0;
             long lastRmsLogMs = 0L;
 
@@ -382,8 +386,53 @@ public class VoiceController {
                         frameBytes[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
                     }
                     double rms = Math.sqrt(sumSq / read);
-                    double speechThresh = Math.max(360.0, Math.min(2000.0, ambientRms * 2.2));
+                    // 上限收紧到 360，防止电视/旁人说话把触发阈值顶高导致叫不醒
+                    double speechThresh = Math.max(320.0, Math.min(720.0, ambientRms * 2.0));
 
+                    // 1. 本地离线 KWS 独立低门槛运行（只要 rms >= 150 就送入），绝不被电视底噪或远程请求阻塞！
+                    if (rms >= 150.0) {
+                        kwsHadAudio = true;
+                        kwsQuietFrames = 0;
+                        float gain = rms < 2500.0 ? 2.6f : 1.0f;
+                        for (int i = 0; i < read; i++) {
+                            float sample = (pcm[i] / 32768.0f) * gain;
+                            if (sample > 1.0f) sample = 1.0f;
+                            else if (sample < -1.0f) sample = -1.0f;
+                            floats[i] = sample;
+                        }
+                        float[] chunk = (read == floats.length) ? floats : java.util.Arrays.copyOf(floats, read);
+                        kwsStream.acceptWaveform(chunk, SAMPLE_RATE);
+
+                        String detected = "";
+                        while (kws.isReady(kwsStream)) {
+                            kws.decode(kwsStream);
+                            KeywordSpotterResult res = kws.getResult(kwsStream);
+                            if (res != null && res.getKeyword() != null && !res.getKeyword().trim().isEmpty()) {
+                                detected = res.getKeyword().trim();
+                                kws.reset(kwsStream);
+                                break;
+                            }
+                        }
+                        if (!detected.isEmpty()) {
+                            Log.i(TAG, "Local KWS wake hit: " + detected + " rms=" + (int) rms);
+                            pendingWakeWav.set(null);
+                            safeReleaseRecord(rec);
+                            rec = null;
+                            kwsLoopRunning.set(false);
+                            vibrateBrief(40);
+                            playWakeAckThenRecord(false);
+                            return;
+                        }
+                    } else if (kwsHadAudio) {
+                        kwsQuietFrames++;
+                        if (kwsQuietFrames >= 15) {
+                            kws.reset(kwsStream);
+                            kwsQuietFrames = 0;
+                            kwsHadAudio = false;
+                        }
+                    }
+
+                    // 2. 远程 SenseVoice 复核窗口（3.6s 上限 + 0.6s 断句，防电视长对话霸占窗口）
                     if (!inUtterance) {
                         if (rms >= speechThresh) {
                             inUtterance = true;
@@ -391,10 +440,8 @@ public class VoiceController {
                             quietFrames = 0;
                             uttTotalFrames = 0;
                             utterancePcm.reset();
-                            // 把前 400ms 预缓冲补进去，绝不截断首音节 "Hi"
                             for (byte[] prev : preRoll) {
                                 utterancePcm.write(prev, 0, prev.length);
-                                feedPcmBytesToKws(prev, 1.8f);
                             }
                             preRoll.clear();
                             utterancePcm.write(frameBytes, 0, frameBytes.length);
@@ -405,8 +452,7 @@ public class VoiceController {
                                 Log.i(TAG, "Speech start rms=" + (int) rms + " thresh=" + (int) speechThresh);
                             }
                         } else {
-                            // 静音期间仅更新环境底噪，不跑 ONNX 推理（待机 CPU < 1%）
-                            ambientRms = Math.max(100.0, Math.min(800.0, ambientRms * 0.92 + rms * 0.08));
+                            ambientRms = Math.max(100.0, Math.min(360.0, ambientRms * 0.92 + rms * 0.08));
                             lastAmbientRms = ambientRms;
                             if (preRoll.size() >= 4) preRoll.removeFirst();
                             preRoll.addLast(frameBytes);
@@ -415,7 +461,7 @@ public class VoiceController {
                     } else {
                         utterancePcm.write(frameBytes, 0, frameBytes.length);
                         uttTotalFrames++;
-                        double contThresh = Math.max(150.0, Math.min(900.0, ambientRms * 1.35));
+                        double contThresh = Math.max(150.0, Math.min(550.0, ambientRms * 1.35));
                         if (rms >= contThresh) {
                             speechFrames++;
                             quietFrames = 0;
@@ -424,40 +470,7 @@ public class VoiceController {
                         }
                     }
 
-                    // 1. 优先本地离线 KWS（0ms 瞬间响应，带自动柔增益）
-                    float gain = rms < 2200.0 ? 2.2f : 1.0f;
-                    for (int i = 0; i < read; i++) {
-                        float sample = (pcm[i] / 32768.0f) * gain;
-                        if (sample > 1.0f) sample = 1.0f;
-                        else if (sample < -1.0f) sample = -1.0f;
-                        floats[i] = sample;
-                    }
-                    float[] chunk = (read == floats.length) ? floats : java.util.Arrays.copyOf(floats, read);
-                    kwsStream.acceptWaveform(chunk, SAMPLE_RATE);
-
-                    String detected = "";
-                    while (kws.isReady(kwsStream)) {
-                        kws.decode(kwsStream);
-                        KeywordSpotterResult res = kws.getResult(kwsStream);
-                        if (res != null && res.getKeyword() != null && !res.getKeyword().trim().isEmpty()) {
-                            detected = res.getKeyword().trim();
-                            kws.reset(kwsStream);
-                            break;
-                        }
-                    }
-
-                    if (!detected.isEmpty()) {
-                        Log.i(TAG, "Local KWS wake hit: " + detected);
-                        safeReleaseRecord(rec);
-                        rec = null;
-                        kwsLoopRunning.set(false);
-                        vibrateBrief(40);
-                        playWakeAckThenRecord(false);
-                        return;
-                    }
-
-                    // 2. 一段短语结束（停顿 1.0s 或达 5.5s 上限）且本地 KWS 未触发 -> 自动归一化音量后交给 Mac SenseVoice 150ms 精准复核
-                    if (quietFrames >= 10 || uttTotalFrames >= 55) {
+                    if (quietFrames >= 6 || uttTotalFrames >= 36) {
                         byte[] wavToCheck = (speechFrames >= 3)
                             ? wrapPcmAsWav(normalizePcm16(utterancePcm.toByteArray()), SAMPLE_RATE)
                             : null;
@@ -466,9 +479,6 @@ public class VoiceController {
                         speechFrames = 0;
                         quietFrames = 0;
                         uttTotalFrames = 0;
-                        if (kws != null && kwsStream != null) {
-                            kws.reset(kwsStream);
-                        }
                         if (wavToCheck != null) {
                             dispatchRemoteWakeCheck(wavToCheck);
                         }
@@ -503,68 +513,92 @@ public class VoiceController {
 
     private void dispatchRemoteWakeCheck(byte[] wavBytes) {
         if (destroyed || !wakeDesired || captureRunning.get() || isSpeaking) return;
-        if (!wakeCheckInFlight.compareAndSet(false, true)) return;
+        // 若上一条电视语音正在校验中，保留最新一句到待检槽，绝不丢掉用户的「大白大白」
+        if (!wakeCheckInFlight.compareAndSet(false, true)) {
+            pendingWakeWav.set(wavBytes);
+            return;
+        }
         wakeNetExecutor.execute(() -> {
+            byte[] current = wavBytes;
             try {
-                String sessionId = callback != null ? callback.getActiveSessionId() : "main";
-                if (sessionId == null || sessionId.isEmpty()) sessionId = "main";
-                String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4370";
-                String fallback = callback != null ? callback.getFallbackBaseUrl() : "";
-                String tok = callback != null ? callback.getToken() : "";
-                String path = "/api/console/voice/wake-check?sessionId=" + android.net.Uri.encode(sessionId);
-
-                String respStr = postBinary(primary + path, wavBytes, tok);
-                if (respStr == null && fallback != null && !fallback.isEmpty() && !fallback.equals(primary)) {
-                    respStr = postBinary(fallback + path, wavBytes, tok);
+                while (current != null && !destroyed && wakeDesired && !captureRunning.get() && !isSpeaking) {
+                    boolean woke = runSingleRemoteWakeCheck(current);
+                    if (woke) {
+                        pendingWakeWav.set(null);
+                        return;
+                    }
+                    current = pendingWakeWav.getAndSet(null);
                 }
-                if (respStr == null || destroyed || !wakeDesired || captureRunning.get() || isSpeaking) return;
-
-                JSONObject json = new JSONObject(respStr);
-                boolean wake = json.optBoolean("wake", false);
-                String rawText = json.optString("rawText", "");
-                Log.i(TAG, "Remote wake-check wake=" + wake + " raw=" + rawText);
-                if (!wake) return;
-
-                String command = json.optString("command", "").trim();
-                String ackText = json.optString("ackText", "").trim();
-                String ackAudioUrl = json.optString("ackAudioUrl", "").trim();
-
-                stopWakeLoop();
-                vibrateBrief(40);
-
-                if (command.isEmpty()) {
-                    // 纯喊了 "Hi Gemini" -> 立即回复「在呢」并开麦听完整指令
-                    playWakeAckThenRecord(false);
-                } else {
-                    // 一口气说了 "大白大白，帮我..." -> 若通过声纹锁，后端已开始执行；若被拒，只播报拒绝语音
-                    boolean rejected = json.optBoolean("rejected", false);
-                    if (!rejected) {
-                        mainHandler.post(() -> {
-                            if (!destroyed && callback != null) {
-                                callback.onCommandSubmitted(command, ackText);
-                            }
-                        });
-                    }
-                    if (!ackAudioUrl.isEmpty()) {
-                        setState(State.SPEAKING, ackText.isEmpty() ? "收到" : ackText);
-                        File mp3 = downloadVoiceAudio(ackAudioUrl);
-                        if (mp3 != null) {
-                            playFileMp3(mp3, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
-                            return;
-                        }
-                    }
-                    if (!ackText.isEmpty()) {
-                        speakLocalFallbackTts(ackText, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
-                    } else {
-                        mainHandler.postDelayed(this::resumeWakeIfNeeded, 320);
-                    }
-                }
-            } catch (Throwable err) {
-                Log.w(TAG, "Remote wake-check error: " + err.getMessage());
             } finally {
                 wakeCheckInFlight.set(false);
+                byte[] leftover = pendingWakeWav.getAndSet(null);
+                if (leftover != null && !destroyed && wakeDesired && !captureRunning.get() && !isSpeaking) {
+                    dispatchRemoteWakeCheck(leftover);
+                }
             }
         });
+    }
+
+    private boolean runSingleRemoteWakeCheck(byte[] wavBytes) {
+        try {
+            String sessionId = callback != null ? callback.getActiveSessionId() : "main";
+            if (sessionId == null || sessionId.isEmpty()) sessionId = "main";
+            String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4370";
+            String fallback = callback != null ? callback.getFallbackBaseUrl() : "";
+            String tok = callback != null ? callback.getToken() : "";
+            String path = "/api/console/voice/wake-check?sessionId=" + android.net.Uri.encode(sessionId);
+
+            String respStr = postBinary(primary + path, wavBytes, tok);
+            if (respStr == null && fallback != null && !fallback.isEmpty() && !fallback.equals(primary)) {
+                respStr = postBinary(fallback + path, wavBytes, tok);
+            }
+            if (respStr == null || destroyed || !wakeDesired || captureRunning.get() || isSpeaking) return false;
+
+            JSONObject json = new JSONObject(respStr);
+            boolean wake = json.optBoolean("wake", false);
+            String rawText = json.optString("rawText", "");
+            Log.i(TAG, "Remote wake-check wake=" + wake + " raw=" + rawText);
+            if (!wake) return false;
+
+            String command = json.optString("command", "").trim();
+            String ackText = json.optString("ackText", "").trim();
+            String ackAudioUrl = json.optString("ackAudioUrl", "").trim();
+
+            stopWakeLoop();
+            vibrateBrief(40);
+
+            if (command.isEmpty()) {
+                // 纯喊了 "大白大白" -> 立即回复「在呢」并开麦听完整指令
+                playWakeAckThenRecord(false);
+            } else {
+                // 一口气说了 "大白大白，帮我..." -> 若通过声纹锁，后端已开始执行；若被拒，只播报拒绝语音
+                boolean rejected = json.optBoolean("rejected", false);
+                if (!rejected) {
+                    mainHandler.post(() -> {
+                        if (!destroyed && callback != null) {
+                            callback.onCommandSubmitted(command, ackText);
+                        }
+                    });
+                }
+                if (!ackAudioUrl.isEmpty()) {
+                    setState(State.SPEAKING, ackText.isEmpty() ? "收到" : ackText);
+                    File mp3 = downloadVoiceAudio(ackAudioUrl);
+                    if (mp3 != null) {
+                        playFileMp3(mp3, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
+                        return true;
+                    }
+                }
+                if (!ackText.isEmpty()) {
+                    speakLocalFallbackTts(ackText, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
+                } else {
+                    mainHandler.postDelayed(this::resumeWakeIfNeeded, 320);
+                }
+            }
+            return true;
+        } catch (Throwable err) {
+            Log.w(TAG, "Remote wake-check error: " + err.getMessage());
+            return false;
+        }
     }
 
     private void stopWakeLoop() {

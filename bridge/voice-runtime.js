@@ -8,48 +8,156 @@ const path = require("path");
 const { spawn } = require("child_process");
 const readline = require("readline");
 
-function formatForSpeech(rawText, { maxChars = 165 } = {}) {
-  let s = String(rawText || "");
-  // Remove fenced code blocks
-  s = s.replace(/```[\s\S]*?```/g, "，代码细节请看屏幕，");
-  // Convert markdown links [label](url) -> label
+function cleanSpeechFragment(text) {
+  let s = String(text || "");
+  s = s.replace(/```[\s\S]*?```/g, "");
   s = s.replace(/\[([^\]]+)\]\((?:https?|file):\/\/[^)]+\)/g, "$1");
-  // Strip raw URLs and file paths
   s = s.replace(/(?:https?|file):\/\/\S+/g, "");
   s = s.replace(/\/(?:Users|data|tmp|var|opt|etc)\/[^\s，。！？,)]+/g, "");
-  // Strip markdown formatting symbols & tables
-  s = s.replace(/^\s*\|[-:| ]+\|\s*$/gm, "");
-  s = s.replace(/[|`*_#>~]+/g, " ");
-  // Convert bullet newlines into natural pauses
-  s = s.replace(/\r?\n+/g, "。");
-  // Remove excessive emoji/symbols while keeping Chinese/English/digits/basic punctuation
-  s = s.replace(/[^\u4e00-\u9fffA-Za-z0-9，。！？、：；,.!?:;%\-+~（）() ]+/g, " ");
-  // Collapse repeated punctuation & whitespace
+  // 去掉括号里的文件名、版本号、大小、IP、长解释等口播噪音
+  s = s.replace(/[（(][^（）()]{6,}[）)]/g, (m) => {
+    if (/(?:\.mkv|\.mp4|\.apk|v\d+\.\d+|MB|GB|127\.|100\.|BluRay|x265|1080p|¥|起送|配送|月售|户号|定位|来自|当前|注：)/i.test(m) || m.length >= 16) {
+      return "";
+    }
+    return m;
+  });
+  s = s.replace(/^\s*(?:[-*•]|\d+[.、])\s*/g, "");
+  s = s.replace(/[|`*_#>~]+/g, "");
+  s = s.replace(/\b\d{8,}\b/g, "");
+  s = s.replace(/[^\u4e00-\u9fffA-Za-z0-9《》「」【】，。！？、：；,.!?:;%\-+ ]+/g, " ");
   s = s.replace(/\s+/g, " ");
+  s = s.replace(/([\u4e00-\u9fff])\s+([\u4e00-\u9fff])/g, "$1$2");
   s = s.replace(/[。，、：；\s]*([。！？])[。，、：；\s]*/g, "$1");
   s = s.replace(/^[。，、：；\s]+/, "").trim();
+  return s;
+}
+
+function isIntermediateProgressLine(line) {
+  const t = String(line || "").trim();
+  if (!t) return true;
+  if (/(?:请稍候|稍候片刻|稍等片刻|稍后自动继续|马上查看|马上为您打开)/.test(t)) return true;
+  if (/^(?:正在打开|正在检查|正在等待|正在巡检|正在复核|正在下载|已点击\s*继续下载|手机已重新解锁[，,]正在)/.test(t)) return true;
+  return false;
+}
+
+function isFillerClosingLine(line) {
+  const t = String(line || "").trim();
+  return /^(?:如需|如果您需要|有需要|若需).*(?:告诉我|联系我|即可)[。！]?$/.test(t);
+}
+
+function formatForSpeech(rawText, { maxChars = 78 } = {}) {
+  const raw = String(rawText || "").replace(/```[\s\S]*?```/g, "\n");
+  const rawLines = raw
+    .split(/\r?\n+/)
+    .map((l) => l.trim())
+    .filter((l) => l && !/^\|[-:| ]+\|$/.test(l));
+
+  // 1. 过滤掉多轮工具调用残留的中间进度播报与客套尾句
+  const meaningful = rawLines.filter((l) => !isIntermediateProgressLine(l) && !isFillerClosingLine(l));
+  const lines = meaningful.length > 0 ? meaningful : rawLines;
+
+  let lead = "";
+  let blocker = "";
+  let actionPrompt = "";
+
+  for (const line of lines) {
+    const isBullet = /^\s*(?:[-*•]|\d+[.、])\s+/.test(line);
+    const cleaned = cleanSpeechFragment(line);
+    if (!cleaned || cleaned.length < 3) continue;
+
+    // 捕获关键阻塞原因（例如「阻塞原因：打开网上国网 App 后弹出检测到 wifi 代理并闪退」）
+    if (!blocker && /^(?:阻塞原因|失败原因|报错原因|原因)[：:]/.test(cleaned)) {
+      const body = cleaned.replace(/^(?:阻塞原因|失败原因|报错原因|原因)[：:]\s*/, "");
+      const firstSent = body.split(/[。！？]/)[0].trim();
+      if (firstSent && firstSent.length >= 4) {
+        blocker = firstSent;
+      }
+      continue;
+    }
+
+    // 捕获末尾需要用户拍板/回答的问题句
+    if (/(?:请确认|请告诉我|是否|要不要|二选一|哪家|请问|？|\?)/.test(cleaned) && !isBullet) {
+      actionPrompt = cleaned;
+      continue;
+    }
+
+    // 捕获主结论行（优先非列表项，且跳过纯“情况如下：”过渡句）
+    if (!lead && !isBullet && !/(?:以下情况|如下)[：:]?$/.test(cleaned)) {
+      lead = cleaned;
+    }
+  }
+
+  // 若开头是“以下情况：”导致没抓到非列表 lead，取第一条干净列表项作为要点
+  if (!lead) {
+    for (const line of lines) {
+      const cleaned = cleanSpeechFragment(line);
+      if (cleaned && cleaned.length >= 4 && !/(?:以下情况|如下)[：:]?$/.test(cleaned)) {
+        lead = cleaned;
+        break;
+      }
+    }
+  }
+
+  // 精简主结论里的尾部冗余
+  lead = lead
+    .replace(/[，,]?\s*已恢复默认\s*[\u4e00-\u9fffA-Za-z0-9]*输入法/, "")
+    .replace(/[，,]?\s*目前已为您核查到以下情况[：:]?/, "")
+    .replace(/[，,]?\s*但启动时遇到了拦截[：:]?/, "，但启动被拦截")
+    .replace(/[：:]+$/, "")
+    .trim();
+
+  // 精简 actionPrompt 到核心问句（只取含问号或确认词的 1 个短句）
+  if (actionPrompt) {
+    const qParts = actionPrompt
+      .split(/(?<=[。！？?])/)
+      .map((x) => x.trim())
+      .filter(Boolean);
+    const qHit = qParts.find((x) => /[？?]|请确认|请告诉我|是否|要不要/.test(x)) || qParts[0] || "";
+    actionPrompt = qHit
+      .replace(/^[，,、\s]+/, "")
+      .replace(/[，,]?\s*(?:我马上帮您|您确认后我立刻).*$/, "")
+      .replace(/\s*\+\s*/g, "和")
+      .trim();
+  }
+
+  // 组装最终口语结论：核心结论 +（若有）关键阻塞 +（若有）需确认的问题
+  const parts = [];
+  if (lead) parts.push(lead);
+  if (blocker && !lead.includes(blocker.slice(0, 8))) parts.push(blocker);
+  if (actionPrompt && !lead.includes(actionPrompt.slice(0, 8)) && !(blocker && actionPrompt.startsWith("为避免"))) {
+    parts.push(actionPrompt);
+  }
+
+  let s = parts
+    .map((p) => p.replace(/[。！，,：:]+$/, ""))
+    .filter(Boolean)
+    .join("。");
 
   if (!s) {
-    return { spokenText: "操作已完成，请看屏幕。", expectFollowUp: false };
+    return { spokenText: "操作已完成。", expectFollowUp: false };
   }
 
-  let truncated = false;
+  // 保留问号结尾判定（触发播完后自动连麦等待口头答复）
+  const expectFollowUp = /[？?]\s*$/.test(actionPrompt) || /[？?]\s*$/.test(s) || /(?:请确认|请告诉我|是否|要不要)/.test(actionPrompt);
+
   if (s.length > maxChars) {
-    const slice = s.slice(0, maxChars);
-    const lastEnd = Math.max(slice.lastIndexOf("。"), slice.lastIndexOf("！"), slice.lastIndexOf("？"));
-    if (lastEnd >= Math.floor(maxChars * 0.45)) {
-      s = slice.slice(0, lastEnd + 1);
+    // 若含需要用户确认的问句，优先保住问句 + 压缩前半句
+    if (actionPrompt && actionPrompt.length < maxChars - 14 && lead) {
+      const budget = Math.max(18, maxChars - actionPrompt.length - 2);
+      const shortLead = lead.split(/[。！？，,]/)[0].slice(0, budget);
+      s = `${shortLead}。${actionPrompt}`;
     } else {
-      const lastComma = slice.lastIndexOf("，");
-      s = (lastComma >= Math.floor(maxChars * 0.5) ? slice.slice(0, lastComma) : slice) + "。";
+      const slice = s.slice(0, maxChars);
+      const lastEnd = Math.max(slice.lastIndexOf("。"), slice.lastIndexOf("！"), slice.lastIndexOf("？"), slice.lastIndexOf("，"));
+      s = lastEnd >= Math.floor(maxChars * 0.45) ? slice.slice(0, lastEnd) : slice;
     }
-    truncated = true;
   }
 
-  const expectFollowUp = /[？?]\s*$/.test(s);
-  if (truncated && !expectFollowUp) {
-    s = s.replace(/[。！]$/, "") + "，详细内容看屏幕。";
+  s = s.replace(/[，,、：:]+$/, "").trim();
+  if (!/[。！？?]$/.test(s)) {
+    s += expectFollowUp ? "？" : "。";
   }
+
   return { spokenText: s, expectFollowUp };
 }
 
@@ -57,8 +165,8 @@ function parseWakeTranscript(rawText) {
   const txt = String(rawText || "").trim();
   if (!txt) return { matched: false, command: "", raw: "" };
 
-  // 1. 主唤醒词「大白大白」（含首字轻吞音「白大白」及常见轻读近音）
-  const dabaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:大白大白|大白[，,\s]+大白|白大白|哒白大白|大白哒白|大白大拜|大白大百|大白大伯|打白打白)(?:[，,、。.\s:：!！?？]*)(.*)$/;
+  // 1. 主唤醒词「大白大白」（含首字轻吞音及噪杂环境常见近音转写，对正常日常对话 0 误触）
+  const dabaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:大白大白|大白[，,\s]+大白|白大白|大别大白|大白蛋白|大概大白|大白大概|大概大饼|大俾大饼|打俾得饼|打啤得饼|哒白大白|大白哒白|大白大拜|大白大百|大白大伯|打白打白|打白大白|大白打白|大摆大白|大拜大白)(?:[，,、。.\s:：!！?？]*)(.*)$/;
   const dm = txt.match(dabaiRe);
   if (dm) {
     return { matched: true, command: String(dm[1] || "").trim(), raw: txt };
@@ -67,7 +175,7 @@ function parseWakeTranscript(rawText) {
   // 2. 开头单喊「大白，帮我...」（后面明确接指令时也顺手支持，避免纯聊「大白菜」误触）
   const singleDabaiRe = /^(?:[嗯啊哦呃，,。.\s]*)大白[，,、\s]+(.{2,})$/;
   const sm = txt.match(singleDabaiRe);
-  if (sm && !/^[菜兔鹅熊鲨]/.test(sm[1].trim())) {
+  if (sm && !/^[菜兔鹅熊鲨蛋]/.test(sm[1].trim())) {
     return { matched: true, command: sm[1].trim(), raw: txt };
   }
 
@@ -144,7 +252,7 @@ function createVoiceRuntime({
   const cacheDir = path.join(dataDir, "voice-cache");
   const modelsDir = path.join(dataDir, "voice-models");
   const voiceprintFile = path.join(dataDir, "voiceprint.json");
-  const defaultThreshold = Math.max(0.3, Math.min(0.85, Number(process.env.VOICE_PRINT_THRESHOLD || 0.5)));
+  const defaultThreshold = Math.max(0.3, Math.min(0.85, Number(process.env.VOICE_PRINT_THRESHOLD || 0.42)));
 
   let child = null;
   let readyPromise = null;
@@ -422,6 +530,20 @@ function createVoiceRuntime({
     }
   }
 
+  async function extractEmbeddingBuffer(audioBuf, ext = ".wav") {
+    if (!Buffer.isBuffer(audioBuf) || audioBuf.length < 400) {
+      return { ok: false, embedding: null, embedMs: 0 };
+    }
+    const safeExt = /^[.a-zA-Z0-9]+$/.test(ext) ? ext : ".wav";
+    const tmpPath = path.join(os.tmpdir(), `voice-emb-${Date.now()}-${crypto.randomBytes(4).toString("hex")}${safeExt}`);
+    await fs.writeFile(tmpPath, audioBuf);
+    try {
+      return await callWorker({ op: "embed_only", audioPath: tmpPath }, 15000);
+    } finally {
+      fs.unlink(tmpPath).catch(() => {});
+    }
+  }
+
   async function transcribeAudioBuffer(audioBuf, ext = ".wav", { withEmbedding = false } = {}) {
     if (!Buffer.isBuffer(audioBuf) || audioBuf.length < 200) {
       return { ok: true, text: "", elapsedMs: 0 };
@@ -521,6 +643,7 @@ function createVoiceRuntime({
     isAvailable,
     warm,
     transcribeAudioBuffer,
+    extractEmbeddingBuffer,
     synthesizeSpeech,
     getCachedAudioPath,
     getVoiceprintStatus,

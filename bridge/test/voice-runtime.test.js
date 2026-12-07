@@ -24,6 +24,34 @@ test("parseWakeTranscript matches 大白大白 and extracts one-breath commands 
   assert.equal(parseWakeTranscript("你好请问这个还在吗").matched, false);
 });
 
+test("formatForSpeech extracts concise conclusion and drops intermediate progress lines", () => {
+  const xianyuRaw = [
+    "已回复 **`闲鱼 4`** 的 **`x***5`**，正在巡检其余闲鱼分身，稍候片刻。",
+    "正在检查剩余分身并打开 **`闲鱼 3`** 的未读会话，稍等片刻。",
+    "手机已重新解锁，正在巡检 **`闲鱼` / `闲鱼 2`**，马上查看未读消息。",
+    "已巡检全部 **6 个闲鱼分身**，完成 **2 条** 买家回复并核验发出成功，已恢复默认 **豆包输入法**：",
+    "- **已回复**：1. 闲鱼 4 买家问焦老师，已回复298一个月；2. 闲鱼 3 已回复139一个月。"
+  ].join("\n");
+  const r1 = formatForSpeech(xianyuRaw);
+  assert.ok(!r1.spokenText.includes("稍候片刻"));
+  assert.ok(!r1.spokenText.includes("正在检查"));
+  assert.ok(r1.spokenText.includes("已巡检全部 6 个闲鱼分身"));
+  assert.ok(r1.spokenText.length <= 82);
+
+  const meituanRaw = [
+    "正在打开 **美团外卖** 查看附近水饺与常点店铺，请稍候。",
+    "已在 **美团外卖**（当前定位：**壹品蓝天**，历史订单无水饺记录）为您筛选出附近热门水饺店：",
+    "1. **喜家德虾仁水饺** — 4.7 分",
+    "2. **添福来·海味饺子** — 4.5 分",
+    "请确认 **选哪家店 + 什么馅/份数**，以及收货地址是否仍为 **壹品蓝天**，我马上帮您领券加购。"
+  ].join("\n");
+  const r2 = formatForSpeech(meituanRaw);
+  assert.ok(!r2.spokenText.includes("请稍候"));
+  assert.ok(r2.spokenText.includes("筛选出附近热门水饺店"));
+  assert.equal(r2.expectFollowUp, true);
+  assert.ok(r2.spokenText.length <= 82);
+});
+
 test("formatForSpeech strips markdown, links, code blocks and detects follow-up questions", () => {
   const raw = [
     "### 已帮你检查完闲鱼",
@@ -43,8 +71,7 @@ test("formatForSpeech strips markdown, links, code blocks and detects follow-up 
 test("formatForSpeech truncates long outputs cleanly at sentence boundaries", () => {
   const longText = "第一句话已经完成了任务。".repeat(25);
   const res = formatForSpeech(longText, { maxChars: 60 });
-  assert.ok(res.spokenText.length <= 75);
-  assert.ok(res.spokenText.endsWith("详细内容看屏幕。"));
+  assert.ok(res.spokenText.length <= 64);
   assert.equal(res.expectFollowUp, false);
 });
 

@@ -61,13 +61,40 @@ def get_speaker_extractor():
     return _spk
 
 
+def select_foreground_speech(samples, sr: int):
+    """Keep only louder foreground speech frames so trailing silence / softer background TV don't dilute voiceprint."""
+    frame_len = max(160, int(sr * 0.05))  # 50ms
+    if len(samples) < frame_len * 12:
+        return samples
+    frames = []
+    peak_rms = 0.0
+    for i in range(0, len(samples), frame_len):
+        chunk = samples[i : i + frame_len]
+        if len(chunk) < frame_len // 2:
+            continue
+        rms = math.sqrt(sum(x * x for x in chunk) / len(chunk))
+        if rms > peak_rms:
+            peak_rms = rms
+        frames.append((rms, chunk))
+    if peak_rms <= 0.01:
+        return samples
+    thresh = max(peak_rms * 0.25, 0.015)
+    selected = []
+    for rms, chunk in frames:
+        if rms >= thresh:
+            selected.extend(chunk)
+    # 至少保留 0.45 秒有效人声，否则退回完整音频
+    return selected if len(selected) >= int(sr * 0.45) else samples
+
+
 def extract_embedding_from_samples(samples, sr):
     ext = get_speaker_extractor()
     if ext is None or len(samples) < int(sr * 0.45):
         return None, 0
     t0 = time.time()
+    fg = select_foreground_speech(samples, sr)
     st = ext.create_stream()
-    st.accept_waveform(sr, samples)
+    st.accept_waveform(sr, fg)
     st.input_finished()
     emb = list(ext.compute(st))
     norm = math.sqrt(sum(x * x for x in emb)) or 1.0
@@ -205,6 +232,23 @@ def handle_stt(req: dict) -> dict:
     return resp
 
 
+def handle_embed_only(req: dict) -> dict:
+    t0 = time.time()
+    audio_path = Path(req["audioPath"])
+    if not audio_path.exists():
+        return {"ok": False, "error": "audio_file_missing"}
+    samples, sr = read_wav_16k_mono(audio_path)
+    embedding, embed_ms = extract_embedding_from_samples(samples, sr)
+    if not embedding:
+        return {"ok": False, "error": "embedding_failed"}
+    return {
+        "ok": True,
+        "embedding": embedding,
+        "embedMs": embed_ms,
+        "elapsedMs": int((time.time() - t0) * 1000),
+    }
+
+
 def handle_embed(req: dict) -> dict:
     t0 = time.time()
     audio_path = Path(req["audioPath"])
@@ -326,6 +370,8 @@ def main():
                 resp = handle_stt(req)
             elif op == "embed":
                 resp = handle_embed(req)
+            elif op == "embed_only":
+                resp = handle_embed_only(req)
             elif op == "tts":
                 resp = handle_tts(req)
             else:
