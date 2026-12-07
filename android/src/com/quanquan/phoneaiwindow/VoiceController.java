@@ -239,7 +239,7 @@ public class VoiceController {
             OnlineModelConfig model = new OnlineModelConfig();
             model.setTransducer(trans);
             model.setTokens("kws/tokens.txt");
-            model.setNumThreads(2);
+            model.setNumThreads(1);
             model.setProvider("cpu");
             model.setDebug(false);
 
@@ -248,12 +248,13 @@ public class VoiceController {
             cfg.setModelConfig(model);
             cfg.setMaxActivePaths(4);
             cfg.setKeywordsFile("kws/keywords.txt");
-            cfg.setKeywordsScore(1.5f);
-            cfg.setKeywordsThreshold(0.25f);
+            cfg.setKeywordsScore(2.2f);
+            cfg.setKeywordsThreshold(0.18f);
             cfg.setNumTrailingBlanks(1);
 
             kws = new KeywordSpotter(ctx.getAssets(), cfg);
             kwsStream = kws.createStream("");
+            Log.i(TAG, "KWS initialized cleanly (score=2.2, threshold=0.18, threads=1)");
             return true;
         } catch (Throwable err) {
             err.printStackTrace();
@@ -288,6 +289,9 @@ public class VoiceController {
             AudioRecord rec = null;
             short[] pcm = new short[CHUNK_SAMPLES];
             float[] floats = new float[CHUNK_SAMPLES];
+            int quietFrames = 0;
+            boolean hadVoiceSinceReset = false;
+            long lastRmsLogMs = 0L;
 
             try {
                 while (kwsLoopRunning.get() && wakeDesired && !destroyed) {
@@ -307,19 +311,23 @@ public class VoiceController {
                         );
                         int bufSize = Math.max(minBuf * 2, CHUNK_SAMPLES * 4);
                         rec = new AudioRecord(
-                            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                            MediaRecorder.AudioSource.MIC,
                             SAMPLE_RATE,
                             AudioFormat.CHANNEL_IN_MONO,
                             AudioFormat.ENCODING_PCM_16BIT,
                             bufSize
                         );
                         if (rec.getState() != AudioRecord.STATE_INITIALIZED) {
+                            Log.w(TAG, "AudioRecord MIC init failed, retrying...");
                             safeReleaseRecord(rec);
                             rec = null;
                             try { Thread.sleep(1000); } catch (InterruptedException ignored) { break; }
                             continue;
                         }
                         rec.startRecording();
+                        Log.i(TAG, "AudioRecord MIC started for Hi Gemini wake-word");
+                        quietFrames = 0;
+                        hadVoiceSinceReset = false;
                         if (kws != null && kwsStream != null) {
                             kws.reset(kwsStream);
                         }
@@ -337,9 +345,31 @@ public class VoiceController {
 
                     if (isSpeaking || captureRunning.get()) continue;
 
+                    double sumSq = 0;
                     for (int i = 0; i < read; i++) {
-                        floats[i] = pcm[i] / 32768.0f;
+                        int v = pcm[i];
+                        sumSq += (double) v * v;
+                        floats[i] = v / 32768.0f;
                     }
+                    double rms = Math.sqrt(sumSq / read);
+                    if (rms >= 320.0) {
+                        hadVoiceSinceReset = true;
+                        quietFrames = 0;
+                        long nowMs = System.currentTimeMillis();
+                        if (nowMs - lastRmsLogMs > 1500L) {
+                            lastRmsLogMs = nowMs;
+                            Log.i(TAG, "Mic hearing speech rms=" + (int) rms);
+                        }
+                    } else if (hadVoiceSinceReset) {
+                        quietFrames++;
+                        if (quietFrames >= 30) {
+                            // 连续 3 秒静音后重置流状态，防止长时间待机解码漂移
+                            kws.reset(kwsStream);
+                            quietFrames = 0;
+                            hadVoiceSinceReset = false;
+                        }
+                    }
+
                     float[] chunk = (read == floats.length) ? floats : java.util.Arrays.copyOf(floats, read);
                     kwsStream.acceptWaveform(chunk, SAMPLE_RATE);
 
@@ -410,7 +440,7 @@ public class VoiceController {
                 );
                 int bufSize = Math.max(minBuf * 2, CHUNK_SAMPLES * 4);
                 rec = new AudioRecord(
-                    MediaRecorder.AudioSource.VOICE_RECOGNITION,
+                    MediaRecorder.AudioSource.MIC,
                     SAMPLE_RATE,
                     AudioFormat.CHANNEL_IN_MONO,
                     AudioFormat.ENCODING_PCM_16BIT,
