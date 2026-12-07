@@ -53,6 +53,30 @@ function formatForSpeech(rawText, { maxChars = 165 } = {}) {
   return { spokenText: s, expectFollowUp };
 }
 
+function parseWakeTranscript(rawText) {
+  const txt = String(rawText || "").trim();
+  if (!txt) return { matched: false, command: "", raw: "" };
+
+  // 1. 带问候词（Hi / Hey / 嗨 / 嘿 / 海）时，宽容匹配各类中英口音被 SenseVoice 转写出的常见近音词
+  const withGreetingRe = /(?:^|[\s，,。！？!?.])(?:hi|hey|hello|hai|嗨|嘿|海|哈喽)\s*[-,，.\s]*(?:gemini|jemini|gemeni|geminy|gemmini|germini|jemmy|jimmy|jimmie|jamie|gemmy|gemma|germany|genie|杰米奈|杰米尼|杰米|洁米奈|洁米尼|吉米奈|吉米尼|吉米|哲米奈|哲米尼|折米奈|盖米奈|加米奈|姐米奈|节米奈|接米奈|杰姆奈|杰姆尼|热米奈)(?:[，,、。.\s:：!！?？]*)(.*)$/i;
+  const gm = txt.match(withGreetingRe);
+  if (gm) {
+    return { matched: true, command: String(gm[1] || "").trim(), raw: txt };
+  }
+
+  // 2. 不带问候词但明确开头喊了 Gemini / 杰米奈 / 杰米尼（排除纯英文科普长句）
+  const bareRe = /^(?:[嗯啊哦呃，,。.\s]*)(?:gemini|jemini|gemeni|geminy|gemmini|杰米奈|杰米尼|洁米奈|洁米尼|吉米奈|吉米尼)(?:[，,、。.\s:：!！?？]*)(.*)$/i;
+  const bm = txt.match(bareRe);
+  if (bm) {
+    const cmd = String(bm[1] || "").trim();
+    if (!/^[a-zA-Z\s]{15,}$/.test(cmd)) {
+      return { matched: true, command: cmd, raw: txt };
+    }
+  }
+
+  return { matched: false, command: "", raw: txt };
+}
+
 function buildInstantAck(userText, { isStop = false, isPause = false, isResume = false, isScreen = "" } = {}) {
   if (isStop) return "好的，已经停下来了。";
   if (isPause) return "好的，先暂停一下。";
@@ -342,6 +366,7 @@ function createVoiceRuntime({
 
 module.exports = {
   formatForSpeech,
+  parseWakeTranscript,
   buildInstantAck,
   createVoiceRuntime
 };

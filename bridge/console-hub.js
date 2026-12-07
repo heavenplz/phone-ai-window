@@ -44,7 +44,7 @@ function tokensEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-const { buildInstantAck, formatForSpeech } = require("./voice-runtime");
+const { buildInstantAck, formatForSpeech, parseWakeTranscript } = require("./voice-runtime");
 
 function createConsoleHub(deps) {
   const {
@@ -1120,6 +1120,61 @@ function createConsoleHub(deps) {
         rate: body.rate || undefined
       });
       sendJson(res, ttsRes.ok ? 200 : 500, ttsRes);
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/voice/wake-check") {
+      if (!voiceRuntime || !voiceRuntime.isAvailable()) {
+        sendJson(res, 503, { ok: false, wake: false, error: "voice_runtime_not_installed" });
+        return true;
+      }
+      const sid = safeSessionId(url.searchParams.get("sessionId") || "main");
+      const audioBuf = await readRawBody(req, 8 * 1024 * 1024);
+      const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ".wav");
+      if (!sttRes || !sttRes.ok) {
+        sendJson(res, 200, { ok: false, wake: false, error: sttRes?.error || "stt_failed" });
+        return true;
+      }
+      const rawText = String(sttRes.rawText || sttRes.text || "").replace(/<\|[^|]*\|>/g, "").trim();
+      const parsed = parseWakeTranscript(rawText);
+      if (rawText) {
+        console.log(`[VoiceWakeCheck] sttMs=${sttRes.elapsedMs || 0} wake=${parsed.matched} raw=${JSON.stringify(rawText)} cmd=${JSON.stringify(parsed.command)}`);
+      }
+      if (!parsed.matched) {
+        sendJson(res, 200, { ok: true, wake: false, rawText, sttMs: sttRes.elapsedMs || 0 });
+        return true;
+      }
+      if (!parsed.command) {
+        sendJson(res, 200, { ok: true, wake: true, command: "", rawText, sttMs: sttRes.elapsedMs || 0 });
+        return true;
+      }
+
+      // 一句话直达：用户一口气说了 "Hi Gemini，帮我看看闲鱼"，直接开工并秒回确认语音！
+      const cmdText = parsed.command;
+      const interruptCmd = parseInterruptCommand(cmdText);
+      const screenCmd = parseInstantPhoneScreenCommand(cmdText);
+      const isResume = /^(?:继续|恢复|\/resume)[!！。.\s]*$/i.test(cmdText);
+      const ackText = buildInstantAck(cmdText, {
+        isStop: Boolean(interruptCmd && !interruptCmd.nextText && interruptCmd.mode !== "pause"),
+        isPause: Boolean(interruptCmd && !interruptCmd.nextText && interruptCmd.mode === "pause"),
+        isResume,
+        isScreen: screenCmd ? screenCmd.type : ""
+      });
+      const [sendResult, ackTts] = await Promise.all([
+        handleSend({ sessionId: sid, text: cmdText, voiceReply: true }),
+        voiceRuntime.synthesizeSpeech(ackText, { format: false }).catch(() => ({ ok: false }))
+      ]);
+      sendJson(res, 200, {
+        ok: true,
+        wake: true,
+        command: cmdText,
+        rawText,
+        sttMs: sttRes.elapsedMs || 0,
+        ackText,
+        ackAudioUrl: ackTts && ackTts.ok ? ackTts.audioUrl : "",
+        instant: Boolean(sendResult?.instant),
+        taskStarted: !sendResult?.instant
+      });
       return true;
     }
 
