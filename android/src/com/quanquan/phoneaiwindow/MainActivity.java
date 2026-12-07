@@ -199,6 +199,20 @@ public class MainActivity extends Activity {
         });
         root.addView(btnStart, startLp);
 
+        Button btnStartTs = new Button(this);
+        btnStartTs.setText("一键启动 / 重连 Tailscale（免输入）");
+        btnStartTs.setTextColor(Color.parseColor("#7DD3FC"));
+        btnStartTs.setAllCaps(false);
+        btnStartTs.setBackground(roundedBg(Color.parseColor("#0F2942"), 10, Color.parseColor("#38BDF8")));
+        LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(44)
+        );
+        tsLp.topMargin = dp(10);
+        btnStartTs.setOnClickListener(v -> {
+            startActivity(new Intent(this, TailscaleLauncherActivity.class));
+        });
+        root.addView(btnStartTs, tsLp);
+
         Button btnStop = new Button(this);
         btnStop.setText("停止后台悬浮窗服务");
         btnStop.setTextColor(Color.parseColor("#FCA5A5"));

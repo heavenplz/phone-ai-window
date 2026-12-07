@@ -410,7 +410,8 @@ public class FloatingWindowService extends Service {
                     + "<h3 style='color:#fca5a5'>无法连接到 Mac 控制服务</h3>"
                     + "<p style='color:#94a3b8;font-size:13px'>地址: " + AppConfig.getServerUrl(FloatingWindowService.this) + "</p>"
                     + "<p style='color:#94a3b8;font-size:13px'>原因: " + description + "</p>"
-                    + "<p style='color:#cbd5e1;font-size:13px'>请确认手机 Tailscale 与 Mac 端服务正常运行，然后点右上角 ⟳ 重试或 ⚙ 检查地址。</p>"
+                    + "<p style='color:#cbd5e1;font-size:13px'>请确认手机 Tailscale 与 Mac 端服务正常运行，可点下方一键拉起 Tailscale 后自动重连：</p>"
+                    + "<button onclick=\"AndroidFloat.startTailscale()\" style='margin-top:12px;background:#0284c7;color:#fff;border:none;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600'>一键启动 Tailscale</button>"
                     + "</body></html>";
                 view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
             }
@@ -981,6 +982,18 @@ public class FloatingWindowService extends Service {
         @JavascriptInterface
         public void capturePhoto() {
             mainHandler.post(() -> launchImagePicker(ImagePickerActivity.MODE_CAMERA));
+        }
+
+        @JavascriptInterface
+        public void startTailscale() {
+            mainHandler.post(() -> {
+                Intent i = new Intent(FloatingWindowService.this, TailscaleLauncherActivity.class);
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(i);
+                mainHandler.postDelayed(() -> {
+                    if (webView != null) webView.loadUrl(AppConfig.buildConsoleUrl(FloatingWindowService.this));
+                }, 9000);
+            });
         }
 
         @JavascriptInterface

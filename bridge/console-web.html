@@ -761,7 +761,12 @@ async function loadState(includePhone = false) {
     if (err?.name === "AbortError" || seq !== loadSeq) return null;
     const tickerBar = document.getElementById("tickerBar");
     if (tickerBar) tickerBar.classList.remove("hidden");
-    document.getElementById("tickerText").textContent = "⚠️ 连接失败：" + err.message;
+    const tt = document.getElementById("tickerText");
+    if (window.AndroidFloat && typeof window.AndroidFloat.startTailscale === "function") {
+      tt.innerHTML = `⚠️ 连接失败：${esc(err.message)} <button type="button" onclick="event.stopPropagation(); AndroidFloat.startTailscale();" style="margin-left:6px;background:#0284c7;color:#fff;border:none;border-radius:6px;padding:2px 8px;font-size:11px;font-weight:600">一键连TS</button>`;
+    } else {
+      tt.textContent = "⚠️ 连接失败：" + err.message;
+    }
     return null;
   }
 }

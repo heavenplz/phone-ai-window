@@ -152,21 +152,44 @@ async function main() {
 let lastReverseSerial = "";
 function startPhoneReverseTunnelLoop() {
   if (!PORT || PORT <= 0) return;
+  let inFlight = false;
+  let lastAutoReconnectAt = 0;
   const syncReverse = async () => {
+    if (inFlight) return;
+    inFlight = true;
     try {
-      const res = await ensurePhoneReverseTunnel({
+      let res = await ensurePhoneReverseTunnel({
         adbBin: config.phoneEstopAdbBin,
         preferredSerial: config.phoneEstopSerial,
         port: PORT
       });
-      if (res.ok && res.serial !== lastReverseSerial) {
+      if (!res.ok && res.error === "no_device" && Date.now() - lastAutoReconnectAt >= 25000) {
+        lastAutoReconnectAt = Date.now();
+        const reconn = await reconnectPhoneAdb({
+          adbBin: config.phoneEstopAdbBin,
+          knownEndpoints: config.phoneAdbEndpoints
+        });
+        if (reconn.devices.length > 0) {
+          res = await ensurePhoneReverseTunnel({
+            adbBin: config.phoneEstopAdbBin,
+            preferredSerial: config.phoneEstopSerial,
+            port: PORT
+          });
+        }
+      }
+      if (!res.ok) {
+        lastReverseSerial = "";
+      } else if (res.serial !== lastReverseSerial) {
         lastReverseSerial = res.serial;
         console.log(`Phone ADB reverse tunnel ready: phone 127.0.0.1:${PORT} -> Mac 127.0.0.1:${PORT} (${res.serial})`);
       }
-    } catch {}
+    } catch {
+    } finally {
+      inFlight = false;
+    }
   };
   syncReverse();
-  const timer = setInterval(syncReverse, 20000);
+  const timer = setInterval(syncReverse, 15000);
   timer.unref();
 }
 
