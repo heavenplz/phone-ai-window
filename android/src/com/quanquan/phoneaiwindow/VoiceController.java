@@ -311,10 +311,10 @@ public class VoiceController {
             int speechFrames = 0;
             int quietFrames = 0;
             int uttTotalFrames = 0;
-            int kwsDeadSilentFrames = 0;
+            int kwsQuietFrames = 0;
             boolean kwsStreaming = false;
             float kwsSmoothGain = 3.0f;
-            double ambientRms = 180.0;
+            double ambientRms = 120.0;
             long lastRmsLogMs = 0L;
 
             try {
@@ -333,7 +333,7 @@ public class VoiceController {
                         quietFrames = 0;
                         uttTotalFrames = 0;
                         kwsStreaming = false;
-                        kwsDeadSilentFrames = 0;
+                        kwsQuietFrames = 0;
                         try { Thread.sleep(400); } catch (InterruptedException ignored) { break; }
                         continue;
                     }
@@ -359,7 +359,7 @@ public class VoiceController {
                         quietFrames = 0;
                         uttTotalFrames = 0;
                         kwsStreaming = false;
-                        kwsDeadSilentFrames = 0;
+                        kwsQuietFrames = 0;
                         kwsSmoothGain = 3.0f;
                         if (kws != null && kwsStream != null) {
                             kws.reset(kwsStream);
@@ -387,25 +387,27 @@ public class VoiceController {
                         frameBytes[i * 2 + 1] = (byte) ((v >> 8) & 0xFF);
                     }
                     double rms = Math.sqrt(sumSq / read);
-                    // 上限收紧到 340，防止电视/旁人说话把触发阈值顶高导致叫不醒
-                    double speechThresh = Math.max(220.0, Math.min(680.0, ambientRms * 1.9));
+                    // 上限收紧到 340，防止电视/旁人说话把触发阈值顶高导致叫不醒；同时避免静室误发「嗯」
+                    double speechThresh = Math.max(260.0, Math.min(680.0, ambientRms * 2.0));
 
-                    // 1. 本地离线 KWS 连续流式喂帧 + 平滑 AGC（绝不在说完瞬间截断尾静音，确保 Zipformer 完整冲刷出「白」字！）
+                    // 1. 本地离线 KWS 连续流式喂帧 + 平滑 AGC + 相对底噪定时复位（防长时间噪声漂移，同时保留 1.5s 尾帧冲刷出「白」字）
                     if (rms > 30.0) {
                         float targetGain = (float) Math.max(1.0, Math.min(6.0, 2600.0 / rms));
                         float alpha = targetGain < kwsSmoothGain ? 0.35f : 0.12f;
                         kwsSmoothGain = kwsSmoothGain * (1.0f - alpha) + targetGain * alpha;
                     }
+                    double kwsOnsetThresh = Math.max(50.0, ambientRms * 1.25);
+                    double kwsQuietThresh = Math.max(65.0, ambientRms * 1.25);
                     if (!kwsStreaming) {
-                        if (rms >= 45.0) {
+                        if (rms >= kwsOnsetThresh) {
                             kwsStreaming = true;
-                            kwsDeadSilentFrames = 0;
+                            kwsQuietFrames = 0;
                             for (short[] prev : kwsPreRoll) {
                                 feedShortChunkToKws(prev, prev.length, kwsSmoothGain, floats);
                             }
                             kwsPreRoll.clear();
                         } else {
-                            if (kwsPreRoll.size() >= 3) kwsPreRoll.removeFirst();
+                            if (kwsPreRoll.size() >= 4) kwsPreRoll.removeFirst();
                             kwsPreRoll.addLast(java.util.Arrays.copyOf(pcm, read));
                         }
                     }
@@ -431,16 +433,16 @@ public class VoiceController {
                             playWakeAckThenRecord(false);
                             return;
                         }
-                        if (rms < 35.0) {
-                            kwsDeadSilentFrames++;
-                            // 持续纯静音满 3.0 秒才休眠重置（已足够冲刷任何尾音）
-                            if (kwsDeadSilentFrames >= 30) {
+                        if (rms < kwsQuietThresh) {
+                            kwsQuietFrames++;
+                            // 相对环境底噪安静满 1.5 秒才重置流：既保证 Zipformer 彻底冲刷完尾音，又防止几小时不重置导致解码漂移
+                            if (kwsQuietFrames >= 15) {
                                 kws.reset(kwsStream);
                                 kwsStreaming = false;
-                                kwsDeadSilentFrames = 0;
+                                kwsQuietFrames = 0;
                             }
                         } else {
-                            kwsDeadSilentFrames = 0;
+                            kwsQuietFrames = 0;
                         }
                     }
 
@@ -508,10 +510,10 @@ public class VoiceController {
     }
 
     private AudioRecord openBestAudioRecord(int bufSize) {
-        // 优先 VOICE_RECOGNITION：绕开手机近场降噪/CrystalTalk 压制，远场拾音高 +12dB；失败自动降级 MIC
+        // 使用 MIC 通道：与声纹录入通道一致、不放大低频房间轰鸣，远场音量由本地连续 AGC + 归一化安全拉升
         int[] sources = new int[] {
-            MediaRecorder.AudioSource.VOICE_RECOGNITION,
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.MIC,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
         };
         for (int src : sources) {
             AudioRecord cand = null;

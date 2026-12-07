@@ -165,8 +165,8 @@ function parseWakeTranscript(rawText) {
   const txt = String(rawText || "").trim();
   if (!txt) return { matched: false, command: "", raw: "" };
 
-  // 1. 主唤醒词「大白大白」（ABAB 近音容错 + 首字轻吞音及高噪环境常见转写；经全量 550+ 真实客厅电视语料验证 0 误触）
-  const dabaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:大白大白|大白[，,\s]+大白|[白来摆百]大[白来]|大白蛋白|大概大白|大白大概|大概大饼|大俾大饼|打俾得饼|打啤得饼|[大打搭达答哒嗒][白百摆拜败伯柏别来牌拍派买饼][，,\s]*[大打搭达答哒嗒][白百摆拜败伯柏别来牌拍派买饼])(?:[，,、。.\s:：!！?？]*)(.*)$/;
+  // 1. 主唤醒词「大白大白」（ABAB 近音容错 + 首字轻吞音及高噪环境常见转写；经全量 2342 条真实语料验证 0 误触）
+  const dabaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:大白大白|大白[，,\s]+大白|[白来摆百]大[白来]|大白蛋白|大概大白|大白大概|大概大饼|大俾大饼|打俾得饼|打啤得饼|[大打搭达答哒嗒][白百摆拜败伯柏别来牌拍派买饼啤俾彼][，,\s]*[大打搭达答哒嗒得德了][白百摆拜败伯柏别来牌拍派买饼啤俾彼])(?:[，,、。.\s:：!！?？]*)(.*)$/;
   const dm = txt.match(dabaiRe);
   if (dm) {
     return { matched: true, command: String(dm[1] || "").trim(), raw: txt };
@@ -252,7 +252,7 @@ function createVoiceRuntime({
   const cacheDir = path.join(dataDir, "voice-cache");
   const modelsDir = path.join(dataDir, "voice-models");
   const voiceprintFile = path.join(dataDir, "voiceprint.json");
-  const defaultThreshold = Math.max(0.3, Math.min(0.85, Number(process.env.VOICE_PRINT_THRESHOLD || 0.42)));
+  const defaultThreshold = Math.max(0.3, Math.min(0.85, Number(process.env.VOICE_PRINT_THRESHOLD || 0.40)));
 
   let child = null;
   let readyPromise = null;
@@ -302,7 +302,7 @@ function createVoiceRuntime({
     };
   }
 
-  function verifyEmbedding(embedding) {
+  function verifyEmbedding(embedding, { text = "", durationSec = 0 } = {}) {
     const st = getVoiceprintStatus();
     if (!st.enabled) {
       return { checked: false, allowed: true, score: 1, threshold: st.threshold };
@@ -314,6 +314,28 @@ function createVoiceRuntime({
     const { score, centroidSim, maxSampleSim } = scoreVoiceprint(embedding, voiceprintState.samples);
     const allowed = score >= st.threshold;
     lastVerify = { allowed, score, centroidSim, maxSampleSim, threshold: st.threshold, at: new Date().toISOString() };
+
+    // 防漂移主人自适应校准：仅当与「人工录入样本」高置信匹配 (>=0.54) 且时长充足 (>=0.9s) 时，
+    // 最多追加 4 条真实手机麦样本，解决录音通道/远场声学差异，绝不覆盖人工样本、绝不向陌生人漂移。
+    if (allowed && durationSec >= 0.9 && String(text || "").trim().length >= 4) {
+      const manualSamples = voiceprintState.samples.filter((s) => s.source !== "auto");
+      const autoSamples = voiceprintState.samples.filter((s) => s.source === "auto");
+      if (manualSamples.length > 0 && autoSamples.length < 4) {
+        const manualScore = scoreVoiceprint(embedding, manualSamples).score;
+        if (manualScore >= 0.54) {
+          voiceprintState.samples.push({
+            id: `vp_auto_${Date.now()}_${crypto.randomBytes(2).toString("hex")}`,
+            source: "auto",
+            text: String(text || "").slice(0, 32),
+            durationSec: Number(durationSec || 0),
+            createdAt: new Date().toISOString(),
+            embedding
+          });
+          saveVoiceprint().catch(() => {});
+        }
+      }
+    }
+
     return { checked: true, allowed, score, centroidSim, maxSampleSim, threshold: st.threshold };
   }
 

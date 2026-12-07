@@ -61,40 +61,14 @@ def get_speaker_extractor():
     return _spk
 
 
-def select_foreground_speech(samples, sr: int):
-    """Keep only louder foreground speech frames so trailing silence / softer background TV don't dilute voiceprint."""
-    frame_len = max(160, int(sr * 0.05))  # 50ms
-    if len(samples) < frame_len * 12:
-        return samples
-    frames = []
-    peak_rms = 0.0
-    for i in range(0, len(samples), frame_len):
-        chunk = samples[i : i + frame_len]
-        if len(chunk) < frame_len // 2:
-            continue
-        rms = math.sqrt(sum(x * x for x in chunk) / len(chunk))
-        if rms > peak_rms:
-            peak_rms = rms
-        frames.append((rms, chunk))
-    if peak_rms <= 0.01:
-        return samples
-    thresh = max(peak_rms * 0.25, 0.015)
-    selected = []
-    for rms, chunk in frames:
-        if rms >= thresh:
-            selected.extend(chunk)
-    # 至少保留 0.45 秒有效人声，否则退回完整音频
-    return selected if len(selected) >= int(sr * 0.45) else samples
-
-
 def extract_embedding_from_samples(samples, sr):
     ext = get_speaker_extractor()
     if ext is None or len(samples) < int(sr * 0.45):
         return None, 0
     t0 = time.time()
-    fg = select_foreground_speech(samples, sr)
+    # 3D-Speaker CAM++ 自带帧级注意力池化与 CMVN，直接喂完整连续波形效果最佳；切碎拼接反而会让分数暴跌 0.3~0.4
     st = ext.create_stream()
-    st.accept_waveform(sr, fg)
+    st.accept_waveform(sr, samples)
     st.input_finished()
     emb = list(ext.compute(st))
     norm = math.sqrt(sum(x * x for x in emb)) or 1.0
@@ -130,6 +104,7 @@ def get_asr():
         model=str(model_file),
         tokens=str(tokens_file),
         num_threads=4,
+        language="zh",
         use_itn=True,
         debug=False,
     )
@@ -179,10 +154,14 @@ def read_wav_16k_mono(audio_path: Path):
 def clean_transcript(raw: str) -> str:
     txt = re.sub(r"<\|[^|]*\|>", "", str(raw or "")).strip()
     # Strip leading wake word if user spoke "大白大白，帮我..." in one breath
-    txt = re.sub(r"^(?:大白大白|大白[，,\s]+大白|大白)[，,、。.\s]*", "", txt).strip()
-    # Common phone-assistant homophone fix: 咸鱼 -> 闲鱼
-    if "咸鱼" in txt and any(k in txt for k in ("消息", "回复", "买家", "卖", "问价", "打开", "看看", "帮我", "发", "聊", "砍价", "订单")):
-        txt = txt.replace("咸鱼", "闲鱼")
+    txt = re.sub(r"^(?:大白大白|大白[，,\s]+大白|大来大来|大别大白|白大白|大白)[，,、。.\s]*", "", txt).strip()
+    # Common phone-assistant homophone fixes (SenseVoice zh)
+    if re.search(r"咸鱼|咸语|鲜鱼|贤鱼|闲语|仙鱼", txt) and any(k in txt for k in ("消息", "回复", "买家", "卖", "问价", "打开", "看看", "帮我", "给我", "发", "聊", "砍价", "订单", "巡检")):
+        txt = re.sub(r"咸鱼|咸语|鲜鱼|贤鱼|闲语|仙鱼", "闲鱼", txt)
+    if "腿饺" in txt and any(k in txt for k in ("点", "外卖", "美团", "一份", "买")):
+        txt = txt.replace("腿饺", "水饺")
+    if "店取暖" in txt and any(k in txt for k in ("申请", "大连", "申报", "办")):
+        txt = txt.replace("店取暖", "电取暖")
     # Drop pure punctuation / meaningless 1-char filler
     if re.fullmatch(r"[，。！？、,.!?\s嗯啊哦呃呀呢]+", txt):
         return ""

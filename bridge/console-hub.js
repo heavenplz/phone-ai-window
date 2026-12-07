@@ -1212,9 +1212,9 @@ function createConsoleHub(deps) {
         const embRes = await voiceRuntime.extractEmbeddingBuffer(audioBuf, ".wav").catch(() => null);
         emb = embRes && embRes.ok ? embRes.embedding : null;
       }
-      const vpCheck = voiceRuntime.verifyEmbedding(emb);
+      const vpCheck = voiceRuntime.verifyEmbedding(emb, { text: cmdText, durationSec: sttRes.durationSec || 0 });
       if (vpCheck.checked) {
-        console.log(`[VoiceVerify] one-breath allowed=${vpCheck.allowed} score=${vpCheck.score} threshold=${vpCheck.threshold} cmd=${JSON.stringify(cmdText)}`);
+        console.log(`[VoiceVerify] one-breath allowed=${vpCheck.allowed} score=${vpCheck.score} maxSim=${vpCheck.maxSampleSim || 0} threshold=${vpCheck.threshold} cmd=${JSON.stringify(cmdText)}`);
       }
       if (!vpCheck.allowed) {
         const rejectText = "抱歉，未识别为主人声音。";
@@ -1296,9 +1296,9 @@ function createConsoleHub(deps) {
       }
 
       // 模式 A 指令级声纹锁：并行提取完声纹，未识别为主人则直接拦截，不执行任何操作
-      const vpCheck = voiceRuntime.verifyEmbedding(sttRes.embedding);
+      const vpCheck = voiceRuntime.verifyEmbedding(sttRes.embedding, { text, durationSec: sttRes.durationSec || 0 });
       if (vpCheck.checked) {
-        console.log(`[VoiceVerify] command allowed=${vpCheck.allowed} score=${vpCheck.score} threshold=${vpCheck.threshold} embedMs=${sttRes.embedMs || 0} text=${JSON.stringify(text)}`);
+        console.log(`[VoiceVerify] command allowed=${vpCheck.allowed} score=${vpCheck.score} maxSim=${vpCheck.maxSampleSim || 0} threshold=${vpCheck.threshold} dur=${sttRes.durationSec || 0}s embedMs=${sttRes.embedMs || 0} text=${JSON.stringify(text)}`);
       }
       if (!vpCheck.allowed) {
         const rejectText = "抱歉，未识别为主人声音。";
