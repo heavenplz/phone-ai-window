@@ -133,10 +133,12 @@
   }
   .session-bar::-webkit-scrollbar { display: none; }
   .s-pill {
-    padding: 3px 9px; border-radius: 999px; font-size: 11.5px; white-space: nowrap;
+    flex-shrink: 0; padding: 5px 11px; border-radius: 999px; font-size: 12px; white-space: nowrap;
     background: var(--surface2); color: var(--muted); border: 1px solid transparent; cursor: pointer;
+    font-family: inherit; line-height: 1.2; touch-action: manipulation; -webkit-tap-highlight-color: transparent;
   }
-  .s-pill.active { background: rgba(59,130,246,0.22); color: #bfdbfe; border-color: rgba(59,130,246,0.45); }
+  .s-pill:active { opacity: .82; }
+  .s-pill.active { background: rgba(59,130,246,0.22); color: #bfdbfe; border-color: rgba(59,130,246,0.45); font-weight: 600; }
   .s-pill.action { background: transparent; border: 1px dashed var(--border); color: var(--muted); }
   .s-pill.auto-on { background: rgba(139,92,246,0.22); color: #ddd6fe; border-color: rgba(139,92,246,0.45); }
 
@@ -370,8 +372,12 @@ let renderedIds = new Set();
 let pendingImages = []; // [{ name, dataUrl }]
 let unreadWhileMinimized = 0;
 let sse = null;
+let sseSessionId = "";
 let elapsedTimer = null;
 let taskStartClientMs = 0;
+let loadSeq = 0;
+let loadAbortController = null;
+let lastSessionListKey = "";
 
 function apiHeaders(extra = {}) {
   const h = { "Content-Type": "application/json", ...extra };
@@ -379,14 +385,33 @@ function apiHeaders(extra = {}) {
   return h;
 }
 
-async function api(path, body = null, method = null) {
+async function api(path, body = null, method = null, { timeoutMs = 8000, signal = null } = {}) {
   const m = method || (body !== null ? "POST" : "GET");
-  const opts = { method: m, headers: apiHeaders(), credentials: "same-origin" };
+  const ctrl = new AbortController();
+  let timedOut = false;
+  const timer = timeoutMs > 0 ? setTimeout(() => { timedOut = true; ctrl.abort(); }, timeoutMs) : null;
+  const onExternalAbort = () => ctrl.abort();
+  if (signal) {
+    if (signal.aborted) {
+      if (timer) clearTimeout(timer);
+      throw Object.assign(new Error("aborted"), { name: "AbortError" });
+    }
+    signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const opts = { method: m, headers: apiHeaders(), credentials: "same-origin", cache: "no-store", signal: ctrl.signal };
   if (body !== null && m !== "GET") opts.body = JSON.stringify(body);
-  const res = await fetch(path, opts);
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
-  return data;
+  try {
+    const res = await fetch(path, opts);
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  } catch (err) {
+    if (timedOut) throw new Error("请求超时");
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    if (signal) signal.removeEventListener("abort", onExternalAbort);
+  }
 }
 
 function esc(s) {
@@ -461,10 +486,28 @@ window.__onWindowMinimized = function() {
 window.__onWindowRestored = function() {
   window.__isMinimized = false;
   unreadWhileMinimized = 0;
-  loadState(false).then(() => {
+  // 能在手机屏幕上点开悬浮窗，说明手机物理屏幕已经点亮；若后台仍记录为黑屏则自动同步退出黑屏状态
+  const syncLitIfNeeded = async (bs) => {
+    if (window.AndroidFloat && bs && bs.active) {
+      try {
+        const res = await api("/api/console/screen/wake", {}, "POST", { timeoutMs: 5000 });
+        if (res && res.blackScreen) renderState({ blackScreen: res.blackScreen });
+      } catch {}
+    }
+  };
+  if (state.blackScreen && state.blackScreen.active) {
+    syncLitIfNeeded(state.blackScreen);
+  }
+  loadState(false).then((snap) => {
+    if (snap && snap.blackScreen && snap.blackScreen.active) {
+      syncLitIfNeeded(snap.blackScreen);
+    }
     syncNativeFloat(state.activeTask?.currentStep || "待机");
     scrollBottom();
   });
+  if (!sse || sse.readyState === EventSource.CLOSED || sseSessionId !== currentSessionId) {
+    connectSSE();
+  }
 };
 
 function scrollBottom() {
@@ -564,8 +607,9 @@ function renderState(snap) {
     renderQuota(state.quota);
   }
 
-  // Tier button (低 / 中 / 高)
-  const tier = (state.session && state.session.tier) || "low";
+  // Tier button (低 / 中 / 高) — 始终以当前选中的会话为准，不被其他会话的广播覆盖
+  const curSess = (Array.isArray(state.sessions) ? state.sessions.find(s => s.id === currentSessionId) : null) || state.session;
+  const tier = (curSess && curSess.tier) || "low";
   renderTierButton(tier);
 
   // Black screen button
@@ -627,16 +671,48 @@ function toggleStepsDrawer() {
 
 function renderSessions() {
   const bar = document.getElementById("sessionBar");
+  if (!bar) return;
   const list = state.sessions || [];
   const autoBs = Boolean(state.blackScreen && state.blackScreen.auto);
-  let html = list.map(s =>
-    `<span class="s-pill ${s.id === currentSessionId ? "active" : ""}" onclick="switchSession('${esc(s.id)}')">${esc(s.title)}</span>`
-  ).join("");
-  html += `<span class="s-pill action" onclick="newSession()">+ 新会话</span>`;
-  html += `<span class="s-pill action" onclick="clearCurrentSession()">清空</span>`;
-  html += `<span class="s-pill ${autoBs ? "auto-on" : "action"}" onclick="toggleAutoBlackScreen()">${autoBs ? "🌙 自动黑屏:开" : "自动黑屏:关"}</span>`;
-  bar.innerHTML = html;
+  const listKey = list.map(s => `${s.id}:${s.title}`).join("|");
+
+  // 仅当会话列表变化时才重建 DOM，避免 SSE 刷新打断点击或重置横向滚动位置
+  if (listKey !== lastSessionListKey) {
+    lastSessionListKey = listKey;
+    const prevScroll = bar.scrollLeft;
+    let html = list.map(s =>
+      `<button type="button" class="s-pill" data-sid="${esc(s.id)}">${esc(s.title)}</button>`
+    ).join("");
+    html += `<button type="button" class="s-pill action" data-act="new">+ 新会话</button>`;
+    html += `<button type="button" class="s-pill action" data-act="clear">清空</button>`;
+    html += `<button type="button" class="s-pill action" data-act="autoBs">自动黑屏:关</button>`;
+    bar.innerHTML = html;
+    bar.scrollLeft = prevScroll;
+  }
+
+  bar.querySelectorAll("button[data-sid]").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.sid === currentSessionId);
+  });
+  const autoBtn = bar.querySelector('button[data-act="autoBs"]');
+  if (autoBtn) {
+    autoBtn.className = `s-pill ${autoBs ? "auto-on" : "action"}`;
+    autoBtn.textContent = autoBs ? "自动黑屏:开" : "自动黑屏:关";
+  }
 }
+
+document.getElementById("sessionBar").addEventListener("click", (e) => {
+  const btn = e.target.closest("button.s-pill");
+  if (!btn) return;
+  if (btn.dataset.sid) {
+    switchSession(btn.dataset.sid);
+  } else if (btn.dataset.act === "new") {
+    newSession();
+  } else if (btn.dataset.act === "clear") {
+    clearCurrentSession();
+  } else if (btn.dataset.act === "autoBs") {
+    toggleAutoBlackScreen();
+  }
+});
 
 function renderPhone(phone) {
   const el = document.getElementById("phoneBadge");
@@ -658,26 +734,49 @@ function renderPhone(phone) {
 }
 
 async function loadState(includePhone = false) {
+  const seq = ++loadSeq;
+  const targetSid = currentSessionId;
+  if (loadAbortController) {
+    try { loadAbortController.abort(); } catch {}
+  }
+  const ctrl = new AbortController();
+  loadAbortController = ctrl;
+  const url = `/api/console/state?sessionId=${encodeURIComponent(targetSid)}&phone=${includePhone ? 1 : 0}`;
   try {
-    const snap = await api(`/api/console/state?sessionId=${encodeURIComponent(currentSessionId)}&phone=${includePhone ? 1 : 0}`);
+    let snap;
+    try {
+      snap = await api(url, null, "GET", { timeoutMs: 6000, signal: ctrl.signal });
+    } catch (firstErr) {
+      if (firstErr?.name === "AbortError" || seq !== loadSeq) return null;
+      // 休眠后首个连接可能是失效 keep-alive，自动重试一次
+      snap = await api(url, null, "GET", { timeoutMs: 6000, signal: ctrl.signal });
+    }
+    if (seq !== loadSeq || targetSid !== currentSessionId) return null;
     clearRenderedMessages();
     (snap.messages || []).forEach(appendMessageEl);
     renderState(snap);
     if (snap.phone) renderPhone(snap.phone);
+    return snap;
   } catch (err) {
+    if (err?.name === "AbortError" || seq !== loadSeq) return null;
+    const tickerBar = document.getElementById("tickerBar");
+    if (tickerBar) tickerBar.classList.remove("hidden");
     document.getElementById("tickerText").textContent = "⚠️ 连接失败：" + err.message;
+    return null;
   }
 }
 
 async function refreshPhone() {
   try {
-    const res = await api("/api/console/phone/status");
-    renderPhone(res.phone);
+    const res = await api("/api/console/phone/status", null, "GET", { timeoutMs: 6000 });
+    if (res.phone) renderPhone(res.phone);
+    if (res.blackScreen) renderState({ blackScreen: res.blackScreen });
   } catch {}
 }
 
 function connectSSE() {
   if (sse) { try { sse.close(); } catch {} }
+  sseSessionId = currentSessionId;
   const q = new URLSearchParams({ sessionId: currentSessionId });
   if (TOKEN) q.set("token", TOKEN);
   sse = new EventSource(`/api/console/events?${q.toString()}`);
@@ -891,11 +990,17 @@ async function onQuotaClick() {
   await refreshQuota(true);
 }
 async function toggleBlackScreen() {
+  const btn = document.getElementById("btnScreen");
   const active = Boolean(state.blackScreen && state.blackScreen.active);
+  if (btn) btn.disabled = true;
   try {
     const res = await api(active ? "/api/console/screen/wake" : "/api/console/screen/black", {});
     if (res.blackScreen) renderState({ blackScreen: res.blackScreen });
-  } catch (e) { alert("切换黑屏失败: " + e.message); }
+  } catch (e) {
+    alert("切换黑屏失败: " + e.message);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 function renderTierButton(tier) {
   const btn = document.getElementById("btnTier");
@@ -937,10 +1042,17 @@ async function reconnectPhone() {
   } catch { el.textContent = "📱 重连失败"; }
 }
 async function switchSession(id) {
+  if (!id) return;
   currentSessionId = id;
   localStorage.setItem("console_session_id", id);
+  // 立即更新选中态与档位按钮，无需等网络返回
+  renderSessions();
+  const picked = (state.sessions || []).find(s => s.id === id);
+  if (picked) renderTierButton(picked.tier || "low");
   await loadState(false);
-  connectSSE();
+  if (!sse || sse.readyState === EventSource.CLOSED || sseSessionId !== currentSessionId) {
+    connectSSE();
+  }
 }
 async function newSession() {
   const title = prompt("新会话名称（如：微信群聊、日常任务）", "");

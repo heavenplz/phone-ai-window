@@ -342,6 +342,70 @@ async function startPhoneBlackScreen({
   });
 }
 
+async function getPhoneDisplayOn({ adbBin = "adb", serial = "", preferredSerial = "" } = {}) {
+  const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial));
+  if (!targetSerial) return null;
+  const res = await execAdb(
+    adbBin,
+    ["-s", targetSerial, "shell", "dumpsys display | grep -m1 -E 'mScreenState=|Display Power: state='"],
+    2500
+  );
+  if (!res.ok) return null;
+  const out = res.stdout.trim();
+  if (/\bON\b/.test(out)) return true;
+  if (/\b(OFF|DOZE|SUSPEND)\b/.test(out)) return false;
+  return null;
+}
+
+function startPowerKeyMonitor({ adbBin = "adb", serial = "", onPowerWake = () => {} } = {}) {
+  if (!serial) return { stop() {} };
+  let stopped = false;
+  let child = null;
+  let rl = null;
+  const startedAt = Date.now();
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (rl) {
+      try { rl.close(); } catch {}
+      rl = null;
+    }
+    if (child) {
+      killChildQuietly(child);
+      child = null;
+    }
+  };
+
+  try {
+    child = spawn(adbBin, ["-s", serial, "shell", "getevent", "-l"], {
+      stdio: ["ignore", "pipe", "ignore"],
+      detached: process.platform !== "win32"
+    });
+    child.on("error", () => { child = null; });
+    child.on("close", () => { child = null; });
+    rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
+    rl.on("line", (line) => {
+      if (stopped) return;
+      if (Date.now() - startedAt < 2000) return;
+      if (/\bEV_KEY\s+KEY_POWER\s+UP\b/.test(line)) {
+        // 用户按下物理电源键后延迟检测屏幕是否已点亮
+        const t = setTimeout(async () => {
+          if (stopped) return;
+          const isOn = await getPhoneDisplayOn({ adbBin, serial }).catch(() => null);
+          if (!stopped && isOn === true) {
+            stop();
+            onPowerWake({ serial, reason: "power_key_wake" });
+          }
+        }, 450);
+        t.unref();
+      }
+    });
+  } catch {}
+
+  return { stop };
+}
+
 async function wakePhoneScreen({ adbBin = "adb", serial = "", preferredSerial = "" } = {}) {
   const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial));
   if (!targetSerial) return { ok: false, serial: "" };
@@ -463,6 +527,8 @@ module.exports = {
   reconnectPhoneAdb,
   getPhoneAdbStatus,
   startPhoneBlackScreen,
+  getPhoneDisplayOn,
+  startPowerKeyMonitor,
   wakePhoneScreen,
   ensurePhoneReverseTunnel,
   startPhoneEmergencyStop

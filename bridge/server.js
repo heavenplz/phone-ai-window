@@ -14,6 +14,7 @@ const {
   reconnectPhoneAdb,
   getPhoneAdbStatus,
   startPhoneBlackScreen,
+  startPowerKeyMonitor,
   wakePhoneScreen,
   ensurePhoneReverseTunnel,
   capturePhoneIme,
@@ -105,7 +106,8 @@ let blackScreenState = {
   active: false,
   serial: "",
   startedAt: "",
-  handle: null
+  handle: null,
+  powerMonitor: null
 };
 let wsClient = null;
 let keepAwakeState = {
@@ -564,10 +566,13 @@ async function writeAutoBlackScreenPref(enabled) {
 function stopBlackScreenSession() {
   const prevSerial = blackScreenState.serial;
   const hadHandle = Boolean(blackScreenState.handle);
+  if (blackScreenState.powerMonitor) {
+    try { blackScreenState.powerMonitor.stop(); } catch {}
+  }
   if (blackScreenState.handle) {
     try { blackScreenState.handle.stop(); } catch {}
   }
-  blackScreenState = { active: false, serial: "", startedAt: "", handle: null };
+  blackScreenState = { active: false, serial: "", startedAt: "", handle: null, powerMonitor: null };
   return { stopped: hadHandle, serial: prevSerial };
 }
 
@@ -582,18 +587,33 @@ async function ensurePhoneBlackScreen() {
     preferredSerial: config.phoneEstopSerial,
     onExit: () => {
       if (blackScreenState.handle === started) {
-        blackScreenState = { active: false, serial: "", startedAt: "", handle: null };
+        if (blackScreenState.powerMonitor) {
+          try { blackScreenState.powerMonitor.stop(); } catch {}
+        }
+        blackScreenState = { active: false, serial: "", startedAt: "", handle: null, powerMonitor: null };
+        consoleHub.notifyExternalStateChange();
       }
     }
   });
   if (!started.ok) {
     return started;
   }
+  const powerMonitor = startPowerKeyMonitor({
+    adbBin: config.phoneEstopAdbBin,
+    serial: started.serial,
+    onPowerWake: () => {
+      if (blackScreenState.handle === started) {
+        stopBlackScreenSession();
+        consoleHub.notifyExternalStateChange();
+      }
+    }
+  });
   blackScreenState = {
     active: true,
     serial: started.serial,
     startedAt: new Date().toISOString(),
-    handle: started
+    handle: started,
+    powerMonitor
   };
   return { ok: true, alreadyActive: false, serial: started.serial };
 }
