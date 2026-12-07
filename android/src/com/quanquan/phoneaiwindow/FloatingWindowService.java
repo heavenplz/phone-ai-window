@@ -96,7 +96,9 @@ public class FloatingWindowService extends Service {
     private int currentUnread = 0;
     private boolean currentBlackScreen = false;
     private boolean currentPhoneConnected = true;
+    private volatile boolean serverReachable = true;
     private volatile boolean webViewOnErrorPage = false;
+    private volatile String activeBaseUrl = "";
     private String currentQuotaShort = "";
     private String latestFinishedAt = "";
     private String seenFinishedAt = "";
@@ -146,7 +148,8 @@ public class FloatingWindowService extends Service {
             initFloatingBubble();
         }
         if (reload && webView != null) {
-            webView.loadUrl(AppConfig.buildConsoleUrl(this));
+            activeBaseUrl = "";
+            webView.loadUrl(buildEffectiveConsoleUrl());
         }
         if (ACTION_MINIMIZE.equals(action)) {
             minimizeWindow();
@@ -350,7 +353,10 @@ public class FloatingWindowService extends Service {
 
         TextView btnReload = makeBarBtn("⟳", "#1E293B", "#CBD5E1");
         btnReload.setOnClickListener(v -> {
-            if (webView != null) webView.loadUrl(AppConfig.buildConsoleUrl(this));
+            if (webView != null) {
+                activeBaseUrl = "";
+                webView.loadUrl(buildEffectiveConsoleUrl());
+            }
         });
         titleBar.addView(btnReload, barBtnLp());
 
@@ -422,16 +428,27 @@ public class FloatingWindowService extends Service {
 
             @Override
             public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
-                if (failingUrl != null && !failingUrl.startsWith(AppConfig.getServerUrl(FloatingWindowService.this))) {
+                String primary = AppConfig.getServerUrl(FloatingWindowService.this);
+                String fallback = getFallbackBaseUrl(primary);
+                boolean isPrimary = failingUrl != null && failingUrl.startsWith(primary);
+                boolean isFallback = !fallback.isEmpty() && failingUrl != null && failingUrl.startsWith(fallback);
+                if (failingUrl != null && !isPrimary && !isFallback) {
+                    return;
+                }
+                // 主地址 (4370 ADB 反向隧道) 失败时，立刻尝试切到 4371 (Termux Tailscale 直连转发)，无感兜底
+                if (isPrimary && !fallback.isEmpty()) {
+                    activeBaseUrl = fallback;
+                    view.loadUrl(buildConsoleUrlFor(fallback));
                     return;
                 }
                 webViewOnErrorPage = true;
+                serverReachable = false;
                 currentPhoneConnected = false;
                 refreshVisualBadges();
                 String html = "<html><body style='background:#0b101b;color:#f1f5f9;font-family:sans-serif;padding:24px'>"
                     + "<h3 style='color:#93c5fd'>连接已断开，正在自动重连…</h3>"
-                    + "<p style='color:#94a3b8;font-size:13px'>插上 USB 线或保持 Tailscale 在线后，约 3–5 秒会自动恢复，无需手动刷新。</p>"
-                    + "<p style='color:#64748b;font-size:12px'>地址: " + AppConfig.getServerUrl(FloatingWindowService.this) + " (" + description + ")</p>"
+                    + "<p style='color:#94a3b8;font-size:13px'>插上 USB 线或点下方「一键连TS」后，约 3–10 秒会自动恢复，无需手动刷新。</p>"
+                    + "<p style='color:#64748b;font-size:12px'>地址: " + primary + " (" + description + ")</p>"
                     + "<button onclick=\"AndroidFloat.startTailscale()\" style='margin-top:12px;background:#0284c7;color:#fff;border:none;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600'>无线外出时：一键连TS</button>"
                     + "</body></html>";
                 view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
@@ -458,7 +475,35 @@ public class FloatingWindowService extends Service {
         expandedParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
 
         windowManager.addView(expandedContainer, expandedParams);
-        webView.loadUrl(AppConfig.buildConsoleUrl(this));
+        activeBaseUrl = AppConfig.getServerUrl(this);
+        webView.loadUrl(buildEffectiveConsoleUrl());
+    }
+
+    private String getFallbackBaseUrl(String primary) {
+        if (primary == null) return "";
+        if ("http://127.0.0.1:4370".equals(primary) || "http://localhost:4370".equals(primary)) {
+            return primary.replace(":4370", ":4371");
+        }
+        return "";
+    }
+
+    private String getEffectiveBaseUrl() {
+        String cur = activeBaseUrl;
+        if (cur != null && !cur.isEmpty()) return cur;
+        return AppConfig.getServerUrl(this);
+    }
+
+    private String buildConsoleUrlFor(String base) {
+        String tok = AppConfig.getToken(this);
+        String url = base + "/console";
+        if (tok != null && !tok.isEmpty()) {
+            url += "?token=" + android.net.Uri.encode(tok);
+        }
+        return url;
+    }
+
+    private String buildEffectiveConsoleUrl() {
+        return buildConsoleUrlFor(getEffectiveBaseUrl());
     }
 
     private TextView makeBarBtn(String text, String bgHex, String fgHex) {
@@ -883,7 +928,8 @@ public class FloatingWindowService extends Service {
                     Runnable kick = () -> {
                         if (webView == null) return;
                         if (webViewOnErrorPage) {
-                            webView.loadUrl(AppConfig.buildConsoleUrl(FloatingWindowService.this));
+                            activeBaseUrl = AppConfig.getServerUrl(FloatingWindowService.this);
+                            webView.loadUrl(buildEffectiveConsoleUrl());
                         } else {
                             webView.evaluateJavascript("window.__autoReconnectNow && window.__autoReconnectNow()", null);
                         }
@@ -903,47 +949,75 @@ public class FloatingWindowService extends Service {
         } catch (Throwable ignored) {}
     }
 
+    private String fetchStateJson(String baseUrl, String tok) throws Exception {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(baseUrl + "/api/console/state?messages=0");
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(1800);
+            conn.setReadTimeout(2200);
+            if (tok != null && !tok.isEmpty()) {
+                conn.setRequestProperty("X-Console-Token", tok);
+            }
+            if (conn.getResponseCode() != 200) throw new RuntimeException("http_" + conn.getResponseCode());
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(
+                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+            )) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            return sb.toString();
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
     private void startNativeStatusPoller() {
         if (statusPoller != null) return;
         statusPoller = Executors.newSingleThreadScheduledExecutor();
         statusPoller.scheduleWithFixedDelay(() -> {
             // 最小化时持续刷新圆点；展开但处于断线/错误页时也自动探测，连上瞬间自动恢复
-            if (!isMinimized && !webViewOnErrorPage && currentPhoneConnected) return;
-            HttpURLConnection conn = null;
+            if (!isMinimized && !webViewOnErrorPage && currentPhoneConnected && serverReachable) return;
             try {
-                String baseUrl = AppConfig.getServerUrl(FloatingWindowService.this);
+                String primary = AppConfig.getServerUrl(FloatingWindowService.this);
+                String fallback = getFallbackBaseUrl(primary);
                 String tok = AppConfig.getToken(FloatingWindowService.this);
-                URL url = new URL(baseUrl + "/api/console/state?messages=0");
-                conn = (HttpURLConnection) url.openConnection();
-                conn.setRequestMethod("GET");
-                conn.setConnectTimeout(1800);
-                conn.setReadTimeout(1800);
-                if (tok != null && !tok.isEmpty()) {
-                    conn.setRequestProperty("X-Console-Token", tok);
+                String chosenBase = primary;
+                String rawJson;
+                try {
+                    rawJson = fetchStateJson(primary, tok);
+                } catch (Throwable primaryErr) {
+                    if (fallback.isEmpty()) throw primaryErr;
+                    rawJson = fetchStateJson(fallback, tok);
+                    chosenBase = fallback;
                 }
-                if (conn.getResponseCode() != 200) throw new RuntimeException("http_" + conn.getResponseCode());
-                StringBuilder sb = new StringBuilder();
-                try (BufferedReader br = new BufferedReader(
-                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
-                )) {
-                    String line;
-                    while ((line = br.readLine()) != null) sb.append(line);
-                }
-                JSONObject json = new JSONObject(sb.toString());
+                JSONObject json = new JSONObject(rawJson);
                 String st = json.optString("status", "idle");
                 String finAt = json.optString("lastFinishedAt", "");
                 JSONObject activeTask = json.optJSONObject("activeTask");
                 String step = activeTask != null ? activeTask.optString("currentStep", "") : "";
                 JSONObject bs = json.optJSONObject("blackScreen");
                 boolean bsActive = bs != null && bs.optBoolean("active", false);
+                final String targetBase = chosenBase;
 
                 mainHandler.post(() -> {
-                    boolean wasDisconnected = !currentPhoneConnected || webViewOnErrorPage;
-                    currentPhoneConnected = true;
+                    boolean wasServerDown = !serverReachable || webViewOnErrorPage;
+                    boolean baseChanged = !targetBase.equals(activeBaseUrl);
+                    serverReachable = true;
                     if (webViewOnErrorPage && webView != null) {
                         webViewOnErrorPage = false;
-                        webView.loadUrl(AppConfig.buildConsoleUrl(FloatingWindowService.this));
-                    } else if (wasDisconnected && webView != null && !isMinimized) {
+                        activeBaseUrl = targetBase;
+                        currentPhoneConnected = true;
+                        webView.loadUrl(buildConsoleUrlFor(targetBase));
+                    } else if (baseChanged && webView != null && (isMinimized || wasServerDown || !currentPhoneConnected)) {
+                        // 仅在最小化或断线时切换 4370/4371，绝不打断用户正在展开窗口里打字
+                        activeBaseUrl = targetBase;
+                        currentPhoneConnected = true;
+                        webView.loadUrl(buildConsoleUrlFor(targetBase));
+                    } else if (wasServerDown && webView != null && !isMinimized) {
+                        currentPhoneConnected = true;
                         webView.evaluateJavascript("window.__autoReconnectNow && window.__autoReconnectNow()", null);
                     }
                     if (!isMinimized) {
@@ -951,9 +1025,11 @@ public class FloatingWindowService extends Service {
                             latestFinishedAt = finAt;
                             seenFinishedAt = finAt;
                         }
-                        if (wasDisconnected) refreshVisualBadges();
+                        if (wasServerDown || baseChanged) refreshVisualBadges();
                         return;
                     }
+                    boolean wasDisconnected = !currentPhoneConnected || wasServerDown;
+                    currentPhoneConnected = true;
                     boolean justFinished = ("running".equals(currentStatus) && "idle".equals(st))
                         || (!finAt.isEmpty() && !finAt.equals(latestFinishedAt) && !finAt.equals(seenFinishedAt));
                     boolean changed = wasDisconnected
@@ -981,13 +1057,13 @@ public class FloatingWindowService extends Service {
                 });
             } catch (Throwable ignored) {
                 mainHandler.post(() -> {
-                    if (currentPhoneConnected) {
-                        currentPhoneConnected = false;
+                    boolean changed = serverReachable || currentPhoneConnected;
+                    serverReachable = false;
+                    currentPhoneConnected = false;
+                    if (changed) {
                         refreshVisualBadges();
                     }
                 });
-            } finally {
-                if (conn != null) conn.disconnect();
             }
         }, 1200, 1500, TimeUnit.MILLISECONDS);
     }
@@ -1057,7 +1133,10 @@ public class FloatingWindowService extends Service {
                 i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
                 startActivity(i);
                 mainHandler.postDelayed(() -> {
-                    if (webView != null) webView.loadUrl(AppConfig.buildConsoleUrl(FloatingWindowService.this));
+                    if (webView != null && webViewOnErrorPage) {
+                        activeBaseUrl = AppConfig.getServerUrl(FloatingWindowService.this);
+                        webView.loadUrl(buildEffectiveConsoleUrl());
+                    }
                 }, 9000);
             });
         }
