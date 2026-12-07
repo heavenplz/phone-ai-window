@@ -1,6 +1,7 @@
 package com.quanquan.phoneaiwindow;
 
 import android.app.Activity;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.os.Build;
@@ -47,10 +48,16 @@ public class TailscaleLauncherActivity extends Activity {
             i.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[]{"--force"});
             i.putExtra("com.termux.RUN_COMMAND_WORKDIR", "/data/data/com.termux/files/home");
             i.putExtra("com.termux.RUN_COMMAND_BACKGROUND", true);
+            ComponentName started;
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                startForegroundService(i);
+                started = startForegroundService(i);
             } else {
-                startService(i);
+                started = startService(i);
+            }
+            if (started == null) {
+                // 手机重启后若 Termux 未在运行，Moto 后台自启动策略会拦截 startService 并返回 null（不抛异常），直接打开 Termux 自动触发 .bashrc 启动
+                openTermuxFallback("已打开 Termux 自动启动 Tailscale");
+                return;
             }
             Toast.makeText(this, "正在后台启动 Tailscale，约 10 秒自动连上 Mac", Toast.LENGTH_LONG).show();
         } catch (Throwable err) {

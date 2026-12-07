@@ -161,8 +161,12 @@ function startPhoneReverseTunnelLoop() {
       let res = await ensurePhoneReverseTunnel({
         adbBin: config.phoneEstopAdbBin,
         preferredSerial: config.phoneEstopSerial,
-        port: PORT
+        port: PORT,
+        autoEnableTcpip: !activeTask
       });
+      if (res.enabledTcpipSerial) {
+        console.log(`Auto-enabled wireless ADB tcpip:5555 on USB device (${res.enabledTcpipSerial})`);
+      }
       if (!res.ok && Date.now() - lastAutoReconnectAt >= 10000) {
         lastAutoReconnectAt = Date.now();
         const reconn = await reconnectPhoneAdb({

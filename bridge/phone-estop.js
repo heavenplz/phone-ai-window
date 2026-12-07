@@ -518,11 +518,32 @@ async function restorePhoneIme({
   return { ok: setRes.ok, changed: setRes.ok, serial: targetSerial, ime: targetIme };
 }
 
-async function ensurePhoneReverseTunnel({ adbBin = "adb", preferredSerial = "", port = 4370 } = {}) {
+const usbTcpipCheckedAt = new Map();
+
+async function ensurePhoneReverseTunnel({ adbBin = "adb", preferredSerial = "", port = 4370, autoEnableTcpip = false } = {}) {
   const devRes = await execAdb(adbBin, ["devices"], 3000);
   if (!devRes.ok) return { ok: false, serial: "", serials: [], error: devRes.error || "adb_failed" };
   const devices = parseAdbDevices(devRes.stdout);
   if (devices.length === 0) return { ok: false, serial: "", serials: [], error: "no_device" };
+
+  // 若 USB 设备重启后 5555 无线端口被清空，自动开启 adb tcpip 5555（拔线后可直接 4G/Tailscale 无线连，无需 WLAN）
+  let enabledTcpipSerial = "";
+  if (autoEnableTcpip) {
+    const now = Date.now();
+    for (const serial of devices) {
+      if (serial.includes(":")) continue;
+      if (now - (usbTcpipCheckedAt.get(serial) || 0) < 30000) continue;
+      usbTcpipCheckedAt.set(serial, now);
+      const prop = await execAdb(adbBin, ["-s", serial, "shell", "getprop", "service.adb.tcp.port"], 2500);
+      if (prop.ok && prop.stdout.trim() !== "5555") {
+        const tc = await execAdb(adbBin, ["-s", serial, "tcpip", "5555"], 5000);
+        if (tc.ok) {
+          enabledTcpipSerial = serial;
+          await new Promise((r) => setTimeout(r, 2200));
+        }
+      }
+    }
+  }
 
   // 给所有在线设备（USB + 无线）同时建立反向隧道，避免插上 USB 时只给失效无线设备建隧道
   const p = Number(port) || 4370;
@@ -541,6 +562,7 @@ async function ensurePhoneReverseTunnel({ adbBin = "adb", preferredSerial = "", 
     ok: succeeded.length > 0,
     serial: primary,
     serials: succeeded,
+    enabledTcpipSerial,
     port: p,
     error: succeeded.length > 0 ? "" : (lastError || "reverse_failed")
   };
