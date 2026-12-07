@@ -7,6 +7,7 @@ const { formatForSpeech, buildInstantAck, parseWakeTranscript } = require("../vo
 test("parseWakeTranscript matches Hi Gemini across accents and extracts one-breath commands", () => {
   assert.deepEqual(parseWakeTranscript("Hi Gemini"), { matched: true, command: "", raw: "Hi Gemini" });
   assert.deepEqual(parseWakeTranscript("HI JEMMY"), { matched: true, command: "", raw: "HI JEMMY" });
+  assert.deepEqual(parseWakeTranscript("嗨 JM"), { matched: true, command: "", raw: "嗨 JM" });
   assert.deepEqual(parseWakeTranscript("嗨 Gemini，帮我看看闲鱼"), { matched: true, command: "帮我看看闲鱼", raw: "嗨 Gemini，帮我看看闲鱼" });
   assert.deepEqual(parseWakeTranscript("海杰米奈，打开微信"), { matched: true, command: "打开微信", raw: "海杰米奈，打开微信" });
   assert.equal(parseWakeTranscript("Hey Gemini check my messages").matched, true);

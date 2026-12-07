@@ -404,7 +404,8 @@ public class VoiceController {
                     } else {
                         utterancePcm.write(frameBytes, 0, frameBytes.length);
                         uttTotalFrames++;
-                        if (rms >= speechThresh * 0.8) {
+                        double contThresh = Math.max(150.0, Math.min(900.0, ambientRms * 1.35));
+                        if (rms >= contThresh) {
                             speechFrames++;
                             quietFrames = 0;
                         } else {
@@ -444,10 +445,10 @@ public class VoiceController {
                         return;
                     }
 
-                    // 2. 一段短语结束（停顿 0.7s 或达 5.5s 上限）且本地 KWS 未触发 -> 异步交给 Mac SenseVoice 120ms 精准复核
-                    if (quietFrames >= 7 || uttTotalFrames >= 55) {
+                    // 2. 一段短语结束（停顿 1.0s 或达 5.5s 上限）且本地 KWS 未触发 -> 自动归一化音量后交给 Mac SenseVoice 150ms 精准复核
+                    if (quietFrames >= 10 || uttTotalFrames >= 55) {
                         byte[] wavToCheck = (speechFrames >= 3)
-                            ? wrapPcmAsWav(utterancePcm.toByteArray(), SAMPLE_RATE)
+                            ? wrapPcmAsWav(normalizePcm16(utterancePcm.toByteArray()), SAMPLE_RATE)
                             : null;
                         utterancePcm.reset();
                         inUtterance = false;
@@ -654,7 +655,7 @@ public class VoiceController {
                 rec = null;
 
                 if (!recordingCancelled && speechStarted && speechFrames >= 2) {
-                    wavBytes = wrapPcmAsWav(pcmOut.toByteArray(), SAMPLE_RATE);
+                    wavBytes = wrapPcmAsWav(normalizePcm16(pcmOut.toByteArray()), SAMPLE_RATE);
                 }
             } catch (Throwable err) {
                 err.printStackTrace();
@@ -952,6 +953,30 @@ public class VoiceController {
         if (rec == null) return;
         try { rec.stop(); } catch (Throwable ignored) {}
         try { rec.release(); } catch (Throwable ignored) {}
+    }
+
+    private static byte[] normalizePcm16(byte[] pcm) {
+        if (pcm == null || pcm.length < 4) return pcm;
+        int n = pcm.length / 2;
+        int maxAbs = 0;
+        for (int i = 0; i < n; i++) {
+            short s = (short) (((pcm[i * 2 + 1]) << 8) | (pcm[i * 2] & 0xFF));
+            int a = s < 0 ? -s : s;
+            if (a > maxAbs) maxAbs = a;
+        }
+        // 远场语音偏轻时自动把峰值拉升到 ~23000（最多放大 6 倍），让 SenseVoice 清晰听到轻尾音 "-mini"
+        if (maxAbs < 200 || maxAbs >= 20000) return pcm;
+        float gain = Math.min(6.0f, 23000.0f / maxAbs);
+        byte[] out = new byte[pcm.length];
+        for (int i = 0; i < n; i++) {
+            short s = (short) (((pcm[i * 2 + 1]) << 8) | (pcm[i * 2] & 0xFF));
+            int scaled = Math.round(s * gain);
+            if (scaled > 32767) scaled = 32767;
+            else if (scaled < -32768) scaled = -32768;
+            out[i * 2] = (byte) (scaled & 0xFF);
+            out[i * 2 + 1] = (byte) ((scaled >> 8) & 0xFF);
+        }
+        return out;
     }
 
     private static byte[] wrapPcmAsWav(byte[] pcm, int sampleRate) {

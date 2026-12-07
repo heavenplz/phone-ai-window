@@ -57,8 +57,8 @@ function parseWakeTranscript(rawText) {
   const txt = String(rawText || "").trim();
   if (!txt) return { matched: false, command: "", raw: "" };
 
-  // 1. 带问候词（Hi / Hey / 嗨 / 嘿 / 海）时，宽容匹配各类中英口音被 SenseVoice 转写出的常见近音词
-  const withGreetingRe = /(?:^|[\s，,。！？!?.])(?:hi|hey|hello|hai|嗨|嘿|海|哈喽)\s*[-,，.\s]*(?:gemini|jemini|gemeni|geminy|gemmini|germini|jemmy|jimmy|jimmie|jamie|gemmy|gemma|germany|genie|杰米奈|杰米尼|杰米|洁米奈|洁米尼|吉米奈|吉米尼|吉米|哲米奈|哲米尼|折米奈|盖米奈|加米奈|姐米奈|节米奈|接米奈|杰姆奈|杰姆尼|热米奈)(?:[，,、。.\s:：!！?？]*)(.*)$/i;
+  // 1. 带问候词（Hi / Hey / 嗨 / 嘿 / 海）时，宽容匹配各类中英口音及远场弱音节被 SenseVoice 转写出的常见近音词
+  const withGreetingRe = /(?:^|[\s，,。！？!?.])(?:hi|hey|hello|hai|嗨|嘿|海|哈喽)\s*[-,，.\s]*(?:gemini|jemini|gemeni|geminy|gemmini|germini|jemi|gemi|gimi|jemmy|jimmy|jimmie|jamie|gemmy|gemma|germany|genie|gem|jem|jmn|jm|杰米奈|杰米尼|杰米|杰姆奈|杰姆尼|杰姆|洁米奈|洁米尼|吉米奈|吉米尼|吉米|哲米奈|哲米尼|折米奈|盖米奈|加米奈|姐米奈|节米奈|节米|接米奈|热米奈)(?:[，,、。.\s:：!！?？]*)(.*)$/i;
   const gm = txt.match(withGreetingRe);
   if (gm) {
     return { matched: true, command: String(gm[1] || "").trim(), raw: txt };
