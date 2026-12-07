@@ -1082,8 +1082,61 @@ function createConsoleHub(deps) {
         available: Boolean(voiceRuntime && voiceRuntime.isAvailable()),
         wakeWord: voiceRuntime ? voiceRuntime.wakeWord : "大白大白",
         voice: voiceRuntime ? voiceRuntime.voiceName : "",
+        voiceprint: voiceRuntime ? voiceRuntime.getVoiceprintStatus() : null,
         lastVoiceReply
       });
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/console/voice/voiceprint") {
+      sendJson(res, 200, {
+        ok: true,
+        voiceprint: voiceRuntime ? voiceRuntime.getVoiceprintStatus() : { modelAvailable: false, enabled: false, sampleCount: 0 }
+      });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/voice/voiceprint/enroll") {
+      if (!voiceRuntime || !voiceRuntime.isAvailable()) {
+        sendJson(res, 503, { ok: false, error: "voice_runtime_not_installed" });
+        return true;
+      }
+      const ct = String(req.headers["content-type"] || "").toLowerCase();
+      let audioBuf;
+      let ext = ".wav";
+      if (ct.includes("application/json")) {
+        const body = await readJsonBody(req);
+        if (body.ext) ext = String(body.ext);
+        audioBuf = Buffer.from(String(body.audioBase64 || ""), "base64");
+      } else {
+        audioBuf = await readRawBody(req, 15 * 1024 * 1024);
+      }
+      const resEnroll = await voiceRuntime.enrollVoiceprintBuffer(audioBuf, ext);
+      console.log(`[VoiceprintEnroll] ok=${resEnroll.ok} count=${resEnroll.status?.sampleCount || 0} text=${JSON.stringify(resEnroll.text || "")} err=${resEnroll.error || ""}`);
+      sendJson(res, resEnroll.ok ? 200 : 400, resEnroll);
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/voice/voiceprint/config") {
+      if (!voiceRuntime) {
+        sendJson(res, 503, { ok: false, error: "voice_runtime_not_installed" });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const resCfg = await voiceRuntime.updateVoiceprintConfig({
+        enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+        threshold: body.threshold
+      });
+      sendJson(res, resCfg.ok ? 200 : 400, resCfg);
+      return true;
+    }
+
+    if (req.method === "DELETE" && pathname === "/api/console/voice/voiceprint") {
+      if (!voiceRuntime) {
+        sendJson(res, 503, { ok: false, error: "voice_runtime_not_installed" });
+        return true;
+      }
+      sendJson(res, 200, await voiceRuntime.clearVoiceprint());
       return true;
     }
 
@@ -1130,7 +1183,8 @@ function createConsoleHub(deps) {
       }
       const sid = safeSessionId(url.searchParams.get("sessionId") || "main");
       const audioBuf = await readRawBody(req, 8 * 1024 * 1024);
-      const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ".wav");
+      const vpEnabled = Boolean(voiceRuntime.getVoiceprintStatus().enabled);
+      const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ".wav", { withEmbedding: vpEnabled });
       if (!sttRes || !sttRes.ok) {
         sendJson(res, 200, { ok: false, wake: false, error: sttRes?.error || "stt_failed" });
         return true;
@@ -1138,19 +1192,42 @@ function createConsoleHub(deps) {
       const rawText = String(sttRes.rawText || sttRes.text || "").replace(/<\|[^|]*\|>/g, "").trim();
       const parsed = parseWakeTranscript(rawText);
       if (rawText) {
-        console.log(`[VoiceWakeCheck] sttMs=${sttRes.elapsedMs || 0} wake=${parsed.matched} raw=${JSON.stringify(rawText)} cmd=${JSON.stringify(parsed.command)}`);
+        console.log(`[VoiceWakeCheck] sttMs=${sttRes.elapsedMs || 0} embedMs=${sttRes.embedMs || 0} wake=${parsed.matched} raw=${JSON.stringify(rawText)} cmd=${JSON.stringify(parsed.command)}`);
       }
       if (!parsed.matched) {
         sendJson(res, 200, { ok: true, wake: false, rawText, sttMs: sttRes.elapsedMs || 0 });
         return true;
       }
       if (!parsed.command) {
+        // 模式 A：仅唤醒阶段不卡声纹，保持 0 延迟无感唤醒
         sendJson(res, 200, { ok: true, wake: true, command: "", rawText, sttMs: sttRes.elapsedMs || 0 });
         return true;
       }
 
-      // 一句话直达：用户一口气说了 "Hi Gemini，帮我看看闲鱼"，直接开工并秒回确认语音！
+      // 一句话直达带具体指令：若已开启声纹锁，先校验声纹再执行！
       const cmdText = parsed.command;
+      const vpCheck = voiceRuntime.verifyEmbedding(sttRes.embedding);
+      if (vpCheck.checked) {
+        console.log(`[VoiceVerify] one-breath allowed=${vpCheck.allowed} score=${vpCheck.score} threshold=${vpCheck.threshold} cmd=${JSON.stringify(cmdText)}`);
+      }
+      if (!vpCheck.allowed) {
+        const rejectText = "抱歉，未识别为主人声音。";
+        const rejectTts = await voiceRuntime.synthesizeSpeech(rejectText, { format: false }).catch(() => ({ ok: false }));
+        sendJson(res, 200, {
+          ok: true,
+          wake: true,
+          rejected: true,
+          reason: "voiceprint_mismatch",
+          voiceprint: vpCheck,
+          command: cmdText,
+          rawText,
+          ackText: rejectText,
+          ackAudioUrl: rejectTts && rejectTts.ok ? rejectTts.audioUrl : "",
+          taskStarted: false
+        });
+        return true;
+      }
+
       const interruptCmd = parseInterruptCommand(cmdText);
       const screenCmd = parseInstantPhoneScreenCommand(cmdText);
       const isResume = /^(?:继续|恢复|\/resume)[!！。.\s]*$/i.test(cmdText);
@@ -1170,6 +1247,7 @@ function createConsoleHub(deps) {
         command: cmdText,
         rawText,
         sttMs: sttRes.elapsedMs || 0,
+        voiceprint: vpCheck,
         ackText,
         ackAudioUrl: ackTts && ackTts.ok ? ackTts.audioUrl : "",
         instant: Boolean(sendResult?.instant),
@@ -1199,7 +1277,8 @@ function createConsoleHub(deps) {
         else if (ct.includes("ogg")) ext = ".ogg";
       }
 
-      const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ext);
+      const vpEnabled = Boolean(voiceRuntime.getVoiceprintStatus().enabled);
+      const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ext, { withEmbedding: vpEnabled });
       if (!sttRes || !sttRes.ok) {
         sendJson(res, 500, { ok: false, error: sttRes?.error || "stt_failed" });
         return true;
@@ -1207,6 +1286,29 @@ function createConsoleHub(deps) {
       const text = String(sttRes.text || "").trim();
       if (!text) {
         sendJson(res, 200, { ok: true, empty: true, text: "", sttMs: sttRes.elapsedMs || 0 });
+        return true;
+      }
+
+      // 模式 A 指令级声纹锁：并行提取完声纹，未识别为主人则直接拦截，不执行任何操作
+      const vpCheck = voiceRuntime.verifyEmbedding(sttRes.embedding);
+      if (vpCheck.checked) {
+        console.log(`[VoiceVerify] command allowed=${vpCheck.allowed} score=${vpCheck.score} threshold=${vpCheck.threshold} embedMs=${sttRes.embedMs || 0} text=${JSON.stringify(text)}`);
+      }
+      if (!vpCheck.allowed) {
+        const rejectText = "抱歉，未识别为主人声音。";
+        const rejectTts = await voiceRuntime.synthesizeSpeech(rejectText, { format: false }).catch(() => ({ ok: false }));
+        sendJson(res, 200, {
+          ok: true,
+          empty: false,
+          rejected: true,
+          reason: "voiceprint_mismatch",
+          voiceprint: vpCheck,
+          text,
+          sttMs: sttRes.elapsedMs || 0,
+          ackText: rejectText,
+          ackAudioUrl: rejectTts && rejectTts.ok ? rejectTts.audioUrl : "",
+          taskStarted: false
+        });
         return true;
       }
 
@@ -1231,6 +1333,7 @@ function createConsoleHub(deps) {
         empty: false,
         text,
         sttMs: sttRes.elapsedMs || 0,
+        voiceprint: vpCheck,
         ackText,
         ackAudioUrl: ackTts && ackTts.ok ? ackTts.audioUrl : "",
         instant: Boolean(sendResult?.instant),

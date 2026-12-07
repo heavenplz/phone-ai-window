@@ -182,6 +182,15 @@ public class VoiceController {
         playWakeAckThenRecord(false);
     }
 
+    /** 录入声纹期间临时暂停/恢复唤醒词占用麦克风 */
+    public void setPausedForEnroll(boolean paused) {
+        if (paused) {
+            stopWakeLoop();
+        } else {
+            mainHandler.postDelayed(this::resumeWakeIfNeeded, 200);
+        }
+    }
+
     /** 取消正在进行的录音或播报 */
     public void cancelActiveVoice() {
         recordingCancelled = true;
@@ -527,12 +536,15 @@ public class VoiceController {
                     // 纯喊了 "Hi Gemini" -> 立即回复「在呢」并开麦听完整指令
                     playWakeAckThenRecord(false);
                 } else {
-                    // 一口气说了 "Hi Gemini，帮我..." -> 后端已开始执行，直接播报确认语！
-                    mainHandler.post(() -> {
-                        if (!destroyed && callback != null) {
-                            callback.onCommandSubmitted(command, ackText);
-                        }
-                    });
+                    // 一口气说了 "大白大白，帮我..." -> 若通过声纹锁，后端已开始执行；若被拒，只播报拒绝语音
+                    boolean rejected = json.optBoolean("rejected", false);
+                    if (!rejected) {
+                        mainHandler.post(() -> {
+                            if (!destroyed && callback != null) {
+                                callback.onCommandSubmitted(command, ackText);
+                            }
+                        });
+                    }
                     if (!ackAudioUrl.isEmpty()) {
                         setState(State.SPEAKING, ackText.isEmpty() ? "收到" : ackText);
                         File mp3 = downloadVoiceAudio(ackAudioUrl);
@@ -694,12 +706,15 @@ public class VoiceController {
                 String text = json.optString("text", "").trim();
                 String ackText = json.optString("ackText", "").trim();
                 String ackAudioUrl = json.optString("ackAudioUrl", "").trim();
+                boolean rejected = json.optBoolean("rejected", false);
 
-                mainHandler.post(() -> {
-                    if (!destroyed && callback != null) {
-                        callback.onCommandSubmitted(text, ackText);
-                    }
-                });
+                if (!rejected) {
+                    mainHandler.post(() -> {
+                        if (!destroyed && callback != null) {
+                            callback.onCommandSubmitted(text, ackText);
+                        }
+                    });
+                }
 
                 if (!ackAudioUrl.isEmpty()) {
                     setState(State.SPEAKING, ackText.isEmpty() ? "收到" : ackText);
@@ -958,7 +973,7 @@ public class VoiceController {
         try { rec.release(); } catch (Throwable ignored) {}
     }
 
-    private static byte[] normalizePcm16(byte[] pcm) {
+    public static byte[] normalizePcm16(byte[] pcm) {
         if (pcm == null || pcm.length < 4) return pcm;
         int n = pcm.length / 2;
         int maxAbs = 0;
@@ -982,7 +997,7 @@ public class VoiceController {
         return out;
     }
 
-    private static byte[] wrapPcmAsWav(byte[] pcm, int sampleRate) {
+    public static byte[] wrapPcmAsWav(byte[] pcm, int sampleRate) {
         int channels = 1;
         int bitsPerSample = 16;
         int byteRate = sampleRate * channels * bitsPerSample / 8;

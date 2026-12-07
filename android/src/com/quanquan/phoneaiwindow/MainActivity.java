@@ -7,9 +7,14 @@ import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.media.AudioFormat;
+import android.media.AudioRecord;
+import android.media.MediaRecorder;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
@@ -23,6 +28,16 @@ import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONObject;
+
+import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+
 public class MainActivity extends Activity {
     public static final String EXTRA_OPEN_SETTINGS = "open_settings";
 
@@ -31,6 +46,14 @@ public class MainActivity extends Activity {
     private Button btnStart;
     private Button btnWakeToggle;
     private Button btnBatteryOpt;
+    private TextView vpStatusText;
+    private Button btnVpEnroll;
+    private Button btnVpToggle;
+    private Button btnVpClear;
+    private volatile boolean vpEnabled = false;
+    private volatile int vpSampleCount = 0;
+    private volatile boolean vpRecording = false;
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private EditText inputUrl;
     private EditText inputToken;
     private boolean openSettingsOnly = false;
@@ -249,6 +272,66 @@ public class MainActivity extends Activity {
         });
         root.addView(btnBatteryOpt, batLp);
 
+        // 主人声纹锁卡片（模式 A：指令阶段并行校验，零唤醒延迟）
+        LinearLayout vpCard = new LinearLayout(this);
+        vpCard.setOrientation(LinearLayout.VERTICAL);
+        vpCard.setBackground(roundedBg(Color.parseColor("#111A2E"), 14, Color.parseColor("#1E3A5F")));
+        vpCard.setPadding(dp(14), dp(12), dp(14), dp(12));
+        LinearLayout.LayoutParams vpCardLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        vpCardLp.topMargin = dp(10);
+        root.addView(vpCard, vpCardLp);
+
+        vpStatusText = new TextView(this);
+        vpStatusText.setText("主人声纹锁：读取状态中…");
+        vpStatusText.setTextColor(Color.parseColor("#CBD5E1"));
+        vpStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        vpStatusText.setTypeface(Typeface.DEFAULT_BOLD);
+        vpCard.addView(vpStatusText);
+
+        btnVpEnroll = new Button(this);
+        btnVpEnroll.setText("录入主人声纹（点一下说 3 秒，建议录 3 句）");
+        btnVpEnroll.setTextColor(Color.WHITE);
+        btnVpEnroll.setAllCaps(false);
+        btnVpEnroll.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+        btnVpEnroll.setBackground(roundedBg(Color.parseColor("#1D4ED8"), 10, 0));
+        LinearLayout.LayoutParams enLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42)
+        );
+        enLp.topMargin = dp(8);
+        btnVpEnroll.setOnClickListener(v -> startVoiceprintEnroll());
+        vpCard.addView(btnVpEnroll, enLp);
+
+        LinearLayout vpRow = new LinearLayout(this);
+        vpRow.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        rowLp.topMargin = dp(8);
+        vpCard.addView(vpRow, rowLp);
+
+        btnVpToggle = new Button(this);
+        btnVpToggle.setText("声纹锁：已关闭");
+        btnVpToggle.setTextColor(Color.parseColor("#CBD5E1"));
+        btnVpToggle.setAllCaps(false);
+        btnVpToggle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btnVpToggle.setBackground(roundedBg(Color.parseColor("#1E293B"), 10, Color.parseColor("#475569")));
+        LinearLayout.LayoutParams tgLp = new LinearLayout.LayoutParams(0, dp(38), 1.4f);
+        tgLp.rightMargin = dp(8);
+        btnVpToggle.setOnClickListener(v -> toggleVoiceprintLock());
+        vpRow.addView(btnVpToggle, tgLp);
+
+        btnVpClear = new Button(this);
+        btnVpClear.setText("清空重录");
+        btnVpClear.setTextColor(Color.parseColor("#FCA5A5"));
+        btnVpClear.setAllCaps(false);
+        btnVpClear.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btnVpClear.setBackground(roundedBg(Color.parseColor("#1E293B"), 10, Color.parseColor("#475569")));
+        LinearLayout.LayoutParams clLp = new LinearLayout.LayoutParams(0, dp(38), 0.8f);
+        btnVpClear.setOnClickListener(v -> clearVoiceprintSamples());
+        vpRow.addView(btnVpClear, clLp);
+
         Button btnStartTs = new Button(this);
         btnStartTs.setText("一键启动 / 重连 Tailscale（免输入）");
         btnStartTs.setTextColor(Color.parseColor("#7DD3FC"));
@@ -305,6 +388,221 @@ public class MainActivity extends Activity {
         }
         refreshWakeButton();
         refreshBatteryButton();
+        fetchVoiceprintStatus();
+    }
+
+    private String getFallbackBaseUrl(String primary) {
+        if ("http://127.0.0.1:4370".equals(primary) || "http://localhost:4370".equals(primary)) {
+            return primary.replace(":4370", ":4371");
+        }
+        return "";
+    }
+
+    private String requestVoiceApi(String method, String path, byte[] bodyBytes, String contentType) {
+        String primary = AppConfig.getServerUrl(this);
+        String fallback = getFallbackBaseUrl(primary);
+        String tok = AppConfig.getToken(this);
+        String res = doHttp(method, primary + path, bodyBytes, contentType, tok);
+        if (res != null) return res;
+        if (!fallback.isEmpty()) {
+            return doHttp(method, fallback + path, bodyBytes, contentType, tok);
+        }
+        return null;
+    }
+
+    private String doHttp(String method, String fullUrl, byte[] bodyBytes, String contentType, String tok) {
+        HttpURLConnection conn = null;
+        try {
+            conn = (HttpURLConnection) new URL(fullUrl).openConnection();
+            conn.setRequestMethod(method);
+            conn.setConnectTimeout(2500);
+            conn.setReadTimeout(15000);
+            if (tok != null && !tok.isEmpty()) {
+                conn.setRequestProperty("X-Console-Token", tok);
+            }
+            if (bodyBytes != null) {
+                conn.setDoOutput(true);
+                if (contentType != null) conn.setRequestProperty("Content-Type", contentType);
+                conn.setFixedLengthStreamingMode(bodyBytes.length);
+                try (OutputStream os = conn.getOutputStream()) {
+                    os.write(bodyBytes);
+                }
+            }
+            int code = conn.getResponseCode();
+            java.io.InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+            if (is == null) return null;
+            StringBuilder sb = new StringBuilder();
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(is, StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) sb.append(line);
+            }
+            return sb.toString();
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void applyVoiceprintStatusJson(JSONObject vp) {
+        if (vp == null || vpStatusText == null) return;
+        boolean avail = vp.optBoolean("modelAvailable", false);
+        vpEnabled = vp.optBoolean("enabled", false);
+        vpSampleCount = vp.optInt("sampleCount", 0);
+        int rec = vp.optInt("recommendedSamples", 3);
+        if (!avail) {
+            vpStatusText.setText("主人声纹锁：Mac 端尚未安装声纹模型");
+            vpStatusText.setTextColor(Color.parseColor("#94A3B8"));
+        } else if (vpEnabled) {
+            vpStatusText.setText("✅ 主人声纹锁已开启（已录 " + vpSampleCount + " 句，仅执行本人指令）");
+            vpStatusText.setTextColor(Color.parseColor("#6EE7B7"));
+        } else if (vpSampleCount > 0) {
+            vpStatusText.setText("声纹锁已暂停（已录 " + vpSampleCount + "/" + rec + " 句）");
+            vpStatusText.setTextColor(Color.parseColor("#FDE68A"));
+        } else {
+            vpStatusText.setText("主人声纹锁：未录入（录满 3 句自动开启，零唤醒延迟）");
+            vpStatusText.setTextColor(Color.parseColor("#CBD5E1"));
+        }
+        if (btnVpToggle != null) {
+            btnVpToggle.setText(vpEnabled ? "声纹锁：已开启" : "声纹锁：已关闭");
+            btnVpToggle.setTextColor(Color.parseColor(vpEnabled ? "#ECFEFF" : "#CBD5E1"));
+            btnVpToggle.setBackground(roundedBg(
+                Color.parseColor(vpEnabled ? "#065F46" : "#1E293B"),
+                10,
+                Color.parseColor(vpEnabled ? "#10B981" : "#475569")
+            ));
+        }
+    }
+
+    private void fetchVoiceprintStatus() {
+        new Thread(() -> {
+            String raw = requestVoiceApi("GET", "/api/console/voice/voiceprint", null, null);
+            if (raw == null) return;
+            try {
+                JSONObject j = new JSONObject(raw);
+                JSONObject vp = j.optJSONObject("voiceprint");
+                mainHandler.post(() -> applyVoiceprintStatusJson(vp));
+            } catch (Throwable ignored) {}
+        }).start();
+    }
+
+    private void startVoiceprintEnroll() {
+        if (vpRecording) return;
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 302);
+            return;
+        }
+        vpRecording = true;
+        FloatingWindowService.setMicPausedForEnroll(true);
+        btnVpEnroll.setEnabled(false);
+        btnVpEnroll.setText("正在录音 3 秒… 请说「大白大白，帮我看看消息」");
+        btnVpEnroll.setBackground(roundedBg(Color.parseColor("#0891B2"), 10, 0));
+
+        new Thread(() -> {
+            AudioRecord rec = null;
+            byte[] wav = null;
+            try {
+                Thread.sleep(180); // 等后台唤醒释放麦克风
+                int sr = 16000;
+                int minBuf = AudioRecord.getMinBufferSize(sr, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                rec = new AudioRecord(
+                    MediaRecorder.AudioSource.MIC, sr,
+                    AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                    Math.max(minBuf * 2, sr)
+                );
+                if (rec.getState() != AudioRecord.STATE_INITIALIZED) throw new IllegalStateException("mic_init_failed");
+                rec.startRecording();
+                ByteArrayOutputStream pcmOut = new ByteArrayOutputStream(sr * 2 * 4);
+                short[] buf = new short[1600]; // 100ms
+                for (int f = 0; f < 35; f++) {
+                    int n = rec.read(buf, 0, buf.length);
+                    if (n <= 0) break;
+                    for (int i = 0; i < n; i++) {
+                        pcmOut.write(buf[i] & 0xFF);
+                        pcmOut.write((buf[i] >> 8) & 0xFF);
+                    }
+                    if (f == 12) mainHandler.post(() -> btnVpEnroll.setText("正在录音 2 秒… 继续自然说"));
+                    if (f == 24) mainHandler.post(() -> btnVpEnroll.setText("正在录音 1 秒…"));
+                }
+                wav = VoiceController.wrapPcmAsWav(VoiceController.normalizePcm16(pcmOut.toByteArray()), sr);
+            } catch (Throwable err) {
+                mainHandler.post(() -> Toast.makeText(this, "录音失败: " + err.getMessage(), Toast.LENGTH_SHORT).show());
+            } finally {
+                if (rec != null) {
+                    try { rec.stop(); } catch (Throwable ignored) {}
+                    try { rec.release(); } catch (Throwable ignored) {}
+                }
+                FloatingWindowService.setMicPausedForEnroll(false);
+            }
+
+            if (wav != null) {
+                mainHandler.post(() -> btnVpEnroll.setText("正在提取主人声纹…"));
+                String resp = requestVoiceApi("POST", "/api/console/voice/voiceprint/enroll", wav, "audio/wav");
+                mainHandler.post(() -> {
+                    try {
+                        if (resp == null) {
+                            Toast.makeText(this, "无法连接 Mac 服务，请确认隧道在线", Toast.LENGTH_SHORT).show();
+                        } else {
+                            JSONObject j = new JSONObject(resp);
+                            JSONObject st = j.optJSONObject("status");
+                            applyVoiceprintStatusJson(st);
+                            if (j.optBoolean("ok", false)) {
+                                int cnt = st != null ? st.optInt("sampleCount", 0) : vpSampleCount;
+                                String said = j.optString("text", "");
+                                String msg = cnt >= 3
+                                    ? "✅ 已录第 " + cnt + " 句（" + said + "），声纹锁已自动开启！"
+                                    : "✅ 已录第 " + cnt + "/3 句（" + said + "），建议再录 " + (3 - cnt) + " 句";
+                                Toast.makeText(this, msg, Toast.LENGTH_LONG).show();
+                            } else {
+                                Toast.makeText(this, j.optString("error", "录入失败"), Toast.LENGTH_LONG).show();
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                });
+            }
+
+            mainHandler.post(() -> {
+                vpRecording = false;
+                btnVpEnroll.setEnabled(true);
+                btnVpEnroll.setText("录入主人声纹（点一下说 3 秒，建议录 3 句）");
+                btnVpEnroll.setBackground(roundedBg(Color.parseColor("#1D4ED8"), 10, 0));
+            });
+        }).start();
+    }
+
+    private void toggleVoiceprintLock() {
+        boolean next = !vpEnabled;
+        new Thread(() -> {
+            byte[] body = ("{\"enabled\":" + next + "}").getBytes(StandardCharsets.UTF_8);
+            String resp = requestVoiceApi("POST", "/api/console/voice/voiceprint/config", body, "application/json");
+            mainHandler.post(() -> {
+                if (resp == null) {
+                    Toast.makeText(this, "连接 Mac 失败", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                try {
+                    JSONObject j = new JSONObject(resp);
+                    applyVoiceprintStatusJson(j.optJSONObject("status"));
+                    if (!j.optBoolean("ok", false)) {
+                        Toast.makeText(this, j.optString("error", "切换失败"), Toast.LENGTH_SHORT).show();
+                    }
+                } catch (Throwable ignored) {}
+            });
+        }).start();
+    }
+
+    private void clearVoiceprintSamples() {
+        new Thread(() -> {
+            String resp = requestVoiceApi("DELETE", "/api/console/voice/voiceprint", null, null);
+            mainHandler.post(() -> {
+                if (resp == null) return;
+                try {
+                    JSONObject j = new JSONObject(resp);
+                    applyVoiceprintStatusJson(j.optJSONObject("status"));
+                    Toast.makeText(this, "已清空声纹样本", Toast.LENGTH_SHORT).show();
+                } catch (Throwable ignored) {}
+            });
+        }).start();
     }
 
     private void refreshBatteryButton() {

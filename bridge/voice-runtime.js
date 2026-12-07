@@ -74,6 +74,48 @@ function parseWakeTranscript(rawText) {
   return { matched: false, command: "", raw: txt };
 }
 
+function cosineSimilarity(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || a.length === 0 || a.length !== b.length) return 0;
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < a.length; i++) {
+    const x = Number(a[i]) || 0;
+    const y = Number(b[i]) || 0;
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  const denom = Math.sqrt(na) * Math.sqrt(nb);
+  return denom > 0 ? dot / denom : 0;
+}
+
+function scoreVoiceprint(embedding, samples) {
+  if (!Array.isArray(embedding) || embedding.length === 0 || !Array.isArray(samples) || samples.length === 0) {
+    return { score: 0, centroidSim: 0, maxSampleSim: 0 };
+  }
+  const dim = embedding.length;
+  const centroid = new Array(dim).fill(0);
+  let valid = 0;
+  let maxSampleSim = -1;
+  for (const item of samples) {
+    const emb = Array.isArray(item) ? item : item?.embedding;
+    if (!Array.isArray(emb) || emb.length !== dim) continue;
+    valid++;
+    for (let i = 0; i < dim; i++) centroid[i] += Number(emb[i]) || 0;
+    const sim = cosineSimilarity(embedding, emb);
+    if (sim > maxSampleSim) maxSampleSim = sim;
+  }
+  if (valid === 0) return { score: 0, centroidSim: 0, maxSampleSim: 0 };
+  const centroidSim = cosineSimilarity(embedding, centroid);
+  const score = Math.max(centroidSim, maxSampleSim * 0.96);
+  return {
+    score: Math.round(score * 1000) / 1000,
+    centroidSim: Math.round(centroidSim * 1000) / 1000,
+    maxSampleSim: Math.round(maxSampleSim * 1000) / 1000
+  };
+}
+
 function buildInstantAck(userText, { isStop = false, isPause = false, isResume = false, isScreen = "" } = {}) {
   if (isStop) return "好的，已经停下来了。";
   if (isPause) return "好的，先暂停一下。";
@@ -100,11 +142,136 @@ function createVoiceRuntime({
   const venvPython = path.join(bridgeDir, ".voice-venv", "bin", "python");
   const workerScript = path.join(bridgeDir, "scripts", "voice-worker.py");
   const cacheDir = path.join(dataDir, "voice-cache");
+  const modelsDir = path.join(dataDir, "voice-models");
+  const voiceprintFile = path.join(dataDir, "voiceprint.json");
+  const defaultThreshold = Math.max(0.3, Math.min(0.85, Number(process.env.VOICE_PRINT_THRESHOLD || 0.5)));
 
   let child = null;
   let readyPromise = null;
   let reqSeq = 0;
   const pending = new Map();
+  let voiceprintState = loadVoiceprintSync();
+  let lastVerify = null;
+
+  function loadVoiceprintSync() {
+    try {
+      const raw = JSON.parse(fsSync.readFileSync(voiceprintFile, "utf8"));
+      return {
+        enabled: Boolean(raw.enabled),
+        threshold: Math.max(0.3, Math.min(0.85, Number(raw.threshold) || defaultThreshold)),
+        samples: Array.isArray(raw.samples) ? raw.samples.filter((s) => Array.isArray(s?.embedding) && s.embedding.length > 0) : []
+      };
+    } catch {
+      return { enabled: false, threshold: defaultThreshold, samples: [] };
+    }
+  }
+
+  async function saveVoiceprint() {
+    await fs.mkdir(dataDir, { recursive: true });
+    await fs.writeFile(voiceprintFile, JSON.stringify(voiceprintState, null, 2), { mode: 0o600 });
+  }
+
+  function hasSpeakerModel() {
+    try {
+      if (!fsSync.existsSync(modelsDir)) return false;
+      return fsSync.readdirSync(modelsDir).some((f) => /speaker.*\.onnx$/i.test(f));
+    } catch {
+      return false;
+    }
+  }
+
+  function getVoiceprintStatus() {
+    const modelAvailable = isAvailable() && hasSpeakerModel();
+    const count = voiceprintState.samples.length;
+    return {
+      modelAvailable,
+      enabled: Boolean(modelAvailable && voiceprintState.enabled && count > 0),
+      rawEnabled: Boolean(voiceprintState.enabled),
+      threshold: voiceprintState.threshold,
+      sampleCount: count,
+      recommendedSamples: 3,
+      lastVerify
+    };
+  }
+
+  function verifyEmbedding(embedding) {
+    const st = getVoiceprintStatus();
+    if (!st.enabled) {
+      return { checked: false, allowed: true, score: 1, threshold: st.threshold };
+    }
+    if (!Array.isArray(embedding) || embedding.length === 0) {
+      // 过短的极短指令（<0.45s，如“停”）无法提稳定声纹：仅拒绝非急停指令，急停放行交给上层处理
+      return { checked: true, allowed: false, missingEmbedding: true, score: 0, threshold: st.threshold };
+    }
+    const { score, centroidSim, maxSampleSim } = scoreVoiceprint(embedding, voiceprintState.samples);
+    const allowed = score >= st.threshold;
+    lastVerify = { allowed, score, centroidSim, maxSampleSim, threshold: st.threshold, at: new Date().toISOString() };
+    return { checked: true, allowed, score, centroidSim, maxSampleSim, threshold: st.threshold };
+  }
+
+  async function enrollVoiceprintBuffer(audioBuf, ext = ".wav") {
+    if (!Buffer.isBuffer(audioBuf) || audioBuf.length < 1600) {
+      return { ok: false, error: "录音太短，请说一句完整的话（约 2–4 秒）", status: getVoiceprintStatus() };
+    }
+    const safeExt = /^[.a-zA-Z0-9]+$/.test(ext) ? ext : ".wav";
+    const tmpPath = path.join(os.tmpdir(), `voice-enroll-${Date.now()}-${crypto.randomBytes(4).toString("hex")}${safeExt}`);
+    await fs.writeFile(tmpPath, audioBuf);
+    try {
+      const res = await callWorker({ op: "embed", audioPath: tmpPath }, 20000);
+      if (!res || !res.ok || !Array.isArray(res.embedding)) {
+        const reason = res?.error === "audio_too_short"
+          ? "录音太短（少于 0.8 秒），请多说几个字"
+          : (res?.error || "声纹提取失败");
+        return { ok: false, error: reason, status: getVoiceprintStatus() };
+      }
+      voiceprintState.samples.push({
+        id: `vp_${Date.now()}_${crypto.randomBytes(2).toString("hex")}`,
+        text: String(res.text || ""),
+        durationSec: Number(res.durationSec || 0),
+        createdAt: new Date().toISOString(),
+        embedding: res.embedding
+      });
+      if (voiceprintState.samples.length > 10) {
+        voiceprintState.samples = voiceprintState.samples.slice(-10);
+      }
+      // 录满 3 条样本后自动开启声纹锁
+      if (voiceprintState.samples.length >= 3) {
+        voiceprintState.enabled = true;
+      }
+      await saveVoiceprint();
+      return {
+        ok: true,
+        text: res.text || "",
+        durationSec: res.durationSec || 0,
+        embedMs: res.embedMs || 0,
+        status: getVoiceprintStatus()
+      };
+    } finally {
+      fs.unlink(tmpPath).catch(() => {});
+    }
+  }
+
+  async function updateVoiceprintConfig({ enabled, threshold } = {}) {
+    if (typeof enabled === "boolean") {
+      if (enabled && voiceprintState.samples.length === 0) {
+        return { ok: false, error: "尚未录入主人声纹，请先录 3 句声音", status: getVoiceprintStatus() };
+      }
+      voiceprintState.enabled = enabled;
+    }
+    if (threshold !== undefined && Number.isFinite(Number(threshold))) {
+      voiceprintState.threshold = Math.max(0.3, Math.min(0.85, Number(threshold)));
+    }
+    await saveVoiceprint();
+    return { ok: true, status: getVoiceprintStatus() };
+  }
+
+  async function clearVoiceprint() {
+    voiceprintState.samples = [];
+    voiceprintState.enabled = false;
+    lastVerify = null;
+    await saveVoiceprint();
+    return { ok: true, status: getVoiceprintStatus() };
+  }
 
   function isAvailable() {
     return fsSync.existsSync(venvPython) && fsSync.existsSync(workerScript);
@@ -239,7 +406,8 @@ function createVoiceRuntime({
         "好的，先暂停一下。",
         "好的，继续执行。",
         "好的，这就开启黑屏。",
-        "好的，已经亮屏了。"
+        "好的，已经亮屏了。",
+        "抱歉，未识别为主人声音。"
       ];
       (async () => {
         for (const phrase of presetAcks) {
@@ -254,7 +422,7 @@ function createVoiceRuntime({
     }
   }
 
-  async function transcribeAudioBuffer(audioBuf, ext = ".wav") {
+  async function transcribeAudioBuffer(audioBuf, ext = ".wav", { withEmbedding = false } = {}) {
     if (!Buffer.isBuffer(audioBuf) || audioBuf.length < 200) {
       return { ok: true, text: "", elapsedMs: 0 };
     }
@@ -262,7 +430,7 @@ function createVoiceRuntime({
     const tmpPath = path.join(os.tmpdir(), `voice-in-${Date.now()}-${crypto.randomBytes(4).toString("hex")}${safeExt}`);
     await fs.writeFile(tmpPath, audioBuf);
     try {
-      return await callWorker({ op: "stt", audioPath: tmpPath }, 20000);
+      return await callWorker({ op: "stt", audioPath: tmpPath, withEmbedding: Boolean(withEmbedding) }, 20000);
     } finally {
       fs.unlink(tmpPath).catch(() => {});
     }
@@ -355,6 +523,11 @@ function createVoiceRuntime({
     transcribeAudioBuffer,
     synthesizeSpeech,
     getCachedAudioPath,
+    getVoiceprintStatus,
+    verifyEmbedding,
+    enrollVoiceprintBuffer,
+    updateVoiceprintConfig,
+    clearVoiceprint,
     stop,
     wakeWord,
     voiceName
@@ -364,6 +537,8 @@ function createVoiceRuntime({
 module.exports = {
   formatForSpeech,
   parseWakeTranscript,
+  cosineSimilarity,
+  scoreVoiceprint,
   buildInstantAck,
   createVoiceRuntime
 };

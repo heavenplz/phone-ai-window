@@ -1392,6 +1392,13 @@ public class FloatingWindowService extends Service {
         startActivity(i);
     }
 
+    public static void setMicPausedForEnroll(boolean paused) {
+        FloatingWindowService svc = activeInstance;
+        if (svc != null && svc.voiceController != null) {
+            svc.voiceController.setPausedForEnroll(paused);
+        }
+    }
+
     public static void deliverPickedImages(List<String> dataUrls) {
         FloatingWindowService svc = activeInstance;
         if (svc == null) return;

@@ -2,7 +2,18 @@
 
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const { formatForSpeech, buildInstantAck, parseWakeTranscript } = require("../voice-runtime");
+const { formatForSpeech, buildInstantAck, parseWakeTranscript, scoreVoiceprint } = require("../voice-runtime");
+
+test("scoreVoiceprint distinguishes owner embeddings from stranger embeddings", () => {
+  const samples = [
+    { embedding: [0.9, 0.4, 0.1, 0.1] },
+    { embedding: [0.88, 0.45, 0.12, 0.08] }
+  ];
+  const owner = scoreVoiceprint([0.89, 0.42, 0.11, 0.09], samples);
+  const stranger = scoreVoiceprint([0.1, 0.2, 0.9, 0.4], samples);
+  assert.ok(owner.score > 0.95);
+  assert.ok(stranger.score < 0.45);
+});
 
 test("parseWakeTranscript matches 大白大白 and extracts one-breath commands without false positives", () => {
   assert.deepEqual(parseWakeTranscript("大白大白"), { matched: true, command: "", raw: "大白大白" });

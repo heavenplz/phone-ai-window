@@ -5,7 +5,9 @@ Persistent stdin/stdout JSONL voice worker for feishu-codex-bridge.
 - TTS: edge-tts neural Chinese voice (with macOS `say` + ffmpeg offline fallback)
 """
 import asyncio
+import concurrent.futures
 import json
+import math
 import os
 import re
 import struct
@@ -26,6 +28,51 @@ DEFAULT_RATE = os.environ.get("VOICE_TTS_RATE", "+6%")
 
 _asr = None
 _asr_model_dir = None
+_spk = None
+_pool = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+
+
+def find_speaker_model() -> Path | None:
+    env_p = os.environ.get("VOICE_SPEAKER_MODEL", "").strip()
+    if env_p and Path(env_p).exists():
+        return Path(env_p)
+    if MODELS_ROOT.exists():
+        for pat in ("3dspeaker_speech_campplus_*.onnx", "3dspeaker_speech_eres2net*.onnx", "*speaker*.onnx"):
+            for cand in sorted(MODELS_ROOT.glob(pat), reverse=True):
+                if cand.is_file():
+                    return cand
+    return None
+
+
+def get_speaker_extractor():
+    global _spk
+    if _spk is not None:
+        return _spk
+    model_path = find_speaker_model()
+    if model_path is None:
+        return None
+    cfg = sherpa_onnx.SpeakerEmbeddingExtractorConfig(
+        model=str(model_path),
+        num_threads=2,
+        debug=False,
+        provider="cpu",
+    )
+    _spk = sherpa_onnx.SpeakerEmbeddingExtractor(cfg)
+    return _spk
+
+
+def extract_embedding_from_samples(samples, sr):
+    ext = get_speaker_extractor()
+    if ext is None or len(samples) < int(sr * 0.45):
+        return None, 0
+    t0 = time.time()
+    st = ext.create_stream()
+    st.accept_waveform(sr, samples)
+    st.input_finished()
+    emb = list(ext.compute(st))
+    norm = math.sqrt(sum(x * x for x in emb)) or 1.0
+    unit = [round(x / norm, 6) for x in emb]
+    return unit, int((time.time() - t0) * 1000)
 
 
 def find_sense_voice_dir() -> Path | None:
@@ -121,17 +168,74 @@ def handle_stt(req: dict) -> dict:
     if not audio_path.exists():
         return {"ok": False, "error": "audio_file_missing"}
     samples, sr = read_wav_16k_mono(audio_path)
+    duration_sec = round(len(samples) / float(sr or 16000), 2)
     if len(samples) < int(sr * 0.15):
-        return {"ok": True, "text": "", "elapsedMs": int((time.time() - t0) * 1000)}
+        return {"ok": True, "text": "", "durationSec": duration_sec, "elapsedMs": int((time.time() - t0) * 1000)}
+
+    want_emb = bool(req.get("withEmbedding")) and find_speaker_model() is not None
     asr = get_asr()
-    st = asr.create_stream()
-    st.accept_waveform(sr, samples)
-    asr.decode_stream(st)
-    text = clean_transcript(st.result.text)
-    return {
+
+    def run_asr():
+        st = asr.create_stream()
+        st.accept_waveform(sr, samples)
+        asr.decode_stream(st)
+        return st.result.text
+
+    if want_emb:
+        # 并行跑 SenseVoice + 3D-Speaker 声纹提取，耗时被 STT 完全盖住（额外延迟几乎为 0ms）
+        f_asr = _pool.submit(run_asr)
+        f_emb = _pool.submit(extract_embedding_from_samples, samples, sr)
+        raw_text = f_asr.result()
+        embedding, embed_ms = f_emb.result()
+    else:
+        raw_text = run_asr()
+        embedding, embed_ms = None, 0
+
+    text = clean_transcript(raw_text)
+    resp = {
         "ok": True,
         "text": text,
-        "rawText": st.result.text,
+        "rawText": raw_text,
+        "durationSec": duration_sec,
+        "elapsedMs": int((time.time() - t0) * 1000),
+    }
+    if embedding is not None:
+        resp["embedding"] = embedding
+        resp["embedMs"] = embed_ms
+    return resp
+
+
+def handle_embed(req: dict) -> dict:
+    t0 = time.time()
+    audio_path = Path(req["audioPath"])
+    if not audio_path.exists():
+        return {"ok": False, "error": "audio_file_missing"}
+    samples, sr = read_wav_16k_mono(audio_path)
+    duration_sec = round(len(samples) / float(sr or 16000), 2)
+    if len(samples) < int(sr * 0.8):
+        return {"ok": False, "error": "audio_too_short", "durationSec": duration_sec}
+    if find_speaker_model() is None:
+        return {"ok": False, "error": "speaker_model_missing"}
+
+    asr = get_asr()
+    def run_asr():
+        st = asr.create_stream()
+        st.accept_waveform(sr, samples)
+        asr.decode_stream(st)
+        return clean_transcript(st.result.text)
+
+    f_asr = _pool.submit(run_asr)
+    f_emb = _pool.submit(extract_embedding_from_samples, samples, sr)
+    text = f_asr.result()
+    embedding, embed_ms = f_emb.result()
+    if not embedding:
+        return {"ok": False, "error": "embedding_failed", "durationSec": duration_sec}
+    return {
+        "ok": True,
+        "embedding": embedding,
+        "text": text,
+        "durationSec": duration_sec,
+        "embedMs": embed_ms,
         "elapsedMs": int((time.time() - t0) * 1000),
     }
 
@@ -192,7 +296,11 @@ def handle_tts(req: dict) -> dict:
 
 def main():
     # Pre-warm SenseVoice in background only when asked via warm op (keeps boot instant)
-    sys.stdout.write(json.dumps({"ready": True, "hasSenseVoice": find_sense_voice_dir() is not None}) + "\n")
+    sys.stdout.write(json.dumps({
+        "ready": True,
+        "hasSenseVoice": find_sense_voice_dir() is not None,
+        "hasSpeakerModel": find_speaker_model() is not None,
+    }) + "\n")
     sys.stdout.flush()
 
     for line in sys.stdin:
@@ -205,12 +313,19 @@ def main():
             req_id = req.get("id")
             op = req.get("op")
             if op == "ping":
-                resp = {"ok": True, "hasSenseVoice": find_sense_voice_dir() is not None}
+                resp = {
+                    "ok": True,
+                    "hasSenseVoice": find_sense_voice_dir() is not None,
+                    "hasSpeakerModel": find_speaker_model() is not None,
+                }
             elif op == "warm":
                 get_asr()
-                resp = {"ok": True, "warmed": True}
+                get_speaker_extractor()
+                resp = {"ok": True, "warmed": True, "hasSpeakerModel": find_speaker_model() is not None}
             elif op == "stt":
                 resp = handle_stt(req)
+            elif op == "embed":
+                resp = handle_embed(req)
             elif op == "tts":
                 resp = handle_tts(req)
             else:
