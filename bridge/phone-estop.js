@@ -507,11 +507,31 @@ async function restorePhoneIme({
 }
 
 async function ensurePhoneReverseTunnel({ adbBin = "adb", preferredSerial = "", port = 4370 } = {}) {
-  const targetSerial = await resolveTargetSerial(adbBin, preferredSerial);
-  if (!targetSerial) return { ok: false, serial: "", error: "no_device" };
+  const devRes = await execAdb(adbBin, ["devices"], 3000);
+  if (!devRes.ok) return { ok: false, serial: "", serials: [], error: devRes.error || "adb_failed" };
+  const devices = parseAdbDevices(devRes.stdout);
+  if (devices.length === 0) return { ok: false, serial: "", serials: [], error: "no_device" };
+
+  // 给所有在线设备（USB + 无线）同时建立反向隧道，避免插上 USB 时只给失效无线设备建隧道
   const p = Number(port) || 4370;
-  const res = await execAdb(adbBin, ["-s", targetSerial, "reverse", `tcp:${p}`, `tcp:${p}`], 4000);
-  return { ok: res.ok, serial: targetSerial, port: p, error: res.ok ? "" : (res.stderr || res.error).trim() };
+  const succeeded = [];
+  let lastError = "";
+  for (const serial of devices) {
+    const res = await execAdb(adbBin, ["-s", serial, "reverse", `tcp:${p}`, `tcp:${p}`], 3500);
+    if (res.ok) {
+      succeeded.push(serial);
+    } else {
+      lastError = (res.stderr || res.error).trim();
+    }
+  }
+  const primary = pickAdbSerial(succeeded, preferredSerial) || succeeded[0] || "";
+  return {
+    ok: succeeded.length > 0,
+    serial: primary,
+    serials: succeeded,
+    port: p,
+    error: succeeded.length > 0 ? "" : (lastError || "reverse_failed")
+  };
 }
 
 module.exports = {

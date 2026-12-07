@@ -9,8 +9,10 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.app.Service;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
@@ -94,11 +96,13 @@ public class FloatingWindowService extends Service {
     private int currentUnread = 0;
     private boolean currentBlackScreen = false;
     private boolean currentPhoneConnected = true;
+    private volatile boolean webViewOnErrorPage = false;
     private String currentQuotaShort = "";
     private String latestFinishedAt = "";
     private String seenFinishedAt = "";
     private String lastNotifText = "";
     private ScheduledExecutorService statusPoller;
+    private BroadcastReceiver usbReconnectReceiver;
 
     @Override
     public IBinder onBind(Intent intent) {
@@ -121,6 +125,7 @@ public class FloatingWindowService extends Service {
             restoreWindow();
         }
         startNativeStatusPoller();
+        registerUsbReconnectReceiver();
     }
 
     @Override
@@ -159,6 +164,10 @@ public class FloatingWindowService extends Service {
         if (statusPoller != null) {
             try { statusPoller.shutdownNow(); } catch (Throwable ignored) {}
             statusPoller = null;
+        }
+        if (usbReconnectReceiver != null) {
+            try { unregisterReceiver(usbReconnectReceiver); } catch (Throwable ignored) {}
+            usbReconnectReceiver = null;
         }
         try {
             if (webView != null) {
@@ -405,13 +414,25 @@ public class FloatingWindowService extends Service {
         webView.addJavascriptInterface(new FloatJsBridge(), "AndroidFloat");
         webView.setWebViewClient(new WebViewClient() {
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    webViewOnErrorPage = false;
+                }
+            }
+
+            @Override
             public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
+                if (failingUrl != null && !failingUrl.startsWith(AppConfig.getServerUrl(FloatingWindowService.this))) {
+                    return;
+                }
+                webViewOnErrorPage = true;
+                currentPhoneConnected = false;
+                refreshVisualBadges();
                 String html = "<html><body style='background:#0b101b;color:#f1f5f9;font-family:sans-serif;padding:24px'>"
-                    + "<h3 style='color:#fca5a5'>无法连接到 Mac 控制服务</h3>"
-                    + "<p style='color:#94a3b8;font-size:13px'>地址: " + AppConfig.getServerUrl(FloatingWindowService.this) + "</p>"
-                    + "<p style='color:#94a3b8;font-size:13px'>原因: " + description + "</p>"
-                    + "<p style='color:#cbd5e1;font-size:13px'>请确认手机 Tailscale 与 Mac 端服务正常运行，可点下方一键拉起 Tailscale 后自动重连：</p>"
-                    + "<button onclick=\"AndroidFloat.startTailscale()\" style='margin-top:12px;background:#0284c7;color:#fff;border:none;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600'>一键启动 Tailscale</button>"
+                    + "<h3 style='color:#93c5fd'>连接已断开，正在自动重连…</h3>"
+                    + "<p style='color:#94a3b8;font-size:13px'>插上 USB 线或保持 Tailscale 在线后，约 3–5 秒会自动恢复，无需手动刷新。</p>"
+                    + "<p style='color:#64748b;font-size:12px'>地址: " + AppConfig.getServerUrl(FloatingWindowService.this) + " (" + description + ")</p>"
+                    + "<button onclick=\"AndroidFloat.startTailscale()\" style='margin-top:12px;background:#0284c7;color:#fff;border:none;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600'>无线外出时：一键连TS</button>"
                     + "</body></html>";
                 view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
             }
@@ -853,12 +874,41 @@ public class FloatingWindowService extends Service {
         }
     }
 
+    private void registerUsbReconnectReceiver() {
+        try {
+            usbReconnectReceiver = new BroadcastReceiver() {
+                @Override
+                public void onReceive(Context context, Intent intent) {
+                    // 插上 USB 线后延迟 2s 和 5s 主动触发恢复检查
+                    Runnable kick = () -> {
+                        if (webView == null) return;
+                        if (webViewOnErrorPage) {
+                            webView.loadUrl(AppConfig.buildConsoleUrl(FloatingWindowService.this));
+                        } else {
+                            webView.evaluateJavascript("window.__autoReconnectNow && window.__autoReconnectNow()", null);
+                        }
+                    };
+                    mainHandler.postDelayed(kick, 2000);
+                    mainHandler.postDelayed(kick, 5000);
+                }
+            };
+            IntentFilter filter = new IntentFilter();
+            filter.addAction(Intent.ACTION_POWER_CONNECTED);
+            filter.addAction("android.hardware.usb.action.USB_STATE");
+            if (Build.VERSION.SDK_INT >= 33) {
+                registerReceiver(usbReconnectReceiver, filter, Context.RECEIVER_EXPORTED);
+            } else {
+                registerReceiver(usbReconnectReceiver, filter);
+            }
+        } catch (Throwable ignored) {}
+    }
+
     private void startNativeStatusPoller() {
         if (statusPoller != null) return;
         statusPoller = Executors.newSingleThreadScheduledExecutor();
         statusPoller.scheduleWithFixedDelay(() -> {
-            // 最小化时 WebView 可能被 Chromium 暂停 JS/SSE，原生轮询保证悬浮球状态 1.5s 内自动刷新
-            if (!isMinimized) return;
+            // 最小化时持续刷新圆点；展开但处于断线/错误页时也自动探测，连上瞬间自动恢复
+            if (!isMinimized && !webViewOnErrorPage && currentPhoneConnected) return;
             HttpURLConnection conn = null;
             try {
                 String baseUrl = AppConfig.getServerUrl(FloatingWindowService.this);
@@ -866,12 +916,12 @@ public class FloatingWindowService extends Service {
                 URL url = new URL(baseUrl + "/api/console/state?messages=0");
                 conn = (HttpURLConnection) url.openConnection();
                 conn.setRequestMethod("GET");
-                conn.setConnectTimeout(2000);
-                conn.setReadTimeout(2000);
+                conn.setConnectTimeout(1800);
+                conn.setReadTimeout(1800);
                 if (tok != null && !tok.isEmpty()) {
                     conn.setRequestProperty("X-Console-Token", tok);
                 }
-                if (conn.getResponseCode() != 200) return;
+                if (conn.getResponseCode() != 200) throw new RuntimeException("http_" + conn.getResponseCode());
                 StringBuilder sb = new StringBuilder();
                 try (BufferedReader br = new BufferedReader(
                     new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
@@ -888,16 +938,26 @@ public class FloatingWindowService extends Service {
                 boolean bsActive = bs != null && bs.optBoolean("active", false);
 
                 mainHandler.post(() -> {
+                    boolean wasDisconnected = !currentPhoneConnected || webViewOnErrorPage;
+                    currentPhoneConnected = true;
+                    if (webViewOnErrorPage && webView != null) {
+                        webViewOnErrorPage = false;
+                        webView.loadUrl(AppConfig.buildConsoleUrl(FloatingWindowService.this));
+                    } else if (wasDisconnected && webView != null && !isMinimized) {
+                        webView.evaluateJavascript("window.__autoReconnectNow && window.__autoReconnectNow()", null);
+                    }
                     if (!isMinimized) {
                         if (!finAt.isEmpty()) {
                             latestFinishedAt = finAt;
                             seenFinishedAt = finAt;
                         }
+                        if (wasDisconnected) refreshVisualBadges();
                         return;
                     }
                     boolean justFinished = ("running".equals(currentStatus) && "idle".equals(st))
                         || (!finAt.isEmpty() && !finAt.equals(latestFinishedAt) && !finAt.equals(seenFinishedAt));
-                    boolean changed = !st.equals(currentStatus)
+                    boolean changed = wasDisconnected
+                        || !st.equals(currentStatus)
                         || bsActive != currentBlackScreen
                         || !step.equals(currentShortLabel)
                         || !finAt.equals(latestFinishedAt)
@@ -920,6 +980,12 @@ public class FloatingWindowService extends Service {
                     }
                 });
             } catch (Throwable ignored) {
+                mainHandler.post(() -> {
+                    if (currentPhoneConnected) {
+                        currentPhoneConnected = false;
+                        refreshVisualBadges();
+                    }
+                });
             } finally {
                 if (conn != null) conn.disconnect();
             }

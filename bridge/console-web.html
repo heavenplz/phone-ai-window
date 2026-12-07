@@ -378,6 +378,9 @@ let taskStartClientMs = 0;
 let loadSeq = 0;
 let loadAbortController = null;
 let lastSessionListKey = "";
+let isOffline = false;
+let autoReconnectTimer = null;
+let autoReconnectInFlight = false;
 
 function apiHeaders(extra = {}) {
   const h = { "Content-Type": "application/json", ...extra };
@@ -754,29 +757,75 @@ async function loadState(includePhone = false) {
     if (seq !== loadSeq || targetSid !== currentSessionId) return null;
     clearRenderedMessages();
     (snap.messages || []).forEach(appendMessageEl);
+    stopAutoReconnect();
     renderState(snap);
     if (snap.phone) renderPhone(snap.phone);
     return snap;
   } catch (err) {
     if (err?.name === "AbortError" || seq !== loadSeq) return null;
-    const tickerBar = document.getElementById("tickerBar");
-    if (tickerBar) tickerBar.classList.remove("hidden");
-    const tt = document.getElementById("tickerText");
-    if (window.AndroidFloat && typeof window.AndroidFloat.startTailscale === "function") {
-      tt.innerHTML = `⚠️ 连接失败：${esc(err.message)} <button type="button" onclick="event.stopPropagation(); AndroidFloat.startTailscale();" style="margin-left:6px;background:#0284c7;color:#fff;border:none;border-radius:6px;padding:2px 8px;font-size:11px;font-weight:600">一键连TS</button>`;
-    } else {
-      tt.textContent = "⚠️ 连接失败：" + err.message;
-    }
+    startAutoReconnect(err.message || "连接已断开");
     return null;
   }
 }
 
+function startAutoReconnect(reason = "") {
+  isOffline = true;
+  renderPhone({ activeSerial: "" });
+  const tickerBar = document.getElementById("tickerBar");
+  if (tickerBar) tickerBar.classList.remove("hidden");
+  const tt = document.getElementById("tickerText");
+  if (tt) {
+    const tsBtn = (window.AndroidFloat && typeof window.AndroidFloat.startTailscale === "function")
+      ? ` <button type="button" onclick="event.stopPropagation(); AndroidFloat.startTailscale();" style="margin-left:6px;background:#0284c7;color:#fff;border:none;border-radius:6px;padding:2px 8px;font-size:11px;font-weight:600">一键连TS</button>`
+      : "";
+    tt.innerHTML = `🔄 连接中断，正在自动重连…${tsBtn}`;
+  }
+  if (!autoReconnectTimer) {
+    autoReconnectTimer = setInterval(tryAutoRecover, 2500);
+  }
+}
+
+function stopAutoReconnect() {
+  isOffline = false;
+  if (autoReconnectTimer) {
+    clearInterval(autoReconnectTimer);
+    autoReconnectTimer = null;
+  }
+}
+
+async function tryAutoRecover() {
+  if (autoReconnectInFlight) return;
+  autoReconnectInFlight = true;
+  try {
+    const snap = await loadState(true);
+    if (snap) {
+      stopAutoReconnect();
+      connectSSE();
+      refreshQuota(false);
+    }
+  } finally {
+    autoReconnectInFlight = false;
+  }
+}
+
+window.__autoReconnectNow = function() {
+  if (isOffline || !sse || sse.readyState === EventSource.CLOSED) {
+    tryAutoRecover();
+  }
+};
+
 async function refreshPhone() {
   try {
     const res = await api("/api/console/phone/status", null, "GET", { timeoutMs: 6000 });
+    if (isOffline) {
+      tryAutoRecover();
+      return;
+    }
     if (res.phone) renderPhone(res.phone);
     if (res.blackScreen) renderState({ blackScreen: res.blackScreen });
-  } catch {}
+  } catch {
+    startAutoReconnect("网络中断");
+  }
 }
 
 function connectSSE() {
@@ -785,8 +834,16 @@ function connectSSE() {
   const q = new URLSearchParams({ sessionId: currentSessionId });
   if (TOKEN) q.set("token", TOKEN);
   sse = new EventSource(`/api/console/events?${q.toString()}`);
-  sse.onopen = () => {};
-  sse.onerror = () => {};
+  sse.onopen = () => {
+    if (isOffline) tryAutoRecover();
+  };
+  sse.onerror = () => {
+    if (!isOffline) {
+      // 探测一下连接是否真断了；若真断则立刻进入自动重连循环
+      api("/api/console/state?messages=0", null, "GET", { timeoutMs: 3000 })
+        .catch(() => startAutoReconnect("连接断开"));
+    }
+  };
   sse.onmessage = (ev) => {
     try {
       const msg = JSON.parse(ev.data);
@@ -909,7 +966,13 @@ async function sendChat(interrupt = false) {
     if (res.userMessage) appendMessageEl(res.userMessage);
     if (res.state) renderState(res.state);
   } catch (err) {
-    alert("发送失败: " + err.message);
+    // 断线发送失败时保留输入内容不丢失，并自动触发重连
+    if (!inp.value && text) inp.value = text;
+    if (imgs.length > 0 && pendingImages.length === 0) {
+      pendingImages = imgs;
+      renderPendingImages();
+    }
+    startAutoReconnect(err.message || "发送失败");
   }
 }
 

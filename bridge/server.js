@@ -179,9 +179,12 @@ function startPhoneReverseTunnelLoop() {
       }
       if (!res.ok) {
         lastReverseSerial = "";
-      } else if (res.serial !== lastReverseSerial) {
-        lastReverseSerial = res.serial;
-        console.log(`Phone ADB reverse tunnel ready: phone 127.0.0.1:${PORT} -> Mac 127.0.0.1:${PORT} (${res.serial})`);
+      } else {
+        const key = (res.serials && res.serials.length ? res.serials.join(",") : res.serial);
+        if (key !== lastReverseSerial) {
+          lastReverseSerial = key;
+          console.log(`Phone ADB reverse tunnel ready: phone 127.0.0.1:${PORT} -> Mac 127.0.0.1:${PORT} (${key})`);
+        }
       }
     } catch {
     } finally {
@@ -189,7 +192,7 @@ function startPhoneReverseTunnelLoop() {
     }
   };
   syncReverse();
-  const timer = setInterval(syncReverse, 15000);
+  const timer = setInterval(syncReverse, 5000);
   timer.unref();
 }
 
