@@ -292,7 +292,7 @@ public class FloatingWindowService extends Service {
             ? new Notification.Builder(this, CHANNEL_ID)
             : new Notification.Builder(this);
 
-        return b.setSmallIcon(R.drawable.ic_launcher)
+        return b.setSmallIcon(R.drawable.ic_stat_ai)
             .setContentTitle("AI 悬浮控制窗")
             .setContentText(statusText)
             .setOngoing(true)
