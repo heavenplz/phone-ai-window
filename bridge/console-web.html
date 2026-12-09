@@ -141,6 +141,27 @@
   .s-pill.active { background: rgba(59,130,246,0.22); color: #bfdbfe; border-color: rgba(59,130,246,0.45); font-weight: 600; }
   .s-pill.action { background: transparent; border: 1px dashed var(--border); color: var(--muted); }
   .s-pill.auto-on { background: rgba(139,92,246,0.22); color: #ddd6fe; border-color: rgba(139,92,246,0.45); }
+  .s-pill-group {
+    flex-shrink: 0; display: inline-flex; align-items: center; border-radius: 999px;
+    background: var(--surface2); border: 1px solid transparent; overflow: hidden;
+  }
+  .s-pill-group.active {
+    background: rgba(59,130,246,0.22); border-color: rgba(59,130,246,0.45);
+  }
+  .s-tab-btn {
+    border: none; background: transparent; color: var(--muted); font-size: 12px; font-family: inherit;
+    padding: 5px 4px 5px 11px; cursor: pointer; line-height: 1.2; white-space: nowrap;
+    touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  }
+  .s-pill-group.active .s-tab-btn { color: #bfdbfe; font-weight: 600; }
+  .s-tab-close {
+    border: none; background: transparent; color: rgba(148,163,184,0.85); font-size: 13.5px; font-weight: 700;
+    padding: 4px 8px 4px 5px; cursor: pointer; line-height: 1.1;
+    display: inline-flex; align-items: center; justify-content: center;
+    touch-action: manipulation; -webkit-tap-highlight-color: transparent;
+  }
+  .s-pill-group.active .s-tab-close { color: #93c5fd; }
+  .s-tab-close:active { color: #fca5a5; background: rgba(239,68,68,0.28); }
 
   /* Chat list */
   .chat-scroll {
@@ -270,9 +291,37 @@
 
   /* Footer composer */
   .footer {
-    flex-shrink: 0; background: var(--surface); border-top: 1px solid var(--border);
+    position: relative; flex-shrink: 0; background: var(--surface); border-top: 1px solid var(--border);
     padding: 7px 9px calc(8px + env(safe-area-inset-bottom));
   }
+  .voice-hud {
+    display: none; position: absolute; left: 12px; right: 12px; bottom: calc(100% + 8px); z-index: 50;
+    align-items: center; justify-content: center; gap: 10px;
+    padding: 9px 14px; border-radius: 12px; pointer-events: none;
+    background: rgba(8, 47, 73, 0.94); border: 1px solid rgba(34, 211, 238, 0.65);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    color: #ecfeff; backdrop-filter: blur(6px);
+  }
+  .voice-hud.show { display: flex; }
+  .voice-hud.cancel {
+    background: rgba(127, 29, 29, 0.95); border-color: rgba(248, 113, 113, 0.75); color: #fee2e2;
+  }
+  .voice-hud.info {
+    background: rgba(15, 23, 42, 0.94); border-color: rgba(148, 163, 184, 0.45); color: #e2e8f0;
+  }
+  .voice-hud.ok {
+    background: rgba(6, 78, 59, 0.94); border-color: rgba(52, 211, 153, 0.65); color: #d1fae5;
+  }
+  .voice-hud-dot {
+    width: 10px; height: 10px; border-radius: 50%; background: #22d3ee; flex-shrink: 0;
+    animation: pulse 0.9s infinite;
+  }
+  .voice-hud.cancel .voice-hud-dot { background: #f87171; animation: none; }
+  .voice-hud.info .voice-hud-dot { background: #60a5fa; animation: none; }
+  .voice-hud.ok .voice-hud-dot { background: #34d399; animation: none; }
+  .voice-hud-main { display: flex; flex-direction: column; align-items: center; line-height: 1.3; }
+  .voice-hud-title { font-size: 13.5px; font-weight: 700; }
+  .voice-hud-sub { font-size: 11.5px; opacity: 0.85; margin-top: 2px; }
   .chips {
     display: flex; gap: 5px; overflow-x: auto; padding-bottom: 6px;
   }
@@ -287,8 +336,23 @@
     flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border);
     border-radius: 10px; padding: 8px 10px; font-size: 14px; line-height: 1.35;
     resize: none; max-height: 90px; outline: none; font-family: inherit;
+    transition: background .12s, border-color .12s, box-shadow .12s;
   }
+  .composer::placeholder { color: #64748b; }
   .composer:focus { border-color: var(--blue); }
+  .composer.voice-empty {
+    touch-action: none;
+  }
+  .composer.voice-holding {
+    background: rgba(8, 145, 178, 0.24); border-color: #22d3ee;
+    box-shadow: 0 0 0 2px rgba(34, 211, 238, 0.25);
+    user-select: none; -webkit-user-select: none;
+  }
+  .composer.voice-cancel {
+    background: rgba(185, 28, 28, 0.26); border-color: #f87171;
+    box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.25);
+    user-select: none; -webkit-user-select: none;
+  }
   .send-btn { height: 38px; padding: 0 14px; border-radius: 10px; flex-shrink: 0; }
 </style>
 </head>
@@ -326,7 +390,7 @@
       <div>通用手机 AI 控制窗已连接 Mac（Gemini）。</div>
       <div style="margin-top:4px;color:#cbd5e1;font-size:12.5px">
         • 可直接下令操作手机任意 App（微信回复、总结群聊、处理闲鱼、查资料等）<br/>
-        • 执行中发新消息直接介入切换；点击窗口外部自动最小化成悬浮圆点，点圆点 0 延迟恢复
+        • 按住底部输入栏即可说话（上滑取消），轻点打字；点击窗口外部自动最小化成悬浮圆点
       </div>
     </div>
     <div class="working-card" id="workingCard">
@@ -336,6 +400,13 @@
   </div>
 
   <div class="footer">
+    <div class="voice-hud" id="voiceHud">
+      <span class="voice-hud-dot"></span>
+      <div class="voice-hud-main">
+        <div class="voice-hud-title" id="voiceHudTitle">正在说话</div>
+        <div class="voice-hud-sub" id="voiceHudSub">松开发送 · 上滑取消</div>
+      </div>
+    </div>
     <div class="img-preview-bar" id="imgPreviewBar"></div>
     <input type="file" id="fileGallery" accept="image/*" multiple style="display:none" onchange="onBrowserFiles(this)" />
     <input type="file" id="fileCamera" accept="image/*" capture="environment" style="display:none" onchange="onBrowserFiles(this)" />
@@ -482,9 +553,16 @@ function syncNativeFloat(shortLabel) {
   }
 }
 
+function syncActiveSessionToNative() {
+  if (window.AndroidFloat && typeof window.AndroidFloat.setActiveSession === "function") {
+    try { window.AndroidFloat.setActiveSession(currentSessionId || "main"); } catch {}
+  }
+}
+
 window.__isMinimized = false;
 window.__onWindowMinimized = function() {
   window.__isMinimized = true;
+  if (typeof abortHoldVoiceUi === "function") abortHoldVoiceUi(true);
 };
 window.__onWindowRestored = function() {
   window.__isMinimized = false;
@@ -626,13 +704,15 @@ function renderState(snap) {
     btnScreen.classList.remove("lit");
   }
 
-  // Live working card + ticker (空闲无步骤时自动隐藏，不重复显示“待机”)
+  // Live working card + ticker (空闲无步骤时自动隐藏，避让等待锁屏时保持可见提示)
   const curStep = state.activeTask?.currentStep || "";
   const liveSteps = state.activeTask?.liveSteps || [];
+  const waitingForLock = Boolean(state.autoYield && state.autoYield.waitingForLock);
   const tickerBar = document.getElementById("tickerBar");
-  if (isRunning || liveSteps.length > 0) {
+  if (isRunning || liveSteps.length > 0 || waitingForLock) {
     tickerBar.classList.remove("hidden");
-    document.getElementById("tickerText").textContent = (isRunning ? "🔵 " : "⚡ ") + (curStep || "处理中…");
+    const prefix = isRunning ? "🔵 " : waitingForLock ? "👋 " : "⚡ ";
+    document.getElementById("tickerText").textContent = prefix + (curStep || "处理中…");
   } else {
     tickerBar.classList.add("hidden");
     document.getElementById("stepsDrawer").classList.remove("open");
@@ -652,8 +732,16 @@ function renderState(snap) {
     wc.classList.remove("show");
   }
 
+  // 若当前会话已在别处被删除，自动回退主控制窗
+  if (Array.isArray(state.sessions) && state.sessions.length > 0 && !state.sessions.some(s => s.id === currentSessionId)) {
+    currentSessionId = "main";
+    localStorage.setItem("console_session_id", "main");
+    syncActiveSessionToNative();
+    setTimeout(() => loadState(false), 30);
+  }
+
   renderSessions();
-  syncNativeFloat(isRunning ? curStep : state.paused ? "已暂停" : "待机");
+  syncNativeFloat(isRunning ? curStep : waitingForLock ? "避让·锁屏续跑" : state.paused ? "已暂停" : "待机");
 }
 
 function renderSteps(steps) {
@@ -677,25 +765,38 @@ function renderSessions() {
   if (!bar) return;
   const list = state.sessions || [];
   const autoBs = Boolean(state.blackScreen && state.blackScreen.auto);
+  const autoYield = state.autoYield ? Boolean(state.autoYield.enabled) : true;
   const listKey = list.map(s => `${s.id}:${s.title}`).join("|");
 
   // 仅当会话列表变化时才重建 DOM，避免 SSE 刷新打断点击或重置横向滚动位置
   if (listKey !== lastSessionListKey) {
     lastSessionListKey = listKey;
     const prevScroll = bar.scrollLeft;
-    let html = list.map(s =>
-      `<button type="button" class="s-pill" data-sid="${esc(s.id)}">${esc(s.title)}</button>`
-    ).join("");
+    let html = list.map(s => {
+      if (s.id === "main") {
+        return `<button type="button" class="s-pill" data-sid="${esc(s.id)}">${esc(s.title)}</button>`;
+      }
+      return `<span class="s-pill-group" data-sid="${esc(s.id)}">`
+        + `<button type="button" class="s-tab-btn" data-sid="${esc(s.id)}">${esc(s.title)}</button>`
+        + `<button type="button" class="s-tab-close" data-close-sid="${esc(s.id)}" title="关闭窗口" aria-label="关闭 ${esc(s.title)}">×</button>`
+        + `</span>`;
+    }).join("");
     html += `<button type="button" class="s-pill action" data-act="new">+ 新会话</button>`;
     html += `<button type="button" class="s-pill action" data-act="clear">清空</button>`;
+    html += `<button type="button" class="s-pill action" data-act="autoYield">自动避让:开</button>`;
     html += `<button type="button" class="s-pill action" data-act="autoBs">自动黑屏:关</button>`;
     bar.innerHTML = html;
     bar.scrollLeft = prevScroll;
   }
 
-  bar.querySelectorAll("button[data-sid]").forEach(btn => {
-    btn.classList.toggle("active", btn.dataset.sid === currentSessionId);
+  bar.querySelectorAll(".s-pill[data-sid], .s-pill-group[data-sid]").forEach(el => {
+    el.classList.toggle("active", el.dataset.sid === currentSessionId);
   });
+  const yieldBtn = bar.querySelector('button[data-act="autoYield"]');
+  if (yieldBtn) {
+    yieldBtn.className = `s-pill ${autoYield ? "auto-on" : "action"}`;
+    yieldBtn.textContent = autoYield ? "自动避让:开" : "自动避让:关";
+  }
   const autoBtn = bar.querySelector('button[data-act="autoBs"]');
   if (autoBtn) {
     autoBtn.className = `s-pill ${autoBs ? "auto-on" : "action"}`;
@@ -704,15 +805,26 @@ function renderSessions() {
 }
 
 document.getElementById("sessionBar").addEventListener("click", (e) => {
-  const btn = e.target.closest("button.s-pill");
-  if (!btn) return;
-  if (btn.dataset.sid) {
-    switchSession(btn.dataset.sid);
-  } else if (btn.dataset.act === "new") {
+  const closeBtn = e.target.closest("button[data-close-sid]");
+  if (closeBtn) {
+    e.stopPropagation();
+    closeSession(closeBtn.dataset.closeSid);
+    return;
+  }
+  const tabBtn = e.target.closest("button[data-sid]");
+  if (tabBtn) {
+    switchSession(tabBtn.dataset.sid);
+    return;
+  }
+  const actBtn = e.target.closest("button[data-act]");
+  if (!actBtn) return;
+  if (actBtn.dataset.act === "new") {
     newSession();
-  } else if (btn.dataset.act === "clear") {
+  } else if (actBtn.dataset.act === "clear") {
     clearCurrentSession();
-  } else if (btn.dataset.act === "autoBs") {
+  } else if (actBtn.dataset.act === "autoYield") {
+    toggleAutoYield();
+  } else if (actBtn.dataset.act === "autoBs") {
     toggleAutoBlackScreen();
   }
 });
@@ -969,6 +1081,7 @@ async function sendChat(interrupt = false) {
   // 永不阻塞输入框：立刻清空并保持聚焦，可一句话一句话连续追加
   inp.value = "";
   inp.style.height = "auto";
+  if (HAS_NATIVE_HOLD_VOICE) inp.classList.add("voice-empty");
   pendingImages = [];
   renderPendingImages();
   inp.focus();
@@ -1112,6 +1225,13 @@ async function toggleAutoBlackScreen() {
     if (res.blackScreen) renderState({ blackScreen: res.blackScreen });
   } catch {}
 }
+async function toggleAutoYield() {
+  const cur = state.autoYield ? Boolean(state.autoYield.enabled) : true;
+  try {
+    const res = await api("/api/console/autoyield", { enabled: !cur });
+    if (res.autoYield) renderState({ autoYield: res.autoYield });
+  } catch {}
+}
 async function reconnectPhone() {
   const el = document.getElementById("phoneBadge");
   el.textContent = "📱 重连中...";
@@ -1124,6 +1244,7 @@ async function switchSession(id) {
   if (!id) return;
   currentSessionId = id;
   localStorage.setItem("console_session_id", id);
+  syncActiveSessionToNative();
   // 立即更新选中态与档位按钮，无需等网络返回
   renderSessions();
   const picked = (state.sessions || []).find(s => s.id === id);
@@ -1141,12 +1262,231 @@ async function newSession() {
     if (res.session) await switchSession(res.session.id);
   } catch (e) { alert(e.message); }
 }
+async function closeSession(id) {
+  if (!id || id === "main") return;
+  const list = state.sessions || [];
+  const target = list.find(s => s.id === id);
+  const title = (target && target.title) || "该窗口";
+  const isBusyHere = state.status === "running" && state.activeTask && state.activeTask.sessionId === id;
+  const msg = isBusyHere
+    ? `「${title}」正在执行任务，确定停止并关闭该窗口吗？\n关闭后该窗口的聊天记录将被删除。`
+    : `确定关闭「${title}」窗口吗？\n关闭后该窗口的聊天记录将被删除。`;
+  if (!confirm(msg)) return;
+  try {
+    if (isBusyHere) {
+      try { await api("/api/console/stop", { sessionId: id }); } catch {}
+    }
+    await api(`/api/console/sessions/${encodeURIComponent(id)}`, null, "DELETE");
+    if (currentSessionId === id) {
+      const idx = list.findIndex(s => s.id === id);
+      const remaining = list.filter(s => s.id !== id);
+      const fallback = remaining[Math.max(0, Math.min(idx - 1, remaining.length - 1))]?.id || "main";
+      await switchSession(fallback);
+    } else {
+      await loadState(false);
+    }
+  } catch (e) {
+    alert("关闭窗口失败: " + e.message);
+  }
+}
 async function clearCurrentSession() {
   if (!confirm("清空当前会话的聊天记录？")) return;
   try { await api(`/api/console/sessions/${encodeURIComponent(currentSessionId)}/clear`, {}); } catch {}
 }
 
 const composer = document.getElementById("chatInput");
+const HAS_NATIVE_HOLD_VOICE = Boolean(
+  window.AndroidFloat && typeof window.AndroidFloat.startHoldVoice === "function"
+);
+if (HAS_NATIVE_HOLD_VOICE) {
+  composer.placeholder = "按住说话 · 轻点打字";
+  composer.classList.add("voice-empty");
+} else {
+  composer.placeholder = "输入指令…";
+}
+
+let voiceTouch = null;
+let voiceHudHideTimer = null;
+
+function showVoiceHud(mode, title, sub = "", autoHideMs = 0) {
+  const hud = document.getElementById("voiceHud");
+  const tEl = document.getElementById("voiceHudTitle");
+  const sEl = document.getElementById("voiceHudSub");
+  if (!hud || !tEl || !sEl) return;
+  if (voiceHudHideTimer) {
+    clearTimeout(voiceHudHideTimer);
+    voiceHudHideTimer = null;
+  }
+  hud.className = `voice-hud show${mode ? " " + mode : ""}`;
+  tEl.textContent = title || "";
+  sEl.textContent = sub || "";
+  sEl.style.display = sub ? "" : "none";
+  if (autoHideMs > 0) {
+    voiceHudHideTimer = setTimeout(() => {
+      voiceHudHideTimer = null;
+      hud.className = "voice-hud";
+    }, autoHideMs);
+  }
+}
+
+function hideVoiceHud() {
+  if (voiceHudHideTimer) {
+    clearTimeout(voiceHudHideTimer);
+    voiceHudHideTimer = null;
+  }
+  const hud = document.getElementById("voiceHud");
+  if (hud) hud.className = "voice-hud";
+}
+
+function resetComposerHoldStyle() {
+  composer.classList.remove("voice-holding", "voice-cancel");
+}
+
+function abortHoldVoiceUi(notifyNative = true) {
+  if (!voiceTouch) return;
+  if (voiceTouch.timer) clearTimeout(voiceTouch.timer);
+  if (voiceTouch.durTimer) clearInterval(voiceTouch.durTimer);
+  const wasActive = voiceTouch.active;
+  voiceTouch = null;
+  resetComposerHoldStyle();
+  if (wasActive && notifyNative && HAS_NATIVE_HOLD_VOICE) {
+    try { window.AndroidFloat.stopHoldVoice(true); } catch {}
+  }
+  if (wasActive) hideVoiceHud();
+}
+
+window.__onHoldVoiceState = function(ev, msg) {
+  if (ev === "permission") {
+    abortHoldVoiceUi(false);
+    showVoiceHud("info", msg || "请先授予麦克风权限", "", 1800);
+  } else if (ev === "recording") {
+    // 已由本地按住态驱动计时
+  } else if (ev === "processing") {
+    showVoiceHud("info", "正在识别语音…", "", 0);
+  } else if (ev === "submitted") {
+    const preview = msg ? (msg.length > 18 ? msg.slice(0, 18) + "…" : msg) : "";
+    showVoiceHud("ok", "已发送语音指令", preview, 1100);
+  } else if (ev === "cancelled") {
+    showVoiceHud("info", "已取消发送", "", 800);
+  } else if (ev === "too_short" || ev === "empty" || ev === "rejected" || ev === "error") {
+    showVoiceHud("cancel", msg || "未听清，请重试", "", 1500);
+  }
+};
+
+if (HAS_NATIVE_HOLD_VOICE) {
+  const findTrackedTouch = (touchList, id) => {
+    for (let i = 0; i < touchList.length; i++) {
+      if (touchList[i].identifier === id) return touchList[i];
+    }
+    return null;
+  };
+
+  composer.addEventListener("contextmenu", (e) => {
+    if (voiceTouch || composer.value.length === 0) {
+      e.preventDefault();
+    }
+  });
+
+  composer.addEventListener("touchstart", (e) => {
+    if (composer.value.length > 0) return; // 输入框已有文字时保持原生编辑/选词/粘贴
+    if (voiceTouch || !e.changedTouches || e.changedTouches.length === 0) return;
+    e.preventDefault(); // 阻止 Android WebView 长按弹出复制粘贴菜单或触发 touchcancel
+    const t = e.changedTouches[0];
+    const stateObj = {
+      id: t.identifier,
+      startX: t.clientX,
+      startY: t.clientY,
+      active: false,
+      cancelled: false,
+      startedAt: 0,
+      timer: null,
+      durTimer: null
+    };
+    stateObj.timer = setTimeout(() => {
+      if (voiceTouch !== stateObj) return;
+      stateObj.active = true;
+      stateObj.startedAt = Date.now();
+      composer.classList.add("voice-holding");
+      showVoiceHud("", "🎙️ 正在说话 0.0s", "松开发送 · 上滑取消", 0);
+      stateObj.durTimer = setInterval(() => {
+        if (voiceTouch !== stateObj || !stateObj.active) return;
+        const sec = ((Date.now() - stateObj.startedAt) / 1000).toFixed(1);
+        if (stateObj.cancelled) {
+          showVoiceHud("cancel", "松开取消发送", `已录 ${sec}s`, 0);
+        } else {
+          showVoiceHud("", `🎙️ 正在说话 ${sec}s`, "松开发送 · 上滑取消", 0);
+        }
+      }, 100);
+      try { window.AndroidFloat.startHoldVoice(currentSessionId || "main"); } catch {}
+    }, 200);
+    voiceTouch = stateObj;
+  }, { passive: false });
+
+  composer.addEventListener("touchmove", (e) => {
+    if (!voiceTouch) return;
+    const t = findTrackedTouch(e.changedTouches, voiceTouch.id);
+    if (!t) return;
+    const dx = t.clientX - voiceTouch.startX;
+    const dy = t.clientY - voiceTouch.startY;
+    if (!voiceTouch.active) {
+      if (Math.hypot(dx, dy) > 16) {
+        clearTimeout(voiceTouch.timer);
+        voiceTouch = null;
+      }
+      return;
+    }
+    e.preventDefault();
+    const shouldCancel = dy < -55;
+    if (shouldCancel !== voiceTouch.cancelled) {
+      voiceTouch.cancelled = shouldCancel;
+      composer.classList.toggle("voice-cancel", shouldCancel);
+      composer.classList.toggle("voice-holding", !shouldCancel);
+      const sec = ((Date.now() - voiceTouch.startedAt) / 1000).toFixed(1);
+      if (shouldCancel) {
+        showVoiceHud("cancel", "松开取消发送", `已录 ${sec}s`, 0);
+      } else {
+        showVoiceHud("", `🎙️ 正在说话 ${sec}s`, "松开发送 · 上滑取消", 0);
+      }
+      if (typeof window.AndroidFloat.vibrateTick === "function") {
+        try { window.AndroidFloat.vibrateTick(); } catch {}
+      }
+    }
+  }, { passive: false });
+
+  composer.addEventListener("touchend", (e) => {
+    if (!voiceTouch) return;
+    const t = findTrackedTouch(e.changedTouches, voiceTouch.id);
+    if (!t) return;
+    const cur = voiceTouch;
+    voiceTouch = null;
+    if (cur.timer) clearTimeout(cur.timer);
+    if (cur.durTimer) clearInterval(cur.durTimer);
+    resetComposerHoldStyle();
+
+    if (!cur.active) {
+      // 轻点输入栏 -> 聚焦并弹出软键盘打字
+      composer.focus();
+      if (typeof window.AndroidFloat.showKeyboard === "function") {
+        try { window.AndroidFloat.showKeyboard(); } catch {}
+      }
+      setTimeout(scrollBottom, 260);
+      return;
+    }
+
+    const wasCancelled = cur.cancelled;
+    if (wasCancelled) {
+      showVoiceHud("info", "已取消发送", "", 800);
+    } else {
+      showVoiceHud("info", "正在识别语音…", "", 0);
+    }
+    try { window.AndroidFloat.stopHoldVoice(wasCancelled); } catch {}
+  });
+
+  composer.addEventListener("touchcancel", () => {
+    abortHoldVoiceUi(true);
+  });
+}
+
 composer.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();
@@ -1162,6 +1502,9 @@ composer.addEventListener("focus", () => {
 composer.addEventListener("input", () => {
   composer.style.height = "auto";
   composer.style.height = Math.min(composer.scrollHeight, 90) + "px";
+  if (HAS_NATIVE_HOLD_VOICE) {
+    composer.classList.toggle("voice-empty", composer.value.length === 0);
+  }
 });
 composer.addEventListener("paste", async (e) => {
   const items = Array.from(e.clipboardData?.items || []);
@@ -1177,6 +1520,7 @@ composer.addEventListener("paste", async (e) => {
 });
 
 // 初始化
+syncActiveSessionToNative();
 loadState(true).then(() => { connectSSE(); refreshQuota(false); });
 setInterval(refreshPhone, 30000);
 setInterval(() => refreshQuota(false), 300000);

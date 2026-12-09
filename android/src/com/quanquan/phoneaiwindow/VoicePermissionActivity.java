@@ -16,6 +16,7 @@ public class VoicePermissionActivity extends Activity {
     public static final String EXTRA_MODE = "voice_mode";
     public static final String MODE_TALK = "talk";
     public static final String MODE_WAKE = "wake";
+    public static final String MODE_HOLD = "hold";
     private static final int REQ_RECORD_AUDIO = 301;
 
     private String mode = MODE_TALK;
@@ -26,6 +27,8 @@ public class VoicePermissionActivity extends Activity {
         String m = getIntent() != null ? getIntent().getStringExtra(EXTRA_MODE) : null;
         if (MODE_WAKE.equals(m)) {
             mode = MODE_WAKE;
+        } else if (MODE_HOLD.equals(m)) {
+            mode = MODE_HOLD;
         }
         if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             dispatchGranted();
@@ -47,6 +50,10 @@ public class VoicePermissionActivity extends Activity {
     }
 
     private void dispatchGranted() {
+        if (MODE_HOLD.equals(mode)) {
+            Toast.makeText(this, "已开启麦克风权限，按住输入栏即可说话", Toast.LENGTH_SHORT).show();
+            return;
+        }
         Intent svc = new Intent(this, FloatingWindowService.class);
         svc.setAction(MODE_WAKE.equals(mode)
             ? FloatingWindowService.ACTION_ENABLE_WAKE

@@ -44,6 +44,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import android.widget.Toast;
 import org.json.JSONObject;
 import java.io.BufferedReader;
 import java.io.InputStreamReader;
@@ -74,10 +75,10 @@ public class FloatingWindowService extends Service {
     private WindowManager.LayoutParams expandedParams;
     private TextView headerDot;
     private TextView headerTitle;
-    private TextView btnVoiceTalk;
     private TextView btnWakeToggle;
     private TextView btnSizeToggle;
     private WebView webView;
+    private AlertDialog closeConfirmDialog;
 
     private FrameLayout bubbleContainer;
     private WindowManager.LayoutParams bubbleParams;
@@ -113,6 +114,8 @@ public class FloatingWindowService extends Service {
     private volatile boolean pendingVoiceReply = false;
     private volatile VoiceController.State voiceState = VoiceController.State.IDLE;
     private volatile String voiceHint = "";
+    private volatile String activeSessionId = "main";
+    private volatile boolean fgHasMic = false;
     private VoiceController voiceController;
     private ScheduledExecutorService statusPoller;
     private BroadcastReceiver usbReconnectReceiver;
@@ -192,6 +195,10 @@ public class FloatingWindowService extends Service {
     public void onDestroy() {
         super.onDestroy();
         if (activeInstance == this) activeInstance = null;
+        if (closeConfirmDialog != null) {
+            try { closeConfirmDialog.dismiss(); } catch (Throwable ignored) {}
+            closeConfirmDialog = null;
+        }
         stopBubblePulse();
         if (voiceController != null) {
             try { voiceController.destroy(); } catch (Throwable ignored) {}
@@ -284,9 +291,9 @@ public class FloatingWindowService extends Service {
         minIntent.setAction(ACTION_MINIMIZE);
         PendingIntent piMin = PendingIntent.getService(this, 2, minIntent, piFlags);
 
-        Intent stopIntent = new Intent(this, FloatingWindowService.class);
-        stopIntent.setAction(ACTION_STOP);
-        PendingIntent piStop = PendingIntent.getService(this, 3, stopIntent, piFlags);
+        Intent stopIntent = new Intent(this, CloseConfirmActivity.class);
+        stopIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+        PendingIntent piStop = PendingIntent.getActivity(this, 3, stopIntent, piFlags);
 
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
             ? new Notification.Builder(this, CHANNEL_ID)
@@ -306,17 +313,21 @@ public class FloatingWindowService extends Service {
     private void startAsForeground(String text, boolean withMic) {
         Notification notif = buildNotification(text);
         if (Build.VERSION.SDK_INT >= 34) {
+            boolean wantMic = withMic && voiceController != null && voiceController.hasMicPermission();
             int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
-            if (withMic && voiceController != null && voiceController.hasMicPermission()) {
+            if (wantMic) {
                 fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
             }
             try {
                 startForeground(NOTIF_ID, notif, fgsType);
+                fgHasMic = wantMic;
             } catch (SecurityException err) {
                 startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                fgHasMic = false;
             }
         } else {
             startForeground(NOTIF_ID, notif);
+            fgHasMic = withMic;
         }
     }
 
@@ -326,6 +337,11 @@ public class FloatingWindowService extends Service {
             public void onVoiceStateChanged(VoiceController.State state, String hint) {
                 voiceState = state;
                 voiceHint = hint == null ? "" : hint;
+                if (state == VoiceController.State.IDLE
+                    && fgHasMic
+                    && (voiceController == null || !voiceController.isWakeEnabled())) {
+                    startAsForeground(lastNotifText.isEmpty() ? "待机中 · 点击恢复窗口" : lastNotifText, false);
+                }
                 refreshVoiceButtons();
                 refreshVisualBadges();
             }
@@ -335,6 +351,16 @@ public class FloatingWindowService extends Service {
                 pendingVoiceReply = true;
                 if (webView != null && !webViewOnErrorPage) {
                     webView.evaluateJavascript("window.__autoReconnectNow && window.__autoReconnectNow()", null);
+                }
+            }
+
+            @Override
+            public void onHoldVoiceEvent(String event, String message) {
+                if (webView != null && !webViewOnErrorPage) {
+                    String js = "window.__onHoldVoiceState && window.__onHoldVoiceState("
+                        + JSONObject.quote(event == null ? "" : event) + ", "
+                        + JSONObject.quote(message == null ? "" : message) + ")";
+                    webView.evaluateJavascript(js, null);
                 }
             }
 
@@ -355,7 +381,8 @@ public class FloatingWindowService extends Service {
 
             @Override
             public String getActiveSessionId() {
-                return "main";
+                String sid = activeSessionId;
+                return (sid == null || sid.isEmpty()) ? "main" : sid;
             }
         });
     }
@@ -382,6 +409,10 @@ public class FloatingWindowService extends Service {
     }
 
     private void setWakeWordMode(boolean enabled) {
+        setWakeWordMode(enabled, false);
+    }
+
+    private void setWakeWordMode(boolean enabled, boolean showToast) {
         if (voiceController == null) return;
         if (enabled && !voiceController.hasMicPermission()) {
             requestMicPermissionAndRun(VoicePermissionActivity.MODE_WAKE);
@@ -395,32 +426,49 @@ public class FloatingWindowService extends Service {
         voiceController.setWakeWordEnabled(enabled);
         refreshVoiceButtons();
         refreshVisualBadges();
+        if (showToast) {
+            Toast.makeText(
+                this,
+                enabled ? "已开启「大白大白」免提唤醒" : "已关闭语音唤醒，不再监听省电",
+                Toast.LENGTH_SHORT
+            ).show();
+        }
     }
 
     private void refreshVoiceButtons() {
-        if (btnVoiceTalk != null) {
-            boolean listening = (voiceState == VoiceController.State.RECORDING);
-            boolean busy = (voiceState == VoiceController.State.PROCESSING || voiceState == VoiceController.State.SPEAKING);
-            if (listening) {
-                btnVoiceTalk.setText("听中");
-                btnVoiceTalk.setTextColor(Color.WHITE);
-                btnVoiceTalk.setBackground(roundedBg(Color.parseColor("#0891B2"), 7, 0, 0));
-            } else if (busy) {
-                btnVoiceTalk.setText("播报");
-                btnVoiceTalk.setTextColor(Color.parseColor("#E0F2FE"));
-                btnVoiceTalk.setBackground(roundedBg(Color.parseColor("#0369A1"), 7, 0, 0));
-            } else {
-                btnVoiceTalk.setText("语音");
-                btnVoiceTalk.setTextColor(Color.parseColor("#7DD3FC"));
-                btnVoiceTalk.setBackground(roundedBg(Color.parseColor("#0F2942"), 7, 0, 0));
-            }
-        }
         if (btnWakeToggle != null) {
             boolean on = voiceController != null && voiceController.isWakeEnabled();
             btnWakeToggle.setText("大白");
             btnWakeToggle.setTextColor(on ? Color.parseColor("#ECFEFF") : Color.parseColor("#94A3B8"));
             btnWakeToggle.setBackground(roundedBg(Color.parseColor(on ? "#0E7490" : "#1E293B"), 7, 0, 0));
         }
+    }
+
+    private void confirmStopService() {
+        mainHandler.post(() -> {
+            if (closeConfirmDialog != null && closeConfirmDialog.isShowing()) {
+                return;
+            }
+            boolean wakeOn = voiceController != null && voiceController.isWakeEnabled();
+            String msg = wakeOn
+                ? "确定关闭 AI 悬浮控制窗吗？\n关闭后悬浮球和「大白大白」语音唤醒都将停止。"
+                : "确定关闭 AI 悬浮控制窗并停止后台服务吗？";
+            AlertDialog d = new AlertDialog.Builder(
+                FloatingWindowService.this,
+                android.R.style.Theme_Material_Dialog_Alert
+            )
+                .setTitle("关闭确认")
+                .setMessage(msg)
+                .setPositiveButton("确定关闭", (dialog, which) -> stopSelf())
+                .setNegativeButton("取消", null)
+                .setOnDismissListener(dialog -> closeConfirmDialog = null)
+                .create();
+            if (d.getWindow() != null) {
+                d.getWindow().setType(overlayWindowType());
+            }
+            closeConfirmDialog = d;
+            d.show();
+        });
     }
 
     private void handleIncomingVoiceReply(String replyId, String audioUrl, String spokenText, boolean expectFollowUp) {
@@ -500,14 +548,10 @@ public class FloatingWindowService extends Service {
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         titleBar.addView(headerTitle, titleLp);
 
-        btnVoiceTalk = makeBarBtn("语音", "#0F2942", "#7DD3FC");
-        btnVoiceTalk.setOnClickListener(v -> startVoiceTalkWithPermission());
-        titleBar.addView(btnVoiceTalk, barBtnLp());
-
         btnWakeToggle = makeBarBtn("大白", "#1E293B", "#94A3B8");
         btnWakeToggle.setOnClickListener(v -> {
             boolean next = !(voiceController != null && voiceController.isWakeEnabled());
-            setWakeWordMode(next);
+            setWakeWordMode(next, true);
         });
         titleBar.addView(btnWakeToggle, barBtnLp());
 
@@ -533,7 +577,7 @@ public class FloatingWindowService extends Service {
         titleBar.addView(btnMinimize, barBtnLp());
 
         TextView btnClose = makeBarBtn("✕", "#7F1D1D", "#FCA5A5");
-        btnClose.setOnClickListener(v -> stopSelf());
+        btnClose.setOnClickListener(v -> confirmStopService());
         titleBar.addView(btnClose, barBtnLp());
 
         // Dragging on title bar moves the floating window smoothly
@@ -1382,6 +1426,72 @@ public class FloatingWindowService extends Service {
             mainHandler.postDelayed(probe, 220);
             mainHandler.postDelayed(probe, 520);
         }
+
+        @JavascriptInterface
+        public void setActiveSession(String sessionId) {
+            if (sessionId != null && !sessionId.trim().isEmpty()) {
+                activeSessionId = sessionId.trim();
+            }
+        }
+
+        @JavascriptInterface
+        public void showKeyboard() {
+            mainHandler.post(() -> {
+                if (webView == null || isMinimized) return;
+                setWindowFocusable(true);
+                webView.requestFocus();
+                try {
+                    InputMethodManager imm = (InputMethodManager) getSystemService(Context.INPUT_METHOD_SERVICE);
+                    if (imm != null) {
+                        imm.showSoftInput(webView, InputMethodManager.SHOW_IMPLICIT);
+                    }
+                } catch (Throwable ignored) {}
+                onInputFocus();
+            });
+        }
+
+        @JavascriptInterface
+        public void startHoldVoice(String sessionId) {
+            if (sessionId != null && !sessionId.trim().isEmpty()) {
+                activeSessionId = sessionId.trim();
+            }
+            mainHandler.post(() -> {
+                if (voiceController == null) return;
+                if (!voiceController.hasMicPermission()) {
+                    if (webView != null && !webViewOnErrorPage) {
+                        webView.evaluateJavascript(
+                            "window.__onHoldVoiceState && window.__onHoldVoiceState(\"permission\", \"请先授予麦克风权限\")",
+                            null
+                        );
+                    }
+                    requestMicPermissionAndRun(VoicePermissionActivity.MODE_HOLD);
+                    return;
+                }
+                startAsForeground("正在按住语音输入…", true);
+                voiceController.startHoldToTalk(activeSessionId);
+            });
+        }
+
+        @JavascriptInterface
+        public void stopHoldVoice(boolean cancel) {
+            if (voiceController != null) {
+                voiceController.finishHoldToTalk(cancel);
+            }
+        }
+
+        @JavascriptInterface
+        public void vibrateTick() {
+            if (voiceController != null) {
+                voiceController.vibrateTick();
+            }
+        }
+
+        @JavascriptInterface
+        public void cancelVoice() {
+            if (voiceController != null) {
+                voiceController.cancelActiveVoice();
+            }
+        }
     }
 
     private void launchImagePicker(String mode) {
@@ -1419,7 +1529,10 @@ public class FloatingWindowService extends Service {
     private class OverlayWebChromeClient extends WebChromeClient {
         @Override
         public boolean onJsAlert(WebView view, String url, String message, JsResult result) {
-            AlertDialog d = new AlertDialog.Builder(FloatingWindowService.this)
+            AlertDialog d = new AlertDialog.Builder(
+                FloatingWindowService.this,
+                android.R.style.Theme_Material_Dialog_Alert
+            )
                 .setMessage(message)
                 .setPositiveButton("确定", (dialog, which) -> result.confirm())
                 .setOnCancelListener(dialog -> result.cancel())
@@ -1431,7 +1544,11 @@ public class FloatingWindowService extends Service {
 
         @Override
         public boolean onJsConfirm(WebView view, String url, String message, JsResult result) {
-            AlertDialog d = new AlertDialog.Builder(FloatingWindowService.this)
+            AlertDialog d = new AlertDialog.Builder(
+                FloatingWindowService.this,
+                android.R.style.Theme_Material_Dialog_Alert
+            )
+                .setTitle("请确认")
                 .setMessage(message)
                 .setPositiveButton("确定", (dialog, which) -> result.confirm())
                 .setNegativeButton("取消", (dialog, which) -> result.cancel())
@@ -1446,8 +1563,12 @@ public class FloatingWindowService extends Service {
         public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, JsPromptResult result) {
             EditText input = new EditText(FloatingWindowService.this);
             input.setText(defaultValue == null ? "" : defaultValue);
+            input.setTextColor(Color.WHITE);
             input.setPadding(dp(16), dp(12), dp(16), dp(12));
-            AlertDialog d = new AlertDialog.Builder(FloatingWindowService.this)
+            AlertDialog d = new AlertDialog.Builder(
+                FloatingWindowService.this,
+                android.R.style.Theme_Material_Dialog_Alert
+            )
                 .setTitle(message)
                 .setView(input)
                 .setPositiveButton("确定", (dialog, which) -> result.confirm(input.getText().toString()))

@@ -63,6 +63,9 @@ function createConsoleHub(deps) {
     ensurePhoneBlackScreen,
     stopBlackScreenAndWake,
     setAutoBlackScreen,
+    getAutoYieldStatus = () => ({ enabled: true, resumeDelayMs: 3000, waitingForLock: false }),
+    setAutoYield = async ({ enabled = true, resumeDelayMs = 3000 } = {}) => ({ enabled, resumeDelayMs }),
+    cancelAutoYield = () => false,
     getPhoneStatus,
     reconnectPhone,
     getGeminiQuota,
@@ -251,6 +254,13 @@ function createConsoleHub(deps) {
       ? Math.max(0, Math.floor((Date.now() - liveProgress.startedAt) / 1000))
       : active.elapsedSeconds || 0;
 
+    const autoYield = getAutoYieldStatus();
+    const idleStep = autoYield.waitingForLock
+      ? `避让暂停（锁屏 ${Math.round((autoYield.resumeDelayMs || 3000) / 1000)} 秒后自动继续）`
+      : paused
+        ? "已暂停（保留上下文）"
+        : "待机中";
+
     return {
       status: isRunning ? "running" : paused ? "paused" : "idle",
       paused,
@@ -270,11 +280,12 @@ function createConsoleHub(deps) {
             liveSteps: liveProgress.running ? liveProgress.liveSteps.slice(-30) : [],
             streamingText: liveProgress.running ? liveProgress.streamingText : ""
           }
-        : { active: false, currentStep: paused ? "已暂停（保留上下文）" : "待机中", liveSteps: [], streamingText: "" },
+        : { active: false, currentStep: idleStep, liveSteps: [], streamingText: "" },
       session: sess,
       sessions,
       queue: queueSummary(sess.id),
-      blackScreen: getBlackScreenStatus()
+      blackScreen: getBlackScreenStatus(),
+      autoYield
     };
   }
 
@@ -452,7 +463,23 @@ function createConsoleHub(deps) {
 
       if (result?.aborted) {
         const label = result.stopMode === "pause" ? "暂停" : result.stopMode === "redirect" ? "介入切换" : "停止";
-        if (result.interruptedBy === "phone") {
+        if (result.interruptedBy === "user_yield") {
+          paused = true;
+          pausedSessionId = sid;
+          const tailSteps = finishedSteps.slice(-4).map((s) => s.text).filter(Boolean).join(" → ");
+          interruptedNotes.set(
+            sid,
+            tailSteps
+              ? `[上一轮任务在执行到「${tailSteps}」时因用户操作手机自动避让暂停，请从中断处接着完成剩余步骤，不要重复已完成的操作]`
+              : "[上一轮任务因用户操作手机自动避让暂停，请接着完成剩余步骤，不要重复已完成的操作]"
+          );
+          const sec = Math.round((getAutoYieldStatus().resumeDelayMs || 3000) / 1000);
+          await appendMessage(sid, {
+            role: "system",
+            status: "aborted",
+            text: `👋 ${result.abortReason || "检测到你在操作手机"}，已自动避让暂停并恢复输入法。锁屏 ${sec} 秒后自动继续。`
+          });
+        } else if (result.interruptedBy === "phone") {
           paused = true;
           pausedSessionId = sid;
           await appendMessage(sid, {
@@ -528,6 +555,8 @@ function createConsoleHub(deps) {
   async function handlePause(sessionId = "main") {
     await ensureInit();
     const sid = safeSessionId(sessionId);
+    // 手动暂停优先级高于自动避让：取消锁屏自动续跑，绝不擅自重启
+    cancelAutoYield();
     paused = true;
     pausedSessionId = sid;
     if (coalesceTimer) {
@@ -546,24 +575,42 @@ function createConsoleHub(deps) {
     return buildStateSnapshot(sid);
   }
 
-  async function handleResume(sessionId = "main", { forceContinue = false } = {}) {
+  async function handleResume(sessionId = "main", { forceContinue = false, autoResume = false, reason = "" } = {}) {
     await ensureInit();
     const sid = safeSessionId(sessionId || pausedSessionId || "main");
     const wasPaused = paused;
+    if (!autoResume) {
+      cancelAutoYield();
+    }
     paused = false;
     pausedSessionId = "";
 
     const q = getQueue(sid);
     if (q.length > 0) {
-      await appendMessage(sid, { role: "system", status: "ok", text: `▶ 开始执行队列中的 ${q.length} 条指令…` });
+      await appendMessage(sid, {
+        role: "system",
+        status: "ok",
+        text: autoResume
+          ? `🔒 ${reason || "已锁屏 3 秒"}，自动开始执行队列中的 ${q.length} 条指令…`
+          : `▶ 开始执行队列中的 ${q.length} 条指令…`
+      });
       broadcastState(sid);
       scheduleDrain(sid, 0);
       return buildStateSnapshot(sid);
     }
 
-    if ((wasPaused || forceContinue) && !runningConsole) {
-      const msg = await appendMessage(sid, { role: "user", status: "sent", text: "继续" });
-      q.push({ msgId: msg.id, text: "请根据上面的上下文继续执行任务。", createdAt: msg.createdAt });
+    if ((wasPaused || forceContinue || autoResume) && !runningConsole) {
+      if (autoResume) {
+        const sysMsg = await appendMessage(sid, {
+          role: "system",
+          status: "ok",
+          text: `🔒 ${reason || "检测到已锁屏 3 秒"}，正在自动继续刚才的任务…`
+        });
+        q.push({ msgId: sysMsg.id, text: "请根据上面的上下文继续执行刚才因用户操作手机而暂停的任务。", createdAt: sysMsg.createdAt });
+      } else {
+        const msg = await appendMessage(sid, { role: "user", status: "sent", text: "继续" });
+        q.push({ msgId: msg.id, text: "请根据上面的上下文继续执行任务。", createdAt: msg.createdAt });
+      }
       broadcastState(sid);
       scheduleDrain(sid, 0);
       return buildStateSnapshot(sid);
@@ -576,6 +623,7 @@ function createConsoleHub(deps) {
   async function handleStop(sessionId = "main") {
     await ensureInit();
     const sid = safeSessionId(sessionId);
+    cancelAutoYield();
     paused = false;
     pausedSessionId = "";
     if (coalesceTimer) {
@@ -650,6 +698,16 @@ function createConsoleHub(deps) {
             status: "ok",
             text: screenCmd.enabled ? "已开启「执行任务自动黑屏防误触」。" : "已关闭「执行任务自动黑屏防误触」。"
           });
+        } else if (screenCmd.type === "autoyield_auto") {
+          const pref = await setAutoYield({ enabled: screenCmd.enabled });
+          const sec = Math.round((pref.resumeDelayMs || 3000) / 1000);
+          await appendMessage(sid, {
+            role: "system",
+            status: "ok",
+            text: pref.enabled
+              ? `🤝 已开启「操作手机自动避让」：操作手机立即暂停，锁屏 ${sec} 秒后自动继续。`
+              : "已关闭「操作手机自动避让」。"
+          });
         }
         broadcastState(sid);
         return { ok: true, instant: true, state: buildStateSnapshot(sid) };
@@ -663,6 +721,7 @@ function createConsoleHub(deps) {
           return { ok: true, instant: true, state: st };
         }
         // "停 <新指令>"：立即中止并按新指令执行
+        cancelAutoYield();
         const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
         paused = false;
         pausedSessionId = "";
@@ -677,16 +736,19 @@ function createConsoleHub(deps) {
       }
     }
 
-    // 普通对话消息（支持图文；若当前有任务运行，直接介入中止旧任务并立即执行新消息，不排队等待）
+    // 普通对话消息（支持图文；若当前有任务运行或处于避让等待，新指令直接接管）
+    const hadYield = cancelAutoYield();
     const msgImages = savedImages.map(({ filename, url, contentType, bytes }) => ({ filename, url, contentType, bytes }));
     const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed, images: msgImages });
     const q = getQueue(sid);
     const hasActiveTask = Boolean(runningConsole || getActiveTaskStatus().active);
 
-    if (interrupt || hasActiveTask) {
+    if (interrupt || hasActiveTask || hadYield) {
       paused = false;
       pausedSessionId = "";
-      abortActiveTask({ mode: "redirect", reason: "用户新消息直接介入", source: "console" });
+      if (hasActiveTask) {
+        abortActiveTask({ mode: "redirect", reason: "用户新消息直接介入", source: "console" });
+      }
       q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, voiceReply, createdAt: userMsg.createdAt });
       broadcastState(sid);
       scheduleDrain(sid, 30);
@@ -1077,6 +1139,17 @@ function createConsoleHub(deps) {
       return true;
     }
 
+    if (req.method === "POST" && pathname === "/api/console/autoyield") {
+      const body = await readJsonBody(req);
+      await setAutoYield({
+        enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+        resumeDelayMs: body.resumeDelayMs
+      });
+      broadcastState("main");
+      sendJson(res, 200, { autoYield: getAutoYieldStatus() });
+      return true;
+    }
+
     if (req.method === "GET" && pathname === "/api/console/voice/status") {
       sendJson(res, 200, {
         available: Boolean(voiceRuntime && voiceRuntime.isAvailable()),
@@ -1359,6 +1432,18 @@ function createConsoleHub(deps) {
 
   return {
     handleRoute,
+    handleSend,
+    handlePause,
+    handleResume,
+    handleStop,
+    getInitialState: async (sessionId = "main") => {
+      await ensureInit();
+      const sid = safeSessionId(sessionId);
+      return {
+        ...buildStateSnapshot(sid),
+        messages: await loadMessages(sid)
+      };
+    },
     notifyExternalStateChange,
     buildStateSnapshot
   };

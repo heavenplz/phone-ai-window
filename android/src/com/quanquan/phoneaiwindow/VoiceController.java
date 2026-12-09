@@ -66,6 +66,7 @@ public class VoiceController {
     public interface Callback {
         void onVoiceStateChanged(State state, String hint);
         void onCommandSubmitted(String transcript, String ackText);
+        void onHoldVoiceEvent(String event, String message);
         String getPrimaryBaseUrl();
         String getFallbackBaseUrl();
         String getToken();
@@ -75,6 +76,7 @@ public class VoiceController {
     private static final String TAG = "HiGeminiVoice";
     private static final int SAMPLE_RATE = 16000;
     private static final int CHUNK_SAMPLES = 1600; // 100ms
+    private static final int HOLD_CHUNK_SAMPLES = 800; // 50ms，按住说话松手零延迟
 
     private final Context ctx;
     private final Callback callback;
@@ -87,6 +89,9 @@ public class VoiceController {
     private volatile boolean wakeDesired = false;
     private volatile boolean isSpeaking = false;
     private volatile boolean recordingCancelled = false;
+    private volatile long holdSeq = 0L;
+    private volatile boolean holdActive = false;
+    private volatile boolean holdCancelled = false;
     private volatile boolean destroyed = false;
     private volatile double lastAmbientRms = 180.0;
 
@@ -175,13 +180,149 @@ public class VoiceController {
         return true;
     }
 
-    /** 主动触发一次语音指令（长按小圆点或点语音按钮） */
+    /** 主动触发一次语音指令（长按小圆点触发） */
     public void triggerPushToTalk() {
         if (!hasMicPermission()) return;
         stopPlayback();
         stopWakeLoop();
         vibrateBrief(30);
         playWakeAckThenRecord(false);
+    }
+
+    private void emitHoldEvent(String event, String msg) {
+        mainHandler.post(() -> {
+            if (!destroyed && callback != null) {
+                callback.onHoldVoiceEvent(event, msg == null ? "" : msg);
+            }
+        });
+    }
+
+    public void vibrateTick() {
+        vibrateBrief(14);
+    }
+
+    /** 按住输入栏说话：零延迟开麦、持续录音不早截断，松手即发，上滑取消 */
+    public void startHoldToTalk(String sessionId) {
+        if (destroyed) return;
+        if (!hasMicPermission()) {
+            emitHoldEvent("permission", "请先授予麦克风权限");
+            return;
+        }
+        final long mySeq = ++holdSeq;
+        holdActive = true;
+        holdCancelled = false;
+        recordingCancelled = true; // 若有旧录音在进行，立刻让位
+        stopPlayback();
+        stopWakeLoop();
+        vibrateBrief(25);
+        final String targetSid = (sessionId != null && !sessionId.trim().isEmpty())
+            ? sessionId.trim()
+            : (callback != null ? callback.getActiveSessionId() : "main");
+
+        new Thread(() -> {
+            long waitDeadline = System.currentTimeMillis() + 260L;
+            while (!captureRunning.compareAndSet(false, true)) {
+                if (destroyed || !holdActive || holdSeq != mySeq || System.currentTimeMillis() > waitDeadline) {
+                    emitHoldEvent(holdCancelled ? "cancelled" : "too_short", holdCancelled ? "已取消" : "请稍后再试");
+                    resumeWakeIfNeeded();
+                    return;
+                }
+                try { Thread.sleep(20); } catch (InterruptedException ignored) { break; }
+            }
+
+            recordingCancelled = false;
+            AudioRecord rec = null;
+            byte[] wavBytes = null;
+            int totalFrames = 0;
+            double maxRms = 0.0;
+            boolean initError = false;
+
+            try {
+                if (destroyed || !holdActive || holdSeq != mySeq) {
+                    return;
+                }
+                setState(State.RECORDING, "正在说话…");
+                emitHoldEvent("recording", "正在说话…");
+
+                int minBuf = AudioRecord.getMinBufferSize(
+                    SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+                );
+                int bufSize = Math.max(minBuf * 2, CHUNK_SAMPLES * 4);
+                rec = openBestAudioRecord(bufSize);
+                if (rec == null) {
+                    initError = true;
+                    throw new IllegalStateException("AudioRecord init failed");
+                }
+                rec.startRecording();
+
+                ByteArrayOutputStream pcmOut = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 8);
+                short[] buf = new short[HOLD_CHUNK_SAMPLES]; // 50ms per frame
+                int maxFrames = 1200; // 最长支持连续按住 60 秒
+
+                while (holdActive && holdSeq == mySeq && !recordingCancelled && !destroyed && totalFrames < maxFrames) {
+                    int n = rec.read(buf, 0, buf.length);
+                    if (n <= 0) break;
+                    totalFrames++;
+
+                    double sumSq = 0;
+                    for (int i = 0; i < n; i++) {
+                        int v = buf[i];
+                        sumSq += (double) v * v;
+                        pcmOut.write(v & 0xFF);
+                        pcmOut.write((v >> 8) & 0xFF);
+                    }
+                    double rms = Math.sqrt(sumSq / n);
+                    if (rms > maxRms) maxRms = rms;
+                }
+
+                safeReleaseRecord(rec);
+                rec = null;
+
+                Log.i(TAG, "Hold rec done: frames=" + totalFrames + " maxRms=" + (int) maxRms + " cancelled=" + holdCancelled);
+                if (!holdCancelled && !recordingCancelled && totalFrames >= 6 && maxRms >= 80.0) {
+                    wavBytes = wrapPcmAsWav(normalizePcm16(pcmOut.toByteArray()), SAMPLE_RATE);
+                }
+            } catch (Throwable err) {
+                err.printStackTrace();
+                initError = true;
+            } finally {
+                safeReleaseRecord(rec);
+                captureRunning.set(false);
+                syncWakeLock();
+            }
+
+            if (destroyed || holdSeq != mySeq) return;
+
+            if (initError) {
+                emitHoldEvent("error", "麦克风启动失败");
+                resumeWakeIfNeeded();
+                return;
+            }
+            if (holdCancelled || recordingCancelled) {
+                vibrateBrief(15);
+                emitHoldEvent("cancelled", "已取消");
+                resumeWakeIfNeeded();
+                return;
+            }
+            if (totalFrames < 6) {
+                emitHoldEvent("too_short", "说话时间太短");
+                resumeWakeIfNeeded();
+                return;
+            }
+            if (wavBytes == null) {
+                emitHoldEvent("empty", "未听到声音，请重试");
+                resumeWakeIfNeeded();
+                return;
+            }
+            emitHoldEvent("processing", "识别中…");
+            submitVoiceWav(wavBytes, targetSid, true);
+        }, "dabai-hold-record").start();
+    }
+
+    /** 松开输入栏或上滑取消时结束按住录音 */
+    public void finishHoldToTalk(boolean cancel) {
+        holdCancelled = cancel;
+        holdActive = false;
     }
 
     /** 录入声纹期间临时暂停/恢复唤醒词占用麦克风 */
@@ -196,6 +337,8 @@ public class VoiceController {
     /** 取消正在进行的录音或播报 */
     public void cancelActiveVoice() {
         recordingCancelled = true;
+        holdCancelled = true;
+        holdActive = false;
         stopPlayback();
         if (wakeDesired) {
             mainHandler.postDelayed(this::resumeWakeIfNeeded, 250);
@@ -638,6 +781,7 @@ public class VoiceController {
 
     private void stopWakeLoop() {
         kwsLoopRunning.set(false);
+        pendingWakeWav.set(null);
         Thread t = kwsThread;
         if (t != null && t != Thread.currentThread()) {
             t.interrupt();
@@ -740,29 +884,34 @@ public class VoiceController {
             } finally {
                 safeReleaseRecord(rec);
                 captureRunning.set(false);
+                syncWakeLock();
             }
 
             if (wavBytes == null || destroyed) {
                 resumeWakeIfNeeded();
                 return;
             }
-            submitVoiceWav(wavBytes);
+            submitVoiceWav(wavBytes, null, false);
         }, "dabai-record").start();
     }
 
-    private void submitVoiceWav(byte[] wavBytes) {
+    private void submitVoiceWav(byte[] wavBytes, String overrideSessionId, boolean notifyHold) {
         setState(State.PROCESSING, "识别中…");
         netExecutor.execute(() -> {
             try {
-                String sessionId = callback != null ? callback.getActiveSessionId() : "main";
+                String sessionId = (overrideSessionId != null && !overrideSessionId.isEmpty())
+                    ? overrideSessionId
+                    : (callback != null ? callback.getActiveSessionId() : "main");
                 if (sessionId == null || sessionId.isEmpty()) sessionId = "main";
                 String respStr = postVoiceWavWithFallback(wavBytes, sessionId);
                 if (respStr == null) {
+                    if (notifyHold) emitHoldEvent("error", "连接 Mac 失败，请稍后重试");
                     resumeWakeIfNeeded();
                     return;
                 }
                 JSONObject json = new JSONObject(respStr);
                 if (!json.optBoolean("ok", false) || json.optBoolean("empty", false)) {
+                    if (notifyHold) emitHoldEvent("empty", "未听清，请重试");
                     resumeWakeIfNeeded();
                     return;
                 }
@@ -771,7 +920,10 @@ public class VoiceController {
                 String ackAudioUrl = json.optString("ackAudioUrl", "").trim();
                 boolean rejected = json.optBoolean("rejected", false);
 
-                if (!rejected) {
+                if (rejected) {
+                    if (notifyHold) emitHoldEvent("rejected", "未识别为主人声音");
+                } else {
+                    if (notifyHold) emitHoldEvent("submitted", text);
                     mainHandler.post(() -> {
                         if (!destroyed && callback != null) {
                             callback.onCommandSubmitted(text, ackText);
@@ -793,6 +945,7 @@ public class VoiceController {
                 }
             } catch (Throwable err) {
                 err.printStackTrace();
+                if (notifyHold) emitHoldEvent("error", "语音识别异常");
             }
             resumeWakeIfNeeded();
         });
@@ -941,6 +1094,7 @@ public class VoiceController {
             }
             isSpeaking = false;
             abandonAudioFocus();
+            syncWakeLock();
             if (onDone != null) onDone.run();
         };
         mp.setOnCompletionListener(p -> finish.run());
@@ -987,6 +1141,7 @@ public class VoiceController {
         }
         isSpeaking = false;
         abandonAudioFocus();
+        syncWakeLock();
     }
 
     private AudioAttributes buildSpeechAudioAttrs() {
@@ -1102,6 +1257,8 @@ public class VoiceController {
         destroyed = true;
         wakeDesired = false;
         recordingCancelled = true;
+        holdCancelled = true;
+        holdActive = false;
         stopWakeLoop();
         stopPlayback();
         syncWakeLock();

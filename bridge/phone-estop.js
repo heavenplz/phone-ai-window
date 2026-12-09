@@ -8,6 +8,48 @@ function parseKeyDownEvent(line) {
   return match ? match[1] : null;
 }
 
+function parseUserTouchEvent(line) {
+  const text = String(line || "");
+  if (/\bEV_KEY\s+BTN_TOUCH\s+DOWN\b/.test(text)) {
+    return "BTN_TOUCH";
+  }
+  const mtMatch = text.match(/\bEV_ABS\s+ABS_MT_TRACKING_ID\s+([0-9a-fA-F]+)\b/);
+  if (mtMatch && mtMatch[1].toLowerCase() !== "ffffffff") {
+    return "ABS_MT_TRACKING_ID";
+  }
+  return null;
+}
+
+function parsePhoneScreenLockOutput(stdout) {
+  const text = String(stdout || "");
+  const wakeMatch = text.match(/\bmWakefulness=(\w+)/);
+  const screenMatch = text.match(/\b(?:mScreenState=|Display Power:\s*state=)(\w+)/);
+  const showingMatch = text.match(/\b(?:showing|mIsShowing)=(true|false)\b/);
+
+  const awake = wakeMatch ? wakeMatch[1] === "Awake" : null;
+  const displayOn = screenMatch
+    ? screenMatch[1] === "ON"
+      ? true
+      : /^(OFF|DOZE|SUSPEND)$/i.test(screenMatch[1])
+        ? false
+        : null
+    : null;
+  const keyguardShowing = showingMatch ? showingMatch[1] === "true" : null;
+
+  // 注意：scrcpy 黑屏模式下 displayOn=false，但 awake=true 且 keyguardShowing=false，不算锁屏。
+  // 只有真正息屏休眠 (awake=false) 或锁屏界面出现 (keyguardShowing=true) 才算锁屏。
+  let locked = null;
+  if (awake === false || keyguardShowing === true) {
+    locked = true;
+  } else if (awake === true && keyguardShowing === false) {
+    locked = false;
+  } else if (awake === true && keyguardShowing === null && displayOn === true) {
+    locked = false;
+  }
+
+  return { awake, displayOn, keyguardShowing, locked };
+}
+
 function createBurstDetector({ threshold = 3, windowMs = 2500 } = {}) {
   const countNeeded = Math.max(2, Number.isFinite(threshold) ? Math.floor(threshold) : 3);
   const windowLimit = Math.max(500, Number.isFinite(windowMs) ? Math.floor(windowMs) : 2500);
@@ -96,9 +138,13 @@ function startPhoneEmergencyStop({
   serial = "",
   threshold = 3,
   windowMs = 2500,
-  onTrigger = () => {}
+  onTrigger = () => {},
+  detectUserTouch = false,
+  userTouchGraceMs = 900,
+  isBlackScreenActive = () => false,
+  onUserOperate = () => {}
 } = {}) {
-  if (!enabled) {
+  if (!enabled && !detectUserTouch) {
     return { stop() {} };
   }
 
@@ -106,6 +152,8 @@ function startPhoneEmergencyStop({
   let triggered = false;
   let child = null;
   let rl = null;
+  const startedAt = Date.now();
+  const grace = Math.max(0, Number.isFinite(userTouchGraceMs) ? userTouchGraceMs : 900);
   const detectBurst = createBurstDetector({ threshold, windowMs });
 
   const stop = () => {
@@ -119,6 +167,13 @@ function startPhoneEmergencyStop({
       killChildQuietly(child);
       child = null;
     }
+  };
+
+  const fireUserOperate = (targetSerial, kind, reason) => {
+    if (stopped || triggered) return;
+    triggered = true;
+    stop();
+    onUserOperate({ serial: targetSerial, kind, reason });
   };
 
   resolveTargetSerial(adbBin, serial)
@@ -141,18 +196,46 @@ function startPhoneEmergencyStop({
       rl = createInterface({ input: spawned.stdout, crlfDelay: Infinity });
       rl.on("line", (line) => {
         if (stopped || triggered) return;
-        const key = parseKeyDownEvent(line);
-        if (!key) return;
-        const burst = detectBurst(key);
-        if (!burst) return;
-        triggered = true;
-        stop();
-        onTrigger({
-          key: burst.key,
-          count: burst.count,
-          serial: targetSerial,
-          reason: `手机连按 ${burst.count} 次${burst.label}`
-        });
+
+        // 1. 物理音量键连按急停（优先级最高）
+        if (enabled) {
+          const key = parseKeyDownEvent(line);
+          if (key) {
+            const burst = detectBurst(key);
+            if (burst) {
+              triggered = true;
+              stop();
+              onTrigger({
+                key: burst.key,
+                count: burst.count,
+                serial: targetSerial,
+                reason: `手机连按 ${burst.count} 次${burst.label}`
+              });
+            }
+            return;
+          }
+        }
+
+        // 2. 用户操作手机自动避让（单进程共享同一条 getevent -l，零额外开销）
+        if (detectUserTouch && Date.now() - startedAt >= grace) {
+          const touch = parseUserTouchEvent(line);
+          if (touch) {
+            if (!isBlackScreenActive()) {
+              fireUserOperate(targetSerial, "touch", "检测到你触摸了手机屏幕");
+            }
+            return;
+          }
+          if (/\bEV_KEY\s+KEY_POWER\s+UP\b/.test(line) && isBlackScreenActive()) {
+            const t = setTimeout(async () => {
+              if (stopped || triggered) return;
+              const isOn = await getPhoneDisplayOn({ adbBin, serial: targetSerial }).catch(() => null);
+              if (!stopped && !triggered && isOn === true) {
+                fireUserOperate(targetSerial, "power_wake", "检测到你按下电源键点亮了屏幕");
+              }
+            }, 400);
+            t.unref();
+          }
+        }
       });
     })
     .catch(() => {});
@@ -418,6 +501,185 @@ function startPowerKeyMonitor({ adbBin = "adb", serial = "", onPowerWake = () =>
   return { stop };
 }
 
+async function getPhoneScreenLockState({ adbBin = "adb", serial = "", preferredSerial = "" } = {}) {
+  const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial));
+  if (!targetSerial) {
+    return { ok: false, serial: "", awake: null, displayOn: null, keyguardShowing: null, locked: null };
+  }
+  const res = await execAdb(
+    adbBin,
+    [
+      "-s",
+      targetSerial,
+      "shell",
+      "dumpsys power 2>/dev/null | grep -m1 mWakefulness=; dumpsys display 2>/dev/null | grep -m1 -E 'mScreenState=|Display Power: state='; dumpsys window policy 2>/dev/null | grep -m1 -E 'showing=|mIsShowing='"
+    ],
+    3000
+  );
+  if (!res.ok) {
+    return { ok: false, serial: targetSerial, awake: null, displayOn: null, keyguardShowing: null, locked: null };
+  }
+  return { ok: true, serial: targetSerial, ...parsePhoneScreenLockOutput(res.stdout) };
+}
+
+function startPhoneUserActivityMonitor({
+  enabled = true,
+  adbBin = "adb",
+  serial = "",
+  graceMs = 900,
+  isBlackScreenActive = () => false,
+  onUserOperate = () => {}
+} = {}) {
+  if (!enabled) {
+    return { stop() {} };
+  }
+
+  let stopped = false;
+  let triggered = false;
+  let child = null;
+  let rl = null;
+  const startedAt = Date.now();
+  const grace = Math.max(0, Number.isFinite(graceMs) ? graceMs : 900);
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (rl) {
+      try { rl.close(); } catch {}
+      rl = null;
+    }
+    if (child) {
+      killChildQuietly(child);
+      child = null;
+    }
+  };
+
+  const fire = (targetSerial, kind, reason) => {
+    if (stopped || triggered) return;
+    triggered = true;
+    stop();
+    onUserOperate({ serial: targetSerial, kind, reason });
+  };
+
+  resolveTargetSerial(adbBin, serial)
+    .then((targetSerial) => {
+      if (stopped || !targetSerial) return;
+      const spawned = spawn(adbBin, ["-s", targetSerial, "shell", "getevent", "-l"], {
+        stdio: ["ignore", "pipe", "ignore"],
+        detached: process.platform !== "win32"
+      });
+      child = spawned;
+      spawned.on("error", () => {
+        if (child === spawned) child = null;
+      });
+      spawned.on("close", () => {
+        if (child === spawned) child = null;
+      });
+
+      rl = createInterface({ input: spawned.stdout, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        if (stopped || triggered) return;
+        if (Date.now() - startedAt < grace) return;
+
+        // 1. 物理触摸屏事件（仅真人手指触发，ADB/uiautomator/scrcpy 注入绝不会触发）
+        const touch = parseUserTouchEvent(line);
+        if (touch) {
+          if (!isBlackScreenActive()) {
+            fire(targetSerial, "touch", "检测到你触摸了手机屏幕");
+          }
+          return;
+        }
+
+        // 2. 物理电源键抬起：若在黑屏模式下被用户按下点亮屏幕，也视为用户接管手机
+        if (/\bEV_KEY\s+KEY_POWER\s+UP\b/.test(line) && isBlackScreenActive()) {
+          const t = setTimeout(async () => {
+            if (stopped || triggered) return;
+            const isOn = await getPhoneDisplayOn({ adbBin, serial: targetSerial }).catch(() => null);
+            if (!stopped && !triggered && isOn === true) {
+              fire(targetSerial, "power_wake", "检测到你按下电源键点亮了屏幕");
+            }
+          }, 400);
+          t.unref();
+        }
+      });
+    })
+    .catch(() => {});
+
+  return { stop };
+}
+
+function startPhoneLockWaiter({
+  adbBin = "adb",
+  serial = "",
+  preferredSerial = "",
+  stableLockMs = 3000,
+  pollIntervalMs = 700,
+  probeLockState = null,
+  onLockedStable = () => {}
+} = {}) {
+  let stopped = false;
+  let fired = false;
+  let timer = null;
+  let lockedSince = null;
+  const requiredMs = Math.max(500, Number.isFinite(stableLockMs) ? stableLockMs : 3000);
+  const intervalMs = Math.max(200, Number.isFinite(pollIntervalMs) ? pollIntervalMs : 700);
+  const doProbe =
+    typeof probeLockState === "function"
+      ? probeLockState
+      : () => getPhoneScreenLockState({ adbBin, serial, preferredSerial });
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    if (timer) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+
+  const scheduleNext = (ms) => {
+    if (stopped || fired) return;
+    timer = setTimeout(tick, ms);
+    timer.unref();
+  };
+
+  const tick = async () => {
+    if (stopped || fired) return;
+    try {
+      const st = await doProbe();
+      if (stopped || fired) return;
+      if (st && st.ok) {
+        if (st.locked === true) {
+          const now = Date.now();
+          if (lockedSince === null) {
+            lockedSince = now;
+          }
+          const elapsed = now - lockedSince;
+          if (elapsed >= requiredMs) {
+            fired = true;
+            stop();
+            onLockedStable({ serial: st.serial || serial || "", lockedDurationMs: elapsed });
+            return;
+          }
+          // 临近阈值时缩短轮询间隔，保证 3 秒精准触发
+          const remain = Math.max(150, requiredMs - elapsed);
+          scheduleNext(Math.min(intervalMs, remain));
+          return;
+        }
+        if (st.locked === false) {
+          lockedSince = null;
+        }
+      }
+    } catch {}
+    scheduleNext(intervalMs);
+  };
+
+  // 先延迟一小会再开始检测，避免暂停瞬间的状态抖动
+  scheduleNext(Math.min(intervalMs, 500));
+
+  return { stop };
+}
+
 async function wakePhoneScreen({ adbBin = "adb", serial = "", preferredSerial = "" } = {}) {
   const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial));
   if (!targetSerial) return { ok: false, serial: "" };
@@ -570,6 +832,8 @@ async function ensurePhoneReverseTunnel({ adbBin = "adb", preferredSerial = "", 
 
 module.exports = {
   parseKeyDownEvent,
+  parseUserTouchEvent,
+  parsePhoneScreenLockOutput,
   createBurstDetector,
   parseAdbDevices,
   parseMdnsEndpoints,
@@ -582,7 +846,10 @@ module.exports = {
   getPhoneAdbStatus,
   startPhoneBlackScreen,
   getPhoneDisplayOn,
+  getPhoneScreenLockState,
   startPowerKeyMonitor,
+  startPhoneUserActivityMonitor,
+  startPhoneLockWaiter,
   wakePhoneScreen,
   ensurePhoneReverseTunnel,
   startPhoneEmergencyStop

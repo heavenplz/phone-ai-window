@@ -12,6 +12,8 @@ const { createConsoleHub } = require("./console-hub");
 const { createVoiceRuntime } = require("./voice-runtime");
 const {
   startPhoneEmergencyStop,
+  startPhoneUserActivityMonitor,
+  startPhoneLockWaiter,
   reconnectPhoneAdb,
   getPhoneAdbStatus,
   startPhoneBlackScreen,
@@ -97,6 +99,8 @@ const config = {
 };
 
 const BLACKSCREEN_PREF_FILE = path.join(DATA_DIR, "phone-blackscreen.json");
+const AUTOYIELD_PREF_FILE = path.join(DATA_DIR, "phone-autoyield.json");
+const DEFAULT_AUTOYIELD_RESUME_DELAY_MS = 3000;
 let tokenCache = { token: "", expiresAt: 0 };
 let botInfoCache = { value: null, expiresAt: 0 };
 const seenMessageIds = new Set();
@@ -109,6 +113,19 @@ let blackScreenState = {
   startedAt: "",
   handle: null,
   powerMonitor: null
+};
+let autoYieldState = {
+  active: false,
+  kind: "",
+  sessionId: "",
+  chatKey: "",
+  event: null,
+  displayName: "",
+  serial: "",
+  reason: "",
+  pausedAt: "",
+  resumeDelayMs: DEFAULT_AUTOYIELD_RESUME_DELAY_MS,
+  waiter: null
 };
 let wsClient = null;
 let keepAwakeState = {
@@ -565,6 +582,9 @@ function parseInterruptCommand(text) {
 }
 
 function enqueueStandardMessage(event) {
+  if (!event.fromAutoYield && cancelAutoYield()) {
+    consoleHub.notifyExternalStateChange();
+  }
   const chatKey = chatKeyForEvent(event);
   const queuedEvent = { ...event, generation: getChatGeneration(chatKey) };
   workQueue = workQueue
@@ -599,6 +619,153 @@ async function writeAutoBlackScreenPref(enabled) {
     `${JSON.stringify({ auto: Boolean(enabled), updatedAt: new Date().toISOString() }, null, 2)}\n`,
     { mode: 0o600 }
   );
+}
+
+function readAutoYieldPref() {
+  try {
+    const raw = JSON.parse(fsSync.readFileSync(AUTOYIELD_PREF_FILE, "utf8"));
+    const enabled = raw && typeof raw.enabled === "boolean" ? raw.enabled : true;
+    const delay = Number(raw && raw.resumeDelayMs);
+    return {
+      enabled,
+      resumeDelayMs: Number.isFinite(delay) && delay >= 500 ? Math.floor(delay) : DEFAULT_AUTOYIELD_RESUME_DELAY_MS
+    };
+  } catch {
+    return { enabled: true, resumeDelayMs: DEFAULT_AUTOYIELD_RESUME_DELAY_MS };
+  }
+}
+
+async function writeAutoYieldPref({ enabled, resumeDelayMs } = {}) {
+  const prev = readAutoYieldPref();
+  const next = {
+    enabled: typeof enabled === "boolean" ? enabled : prev.enabled,
+    resumeDelayMs:
+      Number.isFinite(Number(resumeDelayMs)) && Number(resumeDelayMs) >= 500
+        ? Math.floor(Number(resumeDelayMs))
+        : prev.resumeDelayMs,
+    updatedAt: new Date().toISOString()
+  };
+  await fs.mkdir(DATA_DIR, { recursive: true });
+  await fs.writeFile(AUTOYIELD_PREF_FILE, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+  if (!next.enabled) {
+    cancelAutoYield();
+  }
+  return next;
+}
+
+function getAutoYieldStatus() {
+  const pref = readAutoYieldPref();
+  return {
+    enabled: pref.enabled,
+    resumeDelayMs: pref.resumeDelayMs,
+    waitingForLock: Boolean(autoYieldState.active),
+    kind: autoYieldState.kind || "",
+    sessionId: autoYieldState.sessionId || "",
+    displayName: autoYieldState.displayName || "",
+    reason: autoYieldState.reason || "",
+    pausedAt: autoYieldState.pausedAt || ""
+  };
+}
+
+function cancelAutoYield() {
+  const wasActive = Boolean(autoYieldState.active);
+  if (autoYieldState.waiter) {
+    try { autoYieldState.waiter.stop(); } catch {}
+  }
+  autoYieldState = {
+    active: false,
+    kind: "",
+    sessionId: "",
+    chatKey: "",
+    event: null,
+    displayName: "",
+    serial: "",
+    reason: "",
+    pausedAt: "",
+    resumeDelayMs: readAutoYieldPref().resumeDelayMs,
+    waiter: null
+  };
+  return wasActive;
+}
+
+function triggerAutoYieldPause(task, info = {}) {
+  if (!task || activeTask !== task || task.controller.signal.aborted) {
+    return false;
+  }
+  const pref = readAutoYieldPref();
+  if (!pref.enabled) {
+    return false;
+  }
+
+  // 若处于黑屏模式，立刻退出黑屏让出正常屏幕
+  if (blackScreenState.active) {
+    stopBlackScreenSession();
+  }
+
+  const reason = info.reason || "检测到你在操作手机";
+  task.interruptedBy = "user_yield";
+  task.stopMode = "pause";
+  task.controller.abort(reason);
+
+  cancelAutoYield();
+  const isConsole = Boolean(task.consoleSessionId);
+  const serial = info.serial || config.phoneEstopSerial || "";
+  const resumeDelayMs = pref.resumeDelayMs;
+
+  const waiter = startPhoneLockWaiter({
+    adbBin: config.phoneEstopAdbBin,
+    serial,
+    preferredSerial: config.phoneEstopSerial,
+    stableLockMs: resumeDelayMs,
+    pollIntervalMs: 700,
+    onLockedStable: () => {
+      if (!autoYieldState.active || autoYieldState.waiter !== waiter) return;
+      if (!readAutoYieldPref().enabled) {
+        cancelAutoYield();
+        consoleHub.notifyExternalStateChange();
+        return;
+      }
+      const saved = { ...autoYieldState };
+      cancelAutoYield();
+      consoleHub.notifyExternalStateChange();
+      if (activeTask && !activeTask.controller.signal.aborted) {
+        return;
+      }
+      const secText = Math.round((saved.resumeDelayMs || DEFAULT_AUTOYIELD_RESUME_DELAY_MS) / 1000);
+      if (saved.kind === "console") {
+        consoleHub
+          .handleResume(saved.sessionId || "main", {
+            autoResume: true,
+            reason: `锁屏 ${secText} 秒后自动继续`
+          })
+          .catch((err) => {
+            console.error("auto-yield console resume failed", err);
+          });
+      } else if (saved.kind === "feishu" && saved.event) {
+        enqueueStandardMessage({
+          ...saved.event,
+          fromAutoYield: true,
+          text: `请根据上面的上下文继续执行刚才因用户操作手机而自动暂停的任务（已锁屏 ${secText} 秒自动续跑）。`
+        });
+      }
+    }
+  });
+
+  autoYieldState = {
+    active: true,
+    kind: isConsole ? "console" : "feishu",
+    sessionId: isConsole ? task.consoleSessionId : "",
+    chatKey: task.chatKey || "",
+    event: isConsole ? null : task.feishuEvent || null,
+    displayName: task.displayName || "",
+    serial,
+    reason,
+    pausedAt: new Date().toISOString(),
+    resumeDelayMs,
+    waiter
+  };
+  consoleHub.notifyExternalStateChange();
+  return true;
 }
 
 function stopBlackScreenSession() {
@@ -642,6 +809,13 @@ async function ensurePhoneBlackScreen() {
     onPowerWake: () => {
       if (blackScreenState.handle === started) {
         stopBlackScreenSession();
+        if (activeTask && !activeTask.controller.signal.aborted && readAutoYieldPref().enabled) {
+          triggerAutoYieldPause(activeTask, {
+            serial: started.serial,
+            kind: "power_wake",
+            reason: "检测到你按下电源键点亮了屏幕"
+          });
+        }
         consoleHub.notifyExternalStateChange();
       }
     }
@@ -670,6 +844,12 @@ function parseInstantPhoneScreenCommand(text) {
   }
   if (/^(?:自动黑屏关|关闭自动黑屏|自动防误触关|关闭自动防误触)$/.test(value)) {
     return { type: "blackscreen_auto", enabled: false };
+  }
+  if (/^(?:自动避让开|开启自动避让|打开自动避让|避让模式开|碰手机暂停开|自动续跑开)$/.test(value)) {
+    return { type: "autoyield_auto", enabled: true };
+  }
+  if (/^(?:自动避让关|关闭自动避让|避让模式关|碰手机暂停关|自动续跑关)$/.test(value)) {
+    return { type: "autoyield_auto", enabled: false };
   }
   return null;
 }
@@ -719,6 +899,19 @@ async function handleInstantPhoneScreenCommand(event, command) {
         ? "已开启「自动黑屏防误触」：以后每次通过飞书执行任务时，会自动先把手机置为黑屏防误触模式（发送“自动黑屏关”可关闭）。"
         : "已关闭「自动黑屏防误触」：需要时可随时发送“黑屏模式”手动开启。"
     );
+    return;
+  }
+
+  if (command.type === "autoyield_auto") {
+    const pref = await writeAutoYieldPref({ enabled: command.enabled });
+    consoleHub.notifyExternalStateChange();
+    const sec = Math.round(pref.resumeDelayMs / 1000);
+    await replyText(
+      event.messageId,
+      pref.enabled
+        ? `已开启「操作手机自动避让」：任意任务执行中只要你触碰手机或亮屏就立刻暂停，锁屏 ${sec} 秒后自动继续。`
+        : "已关闭「操作手机自动避让」。"
+    );
   }
 }
 
@@ -753,6 +946,9 @@ async function handleInterruptCommand(event, command) {
 
   const chatKey = chatKeyForEvent(event);
   bumpChatGeneration(chatKey);
+  if (cancelAutoYield()) {
+    consoleHub.notifyExternalStateChange();
+  }
 
   const canAbortActive = Boolean(
     activeTask &&
@@ -891,6 +1087,13 @@ async function handleMessageEvent(event) {
       chatKey,
       chatId: event.chatId,
       messageId: event.messageId,
+      feishuEvent: {
+        chatId: event.chatId,
+        messageId: event.messageId,
+        senderOpenId: event.senderOpenId,
+        senderUserId: event.senderUserId,
+        chatType: event.chatType
+      },
       controller,
       engineName: executionTarget.name,
       displayName: executionTarget.displayName,
@@ -908,9 +1111,16 @@ async function handleMessageEvent(event) {
       windowMs: config.phoneEstopWindowMs,
       onTrigger: (info) => {
         if (activeTask !== task || controller.signal.aborted) return;
+        cancelAutoYield();
         task.interruptedBy = "phone";
         task.stopMode = "pause";
         controller.abort(info.reason || "手机物理急停");
+      },
+      detectUserTouch: readAutoYieldPref().enabled,
+      userTouchGraceMs: 900,
+      isBlackScreenActive: () => Boolean(blackScreenState.active && blackScreenState.handle),
+      onUserOperate: (info) => {
+        triggerAutoYieldPause(task, info);
       }
     });
 
@@ -933,9 +1143,20 @@ async function handleMessageEvent(event) {
 
     if (result?.aborted || controller.signal.aborted) {
       const actionLabel = task.stopMode === "pause" ? "暂停" : "停止";
-      const sourceLabel = task.interruptedBy === "phone" ? "手机物理急停" : "用户指令";
+      const sourceLabel =
+        task.interruptedBy === "user_yield"
+          ? "用户操作手机自动避让"
+          : task.interruptedBy === "phone"
+            ? "手机物理急停"
+            : "用户指令";
       await appendChatHistory(preparedEvent, `[上一轮操作已被中途${actionLabel}（${sourceLabel}）]`, { ok: true });
-      if (task.interruptedBy === "phone") {
+      if (task.interruptedBy === "user_yield") {
+        const sec = Math.round(readAutoYieldPref().resumeDelayMs / 1000);
+        await replyText(
+          event.messageId,
+          `👋 检测到你在操作手机，已自动避让暂停（${executionTarget.displayName}）。锁屏 ${sec} 秒后将自动继续。`
+        );
+      } else if (task.interruptedBy === "phone") {
         const reasonText = result?.abortReason ? `（${result.abortReason}）` : "";
         await replyText(
           event.messageId,
@@ -2438,6 +2659,7 @@ function loadDotEnv(file) {
 }
 
 function cleanupBackgroundHelpers() {
+  cancelAutoYield();
   stopBlackScreenSession();
   stopKeepAwakeProcess();
   geminiPool.disposeAll();
@@ -2504,6 +2726,7 @@ const consoleHub = createConsoleHub({
     const task = {
       chatKey: event.chatId,
       chatId: event.chatId,
+      consoleSessionId: sessionId,
       messageId: event.messageId,
       controller,
       engineName: engine,
@@ -2522,9 +2745,16 @@ const consoleHub = createConsoleHub({
       windowMs: config.phoneEstopWindowMs,
       onTrigger: (info) => {
         if (activeTask !== task || controller.signal.aborted) return;
+        cancelAutoYield();
         task.interruptedBy = "phone";
         task.stopMode = "pause";
         controller.abort(info.reason || "手机物理急停");
+      },
+      detectUserTouch: readAutoYieldPref().enabled,
+      userTouchGraceMs: 900,
+      isBlackScreenActive: () => Boolean(blackScreenState.active && blackScreenState.handle),
+      onUserOperate: (info) => {
+        triggerAutoYieldPause(task, info);
       }
     });
     try {
@@ -2576,6 +2806,9 @@ const consoleHub = createConsoleHub({
     return { ok: Boolean(stopped || wake.ok), stopped, wake };
   },
   setAutoBlackScreen: writeAutoBlackScreenPref,
+  getAutoYieldStatus,
+  setAutoYield: writeAutoYieldPref,
+  cancelAutoYield,
   getPhoneStatus: () => getPhoneAdbStatus({
     adbBin: config.phoneEstopAdbBin,
     preferredSerial: config.phoneEstopSerial

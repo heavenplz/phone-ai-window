@@ -2,6 +2,7 @@ package com.quanquan.phoneaiwindow;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
@@ -356,15 +357,22 @@ public class MainActivity extends Activity {
         );
         stopLp.topMargin = dp(10);
         btnStop.setOnClickListener(v -> {
-            Intent stopIntent = new Intent(this, FloatingWindowService.class);
-            stopIntent.setAction(FloatingWindowService.ACTION_STOP);
-            startService(stopIntent);
-            Toast.makeText(this, "已关闭悬浮控制窗", Toast.LENGTH_SHORT).show();
+            new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("关闭确认")
+                .setMessage("确定关闭 AI 悬浮控制窗并停止后台服务吗？")
+                .setPositiveButton("确定关闭", (dialog, which) -> {
+                    Intent stopIntent = new Intent(this, FloatingWindowService.class);
+                    stopIntent.setAction(FloatingWindowService.ACTION_STOP);
+                    startService(stopIntent);
+                    Toast.makeText(this, "已关闭悬浮控制窗", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
         });
         root.addView(btnStop, stopLp);
 
         TextView tip = new TextView(this);
-        tip.setText("提示：长按悬浮圆点可随时语音下达指令；开启「大白大白」唤醒后可免提喊名字对话并自动语音汇报。");
+        tip.setText("提示：按住聊天输入栏（或长按悬浮圆点）即可语音输入；开启「大白大白」唤醒可免提对话，关闭即停止监听不耗电。");
         tip.setTextColor(Color.parseColor("#64748B"));
         tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tip.setGravity(Gravity.CENTER_HORIZONTAL);
