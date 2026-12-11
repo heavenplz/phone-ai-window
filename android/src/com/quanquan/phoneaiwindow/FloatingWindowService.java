@@ -26,6 +26,7 @@ import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.provider.Settings;
+import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.ActionMode;
@@ -83,8 +84,8 @@ public class FloatingWindowService extends Service {
     private WindowManager.LayoutParams expandedParams;
     private TextView headerDot;
     private TextView headerTitle;
+    private TextView headerSub;
     private TextView btnWakeToggle;
-    private TextView btnSizeToggle;
     private Context themedWebContext;
     private FrameLayout webWrap;
     private LinearLayout actionModeBar;
@@ -98,7 +99,6 @@ public class FloatingWindowService extends Service {
     private ObjectAnimator bubblePulseAnimator;
 
     private boolean isMinimized = false;
-    private boolean isCompactHeight = false;
     private boolean isWindowFocusable = true;
     private volatile boolean isImeOpen = false;
     private volatile long imeLastClosedAtMs = 0L;
@@ -120,6 +120,7 @@ public class FloatingWindowService extends Service {
     private volatile boolean webViewOnErrorPage = false;
     private volatile String activeBaseUrl = "";
     private String currentQuotaShort = "";
+    private String currentQuotaReset = "";
     private String latestFinishedAt = "";
     private String seenFinishedAt = "";
     private String lastNotifText = "";
@@ -595,9 +596,9 @@ public class FloatingWindowService extends Service {
         titleBar.setOrientation(LinearLayout.HORIZONTAL);
         titleBar.setGravity(Gravity.CENTER_VERTICAL);
         titleBar.setBackgroundColor(Color.parseColor("#162036"));
-        titleBar.setPadding(dp(10), dp(5), dp(6), dp(5));
+        titleBar.setPadding(dp(10), dp(4), dp(6), dp(4));
         expandedContainer.addView(titleBar, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(40)
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
         ));
 
         headerDot = new TextView(this);
@@ -607,14 +608,35 @@ public class FloatingWindowService extends Service {
         headerDot.setPadding(0, 0, dp(5), 0);
         titleBar.addView(headerDot);
 
+        LinearLayout headerTextCol = new LinearLayout(this);
+        headerTextCol.setOrientation(LinearLayout.VERTICAL);
+        headerTextCol.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        titleBar.addView(headerTextCol, titleLp);
+
         headerTitle = new TextView(this);
         headerTitle.setText("已连接");
         headerTitle.setTextColor(Color.parseColor("#F1F5F9"));
-        headerTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f);
+        headerTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f);
         headerTitle.setTypeface(Typeface.DEFAULT_BOLD);
         headerTitle.setSingleLine(true);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        titleBar.addView(headerTitle, titleLp);
+        headerTitle.setEllipsize(TextUtils.TruncateAt.END);
+        headerTitle.setIncludeFontPadding(false);
+        headerTextCol.addView(headerTitle);
+
+        headerSub = new TextView(this);
+        headerSub.setText("");
+        headerSub.setTextColor(Color.parseColor("#93C5FD"));
+        headerSub.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f);
+        headerSub.setSingleLine(true);
+        headerSub.setEllipsize(TextUtils.TruncateAt.END);
+        headerSub.setIncludeFontPadding(false);
+        headerSub.setVisibility(View.GONE);
+        LinearLayout.LayoutParams subLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        subLp.topMargin = dp(2);
+        headerTextCol.addView(headerSub, subLp);
 
         btnWakeToggle = makeBarBtn(AppConfig.getWakeShortName(this), "#1E293B", "#94A3B8");
         btnWakeToggle.setOnClickListener(v -> {
@@ -622,10 +644,6 @@ public class FloatingWindowService extends Service {
             setWakeWordMode(next, true);
         });
         titleBar.addView(btnWakeToggle, barBtnLp());
-
-        btnSizeToggle = makeBarBtn("半屏", "#1E293B", "#CBD5E1");
-        btnSizeToggle.setOnClickListener(v -> toggleWindowSize());
-        titleBar.addView(btnSizeToggle, barBtnLp());
 
         TextView btnReload = makeBarBtn("⟳", "#1E293B", "#CBD5E1");
         btnReload.setOnClickListener(v -> {
@@ -648,10 +666,11 @@ public class FloatingWindowService extends Service {
         btnClose.setOnClickListener(v -> confirmStopService());
         titleBar.addView(btnClose, barBtnLp());
 
-        // Dragging on title bar moves the floating window smoothly
+        // Dragging on title bar moves the floating window smoothly; tapping refreshes quota
         titleBar.setOnTouchListener(new View.OnTouchListener() {
             int initX, initY;
             float downX, downY;
+            boolean moved;
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
@@ -662,14 +681,34 @@ public class FloatingWindowService extends Service {
                         initY = expandedParams.y;
                         downX = e.getRawX();
                         downY = e.getRawY();
+                        moved = false;
                         return true;
                     case MotionEvent.ACTION_MOVE:
-                        int nx = initX + (int) (e.getRawX() - downX);
-                        int ny = initY + (int) (e.getRawY() - downY);
-                        expandedParams.x = Math.max(0, Math.min(screenW - expandedParams.width, nx));
-                        expandedParams.y = Math.max(dp(24), Math.min(screenH - dp(120), ny));
-                        if (!isImeOpen) savedWindowY = expandedParams.y;
-                        windowManager.updateViewLayout(expandedContainer, expandedParams);
+                        float dx = e.getRawX() - downX;
+                        float dy = e.getRawY() - downY;
+                        if (Math.hypot(dx, dy) > dp(6)) {
+                            moved = true;
+                        }
+                        if (moved) {
+                            int nx = initX + (int) dx;
+                            int ny = initY + (int) dy;
+                            expandedParams.x = Math.max(0, Math.min(screenW - expandedParams.width, nx));
+                            expandedParams.y = Math.max(dp(24), Math.min(screenH - dp(120), ny));
+                            if (!isImeOpen) savedWindowY = expandedParams.y;
+                            windowManager.updateViewLayout(expandedContainer, expandedParams);
+                        }
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                        if (!moved && webView != null && !webViewOnErrorPage) {
+                            webView.evaluateJavascript("window.refreshQuota && window.refreshQuota(true)", null);
+                            String info = currentQuotaShort;
+                            if (!currentQuotaReset.isEmpty()) {
+                                info = info.isEmpty() ? currentQuotaReset : (info + "\n" + currentQuotaReset);
+                            }
+                            if (!info.isEmpty()) {
+                                Toast.makeText(FloatingWindowService.this, "刷新算力中…\n" + info, Toast.LENGTH_SHORT).show();
+                            }
+                        }
                         return true;
                 }
                 return false;
@@ -1043,7 +1082,7 @@ public class FloatingWindowService extends Service {
         if (expandedContainer == null || expandedParams == null || isMinimized) return;
         refreshScreenSize();
         int normalW = (int) (screenW * 0.94f);
-        int normalH = (int) (screenH * (isCompactHeight ? 0.48f : 0.72f));
+        int normalH = (int) (screenH * 0.72f);
         int baseY = savedWindowY >= 0 ? savedWindowY : dp(20);
 
         int targetY = baseY;
@@ -1078,13 +1117,6 @@ public class FloatingWindowService extends Service {
                 }
             }, 80);
         }
-    }
-
-    private void toggleWindowSize() {
-        if (expandedContainer == null || expandedParams == null || isMinimized) return;
-        isCompactHeight = !isCompactHeight;
-        btnSizeToggle.setText(isCompactHeight ? "大窗" : "半屏");
-        applyExpandedWindowBounds();
     }
 
     public void minimizeWindow() {
@@ -1130,7 +1162,7 @@ public class FloatingWindowService extends Service {
 
             refreshScreenSize();
             int w = (int) (screenW * 0.94f);
-            int h = (int) (screenH * (isCompactHeight ? 0.48f : 0.72f));
+            int h = (int) (screenH * 0.72f);
             expandedParams.width = w;
             expandedParams.height = h;
             expandedParams.y = savedWindowY >= 0 ? savedWindowY : dp(48);
@@ -1246,6 +1278,14 @@ public class FloatingWindowService extends Service {
         if (headerDot != null) headerDot.setTextColor(headerDotColor);
         if (headerTitle != null) {
             headerTitle.setText(titleText);
+        }
+        if (headerSub != null) {
+            if (!currentQuotaReset.isEmpty()) {
+                headerSub.setText(currentQuotaReset);
+                headerSub.setVisibility(View.VISIBLE);
+            } else {
+                headerSub.setVisibility(View.GONE);
+            }
         }
         if (bubbleHalo != null) {
             bubbleHalo.setBackground(ovalBg(bubbleHaloFill, bubbleRingColor, dp(2)));
@@ -1487,10 +1527,17 @@ public class FloatingWindowService extends Service {
 
         @JavascriptInterface
         public void updateQuota(String quotaShort, int minPct) {
+            updateQuotaV2(quotaShort, "", minPct);
+        }
+
+        @JavascriptInterface
+        public void updateQuotaV2(String quotaShort, String resetShort, int minPct) {
             mainHandler.post(() -> {
                 String clean = quotaShort == null ? "" : quotaShort.replace(" · ", " ").trim();
-                if (!clean.equals(currentQuotaShort)) {
+                String cleanReset = resetShort == null ? "" : resetShort.trim();
+                if (!clean.equals(currentQuotaShort) || !cleanReset.equals(currentQuotaReset)) {
                     currentQuotaShort = clean;
+                    currentQuotaReset = cleanReset;
                     refreshVisualBadges();
                 }
             });
