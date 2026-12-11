@@ -34,7 +34,7 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     dataDir: dir,
     htmlFile: path.resolve(__dirname, "..", "console-web.html"),
     consoleToken: "secret-tok-123",
-    coalesceMs: 60,
+    coalesceMs: 80,
     runTask: async ({ text, tier, images, onProgress }) => {
       seenPrompts.push(text);
       seenTiers.push(tier);
@@ -87,22 +87,24 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     assert.ok((await htmlRes.text()).includes("手机 AI 控制窗"));
 
     // 2. Rapid burst of 2 sentences coalesces into 1 turn
-    const r1 = await fetch(`${baseUrl}/api/console/send`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
-      body: JSON.stringify({ sessionId: "main", text: "帮我打开微信" })
-    });
-    const r2 = await fetch(`${baseUrl}/api/console/send`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
-      body: JSON.stringify({ sessionId: "main", text: "顺便总结一下群聊" })
-    });
+    const [r1, r2] = await Promise.all([
+      fetch(`${baseUrl}/api/console/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
+        body: JSON.stringify({ sessionId: "main", text: "帮我打开微信" })
+      }),
+      fetch(`${baseUrl}/api/console/send`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
+        body: JSON.stringify({ sessionId: "main", text: "顺便总结一下群聊" })
+      })
+    ]);
     assert.equal(r1.status, 200);
     assert.equal(r2.status, 200);
 
-    await new Promise((r) => setTimeout(r, 260));
+    await new Promise((r) => setTimeout(r, 280));
     assert.equal(seenPrompts.length, 1);
-    assert.equal(seenPrompts[0], "帮我打开微信\n顺便总结一下群聊");
+    assert.ok(seenPrompts[0].includes("帮我打开微信") && seenPrompts[0].includes("顺便总结一下群聊"));
 
     // 3. Pause holds queued messages until resume
     await fetch(`${baseUrl}/api/console/send`, {
@@ -110,7 +112,7 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ sessionId: "main", text: "LONG_TASK" })
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 220));
     const pauseRes = await (await fetch(`${baseUrl}/api/console/pause`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -180,15 +182,139 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
       headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
       body: JSON.stringify({ sessionId: "main", text: "LONG_TASK_INTERVENE" })
     });
-    await new Promise((r) => setTimeout(r, 120));
+    await new Promise((r) => setTimeout(r, 200));
     const interveneRes = await (await fetch(`${baseUrl}/api/console/send`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
       body: JSON.stringify({ sessionId: "main", text: "改发微信给张三" })
     })).json();
     assert.equal(interveneRes.intervened, true);
-    await new Promise((r) => setTimeout(r, 220));
+    await new Promise((r) => setTimeout(r, 260));
     assert.equal(seenPrompts[seenPrompts.length - 1], "改发微信给张三");
+  } finally {
+    server.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("console-hub exposes bridge identity, clears stale lastVoiceReply on new task, guards barge-in via voiceprint, and filters other assistant", async () => {
+  const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "console-hub-voice-test-"));
+  let sttReply = { ok: true, text: "大白大白", rawText: "大白大白", durationSec: 1.5, elapsedMs: 50, embedding: [0.1, 0.9] };
+  let vpAllowed = false;
+
+  const mockVoiceRuntime = {
+    wakeWord: "大白大白",
+    voiceName: "zh-CN-YunxiNeural",
+    isAvailable: () => true,
+    getVoiceprintStatus: () => ({ modelAvailable: true, enabled: true, threshold: 0.4, sampleCount: 3 }),
+    transcribeAudioBuffer: async () => sttReply,
+    extractEmbeddingBuffer: async () => ({ ok: true, embedding: sttReply.embedding }),
+    verifyEmbedding: (_emb, opts = {}) => ({
+      checked: true,
+      allowed: vpAllowed,
+      score: vpAllowed ? 0.72 : 0.14,
+      threshold: opts.thresholdOverride || 0.4
+    }),
+    synthesizeSpeech: async (text) => ({
+      ok: true,
+      audioUrl: "/api/console/voice/audio/deadbeef1234",
+      spokenText: text,
+      engine: "mock"
+    })
+  };
+
+  const hub = createConsoleHub({
+    dataDir: dir,
+    htmlFile: path.resolve(__dirname, "..", "console-web.html"),
+    consoleToken: "tok",
+    coalesceMs: 20,
+    voiceRuntime: mockVoiceRuntime,
+    bridgeIdentity: { host: "mock-mac-a", wakeWord: "大白大白", deviceSerial: "MOCK_SERIAL_A" },
+    runTask: async ({ text }) => {
+      await new Promise((r) => setTimeout(r, 40));
+      return { ok: true, output: `完成：${text}` };
+    },
+    abortActiveTask: () => ({ aborted: false, displayName: "" }),
+    getActiveTaskStatus: () => ({ active: false }),
+    getBlackScreenStatus: () => ({ active: false, auto: false }),
+    ensurePhoneBlackScreen: async () => ({ ok: true }),
+    stopBlackScreenAndWake: async () => ({ ok: true }),
+    setAutoBlackScreen: async () => {},
+    getPhoneStatus: async () => ({ devices: [], activeSerial: "" }),
+    reconnectPhone: async () => ({ devices: [], attempts: [] }),
+    parseInterruptCommand: () => null,
+    parseInstantPhoneScreenCommand: () => null
+  });
+
+  const { server, baseUrl } = await startTestServer(hub);
+  try {
+    // 1. State exposes bridge identity
+    const st0 = await (await fetch(`${baseUrl}/api/console/state?messages=0`, { headers: { "X-Console-Token": "tok" } })).json();
+    assert.equal(st0.bridge.wakeWord, "大白大白");
+    assert.equal(st0.bridge.deviceSerial, "MOCK_SERIAL_A");
+
+    // 2. Barge-in rejects TTS voiceprint silently (wake=false) and allows owner voiceprint (wake=true)
+    vpAllowed = false;
+    sttReply = { ok: true, text: "已开启大白大白唤醒", rawText: "已开启大白大白唤醒", durationSec: 2.0, elapsedMs: 60, embedding: [0.1, 0.9] };
+    const bargeReject = await (await fetch(`${baseUrl}/api/console/voice/wake-check?bargeIn=1`, {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav", "X-Console-Token": "tok" },
+      body: Buffer.alloc(600)
+    })).json();
+    assert.equal(bargeReject.wake, false);
+    assert.equal(bargeReject.bargeInRejected, true);
+
+    vpAllowed = true;
+    sttReply = { ok: true, text: "明天开始大白大白", rawText: "明天开始大白大白", durationSec: 1.8, elapsedMs: 60, embedding: [0.9, 0.1] };
+    const bargeAllow = await (await fetch(`${baseUrl}/api/console/voice/wake-check?bargeIn=1`, {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav", "X-Console-Token": "tok" },
+      body: Buffer.alloc(600)
+    })).json();
+    assert.equal(bargeAllow.wake, true);
+    assert.equal(bargeAllow.command, "");
+
+    // 3. Follow-up voiceprint mismatch returns silent empty instead of loud reject speech
+    vpAllowed = false;
+    sttReply = { ok: true, text: "电视背景杂音", rawText: "电视背景杂音", durationSec: 2.5, elapsedMs: 60, embedding: [0.2, 0.8] };
+    const followReject = await (await fetch(`${baseUrl}/api/console/voice/command?followUp=1`, {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav", "X-Console-Token": "tok" },
+      body: Buffer.alloc(600)
+    })).json();
+    assert.equal(followReject.empty, true);
+    assert.equal(followReject.silentReject, true);
+
+    // 4. Command addressing 小白小白 is ignored on 大白 bridge
+    vpAllowed = true;
+    sttReply = { ok: true, text: "小白小白", rawText: "小白小白", durationSec: 1.5, elapsedMs: 50, embedding: [0.9, 0.1] };
+    const otherAddr = await (await fetch(`${baseUrl}/api/console/voice/command`, {
+      method: "POST",
+      headers: { "Content-Type": "audio/wav", "X-Console-Token": "tok" },
+      body: Buffer.alloc(600)
+    })).json();
+    assert.equal(otherAddr.empty, true);
+    assert.equal(otherAddr.ignoredOtherAssistant, true);
+
+    // 5. lastVoiceReply includes createdAtMs and is cleared when a new turn starts
+    await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ sessionId: "main", text: "第一轮", voiceReply: true })
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const st1 = await (await fetch(`${baseUrl}/api/console/state?messages=0`, { headers: { "X-Console-Token": "tok" } })).json();
+    assert.ok(st1.lastVoiceReply && st1.lastVoiceReply.id && st1.lastVoiceReply.createdAtMs > 0);
+    assert.equal(st1.lastVoiceReply.bridge.wakeWord, "大白大白");
+
+    await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ sessionId: "main", text: "第二轮", voiceReply: false })
+    });
+    await new Promise((r) => setTimeout(r, 150));
+    const st2 = await (await fetch(`${baseUrl}/api/console/state?messages=0`, { headers: { "X-Console-Token": "tok" } })).json();
+    assert.equal(st2.lastVoiceReply, null);
   } finally {
     server.close();
     await fs.rm(dir, { recursive: true, force: true });

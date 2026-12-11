@@ -10,12 +10,13 @@ export PATH="$JAVA_HOME/bin:$BUILD_TOOLS:$PATH"
 
 DEFAULT_SERVER_URL="${1:-http://127.0.0.1:4370}"
 DEFAULT_TOKEN="${2:-}"
+EXPECTED_WAKE_WORD="${3-}"
 
 OUT_DIR="$PROJECT_DIR/build"
 rm -rf "$OUT_DIR"
 mkdir -p "$OUT_DIR/res_compiled" "$OUT_DIR/gen" "$OUT_DIR/classes" "$OUT_DIR/dex"
 
-# Generate BuildConfig.java with server URL and token
+# Generate BuildConfig.java with server URL, token, and expected wake-word identity
 mkdir -p "$OUT_DIR/gen/com/quanquan/phoneaiwindow"
 cat > "$OUT_DIR/gen/com/quanquan/phoneaiwindow/BuildConfig.java" <<EOF
 package com.quanquan.phoneaiwindow;
@@ -23,6 +24,7 @@ package com.quanquan.phoneaiwindow;
 public final class BuildConfig {
     public static final String DEFAULT_SERVER_URL = "${DEFAULT_SERVER_URL}";
     public static final String DEFAULT_TOKEN = "${DEFAULT_TOKEN}";
+    public static final String EXPECTED_WAKE_WORD = "${EXPECTED_WAKE_WORD}";
 }
 EOF
 

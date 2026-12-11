@@ -153,8 +153,12 @@ def read_wav_16k_mono(audio_path: Path):
 
 def clean_transcript(raw: str) -> str:
     txt = re.sub(r"<\|[^|]*\|>", "", str(raw or "")).strip()
-    # Strip leading wake word if user spoke "大白大白，帮我..." in one breath
-    txt = re.sub(r"^(?:大白大白|大白[，,\s]+大白|大来大来|大别大白|白大白|大白)[，,、。.\s]*", "", txt).strip()
+    # Strip leading wake word if user spoke "大白大白/小白小白，帮我..." in one breath
+    wake_word = os.environ.get("VOICE_WAKE_WORD", "大白大白")
+    if "小白" in wake_word:
+        txt = re.sub(r"^(?:小白小白|小白[，,\s]+小白|小百小白|晓白小白|白小白|小白)[，,、。.\s]*", "", txt).strip()
+    else:
+        txt = re.sub(r"^(?:大白大白|大白[，,\s]+大白|大来大来|大别大白|白大白|大白)[，,、。.\s]*", "", txt).strip()
     # Common phone-assistant homophone fixes (SenseVoice zh)
     if re.search(r"咸鱼|咸语|鲜鱼|贤鱼|闲语|仙鱼", txt) and any(k in txt for k in ("消息", "回复", "买家", "卖", "问价", "打开", "看看", "帮我", "给我", "发", "聊", "砍价", "订单", "巡检")):
         txt = re.sub(r"咸鱼|咸语|鲜鱼|贤鱼|闲语|仙鱼", "闲鱼", txt)
@@ -265,7 +269,7 @@ def handle_embed(req: dict) -> dict:
 
 async def synth_edge_tts(text: str, voice: str, rate: str, out_path: Path):
     comm = edge_tts.Communicate(text, voice=voice, rate=rate)
-    await asyncio.wait_for(comm.save(str(out_path)), timeout=10.0)
+    await asyncio.wait_for(comm.save(str(out_path)), timeout=20.0)
 
 
 def synth_macos_fallback(text: str, out_path: Path):
@@ -275,12 +279,12 @@ def synth_macos_fallback(text: str, out_path: Path):
         subprocess.run(
             ["/usr/bin/say", "-v", "Tingting", "-r", "205", "-o", str(aiff_path), text],
             check=True,
-            timeout=10,
+            timeout=20,
         )
         subprocess.run(
             ["ffmpeg", "-y", "-loglevel", "error", "-i", str(aiff_path), "-b:a", "48k", str(out_path)],
             check=True,
-            timeout=10,
+            timeout=20,
         )
     finally:
         try:

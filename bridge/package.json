@@ -6,7 +6,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
-    "check": "node --check server.js && node --check bridge-runtime.js && node --check gemini-runner.js && node --check phone-estop.js && node --check console-hub.js && node --check voice-runtime.js",
+    "check": "node --check server.js && node --check bridge-runtime.js && node --check gemini-runner.js && node --check phone-estop.js && node --check process-tree.js && node --check console-hub.js && node --check voice-runtime.js",
     "tunnel": "cloudflared tunnel --url http://localhost:${PORT:-4370}",
     "test": "node --test test/*.test.js"
   },

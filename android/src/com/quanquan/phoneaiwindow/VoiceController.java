@@ -11,6 +11,7 @@ import android.media.AudioManager;
 import android.media.AudioRecord;
 import android.media.MediaPlayer;
 import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
 import android.os.Build;
 import android.os.Handler;
 import android.os.Looper;
@@ -45,6 +46,7 @@ import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -88,6 +90,10 @@ public class VoiceController {
     private volatile State state = State.IDLE;
     private volatile boolean wakeDesired = false;
     private volatile boolean isSpeaking = false;
+    private volatile boolean allowBargeIn = false;
+    private volatile String currentSpokenText = "";
+    private final AtomicLong speakSeq = new AtomicLong(0L);
+    private final Object playerLock = new Object();
     private volatile boolean recordingCancelled = false;
     private volatile long holdSeq = 0L;
     private volatile boolean holdActive = false;
@@ -95,14 +101,24 @@ public class VoiceController {
     private volatile boolean destroyed = false;
     private volatile double lastAmbientRms = 180.0;
 
+    private static final class PendingWakeChunk {
+        final byte[] wav;
+        final boolean bargeIn;
+        PendingWakeChunk(byte[] wav, boolean bargeIn) {
+            this.wav = wav;
+            this.bargeIn = bargeIn;
+        }
+    }
+
     private final AtomicBoolean kwsLoopRunning = new AtomicBoolean(false);
     private final AtomicBoolean captureRunning = new AtomicBoolean(false);
     private final AtomicBoolean wakeCheckInFlight = new AtomicBoolean(false);
-    private final AtomicReference<byte[]> pendingWakeWav = new AtomicReference<>(null);
+    private final AtomicReference<PendingWakeChunk> pendingWakeWav = new AtomicReference<>(null);
     private final ExecutorService wakeNetExecutor = Executors.newSingleThreadExecutor();
     private Thread kwsThread;
     private KeywordSpotter kws;
     private OnlineStream kwsStream;
+    private volatile String loadedKwsFile = "";
 
     private MediaPlayer activePlayer;
     private AudioFocusRequest focusRequest;
@@ -168,7 +184,7 @@ public class VoiceController {
         wakeDesired = enabled;
         syncWakeLock();
         if (enabled) {
-            if (!captureRunning.get() && !isSpeaking) {
+            if (!captureRunning.get() && (!isSpeaking || allowBargeIn)) {
                 startWakeLoop();
             }
         } else {
@@ -183,6 +199,9 @@ public class VoiceController {
     /** 主动触发一次语音指令（长按小圆点触发） */
     public void triggerPushToTalk() {
         if (!hasMicPermission()) return;
+        allowBargeIn = false;
+        currentSpokenText = "";
+        speakSeq.incrementAndGet();
         stopPlayback();
         stopWakeLoop();
         vibrateBrief(30);
@@ -212,6 +231,9 @@ public class VoiceController {
         holdActive = true;
         holdCancelled = false;
         recordingCancelled = true; // 若有旧录音在进行，立刻让位
+        allowBargeIn = false;
+        currentSpokenText = "";
+        speakSeq.incrementAndGet();
         stopPlayback();
         stopWakeLoop();
         vibrateBrief(25);
@@ -315,7 +337,7 @@ public class VoiceController {
                 return;
             }
             emitHoldEvent("processing", "识别中…");
-            submitVoiceWav(wavBytes, targetSid, true);
+            submitVoiceWav(wavBytes, targetSid, true, false);
         }, "dabai-hold-record").start();
     }
 
@@ -339,6 +361,9 @@ public class VoiceController {
         recordingCancelled = true;
         holdCancelled = true;
         holdActive = false;
+        allowBargeIn = false;
+        currentSpokenText = "";
+        speakSeq.incrementAndGet();
         stopPlayback();
         if (wakeDesired) {
             mainHandler.postDelayed(this::resumeWakeIfNeeded, 250);
@@ -347,43 +372,124 @@ public class VoiceController {
         }
     }
 
-    /** 播放后端推来的 AI 任务结果语音，若以问号结尾则播完自动连麦听下一句 */
+    /** 仅停止当前语音播报，不打断正在进行的录音 */
+    public void stopSpeaking() {
+        allowBargeIn = false;
+        currentSpokenText = "";
+        speakSeq.incrementAndGet();
+        stopPlayback();
+        if (!captureRunning.get()) {
+            if (wakeDesired) {
+                mainHandler.postDelayed(this::resumeWakeIfNeeded, 180);
+            } else {
+                setState(State.IDLE, "");
+            }
+        }
+    }
+
+    /** 播放后端推来的 AI 任务结果语音；播报期间保持 AEC 唤醒监听，随时喊「大白大白」可立刻打断播报并回「在呢」 */
     public void speakRemoteReply(String audioUrlPath, String fallbackText, boolean expectFollowUp) {
         if (destroyed) return;
         if (captureRunning.get()) return; // 正在录音时不打断用户说话
-        stopWakeLoop();
-        setState(State.SPEAKING, "大白播报中…");
+        final long mySeq = speakSeq.incrementAndGet();
+        allowBargeIn = true;
+        currentSpokenText = fallbackText == null ? "" : fallbackText;
+        setState(State.SPEAKING, AppConfig.getWakeShortName(ctx) + "播报中…");
+        // 播报期间保持唤醒常驻监听（自动切换 VOICE_COMMUNICATION 硬件 AEC），绝不因为播报而“耳聋”
+        if (wakeDesired && hasMicPermission() && !kwsLoopRunning.get()) {
+            startWakeLoop();
+        }
         netExecutor.execute(() -> {
             File mp3 = downloadVoiceAudio(audioUrlPath);
+            if (destroyed || speakSeq.get() != mySeq || captureRunning.get()) {
+                if (mp3 != null) {
+                    try { mp3.delete(); } catch (Throwable ignored) {}
+                }
+                return;
+            }
             Runnable afterSpeak = () -> {
-                if (destroyed) return;
-                if (expectFollowUp && hasMicPermission()) {
-                    mainHandler.postDelayed(() -> startCommandRecording(true), 360);
+                if (destroyed || speakSeq.get() != mySeq) return;
+                allowBargeIn = false;
+                currentSpokenText = "";
+                if (expectFollowUp && wakeDesired && hasMicPermission()) {
+                    mainHandler.postDelayed(() -> {
+                        if (!destroyed && speakSeq.get() == mySeq) {
+                            startCommandRecording(true);
+                        }
+                    }, 360);
                 } else {
-                    mainHandler.postDelayed(this::resumeWakeIfNeeded, 360);
+                    mainHandler.postDelayed(() -> {
+                        if (destroyed || speakSeq.get() != mySeq || captureRunning.get() || isSpeaking) return;
+                        if (wakeDesired && hasMicPermission()) {
+                            if (kwsLoopRunning.get()) {
+                                setState(State.WAKE_LISTENING, "喊「" + AppConfig.getActiveWakeWord(ctx) + "」唤醒");
+                            } else {
+                                startWakeLoop();
+                            }
+                        } else {
+                            setState(State.IDLE, "");
+                        }
+                    }, 260);
                 }
             };
             if (mp3 != null) {
-                playFileMp3(mp3, afterSpeak);
+                playFileMp3(mp3, mySeq, afterSpeak);
             } else if (fallbackText != null && !fallbackText.isEmpty()) {
-                speakLocalFallbackTts(fallbackText, afterSpeak);
+                speakLocalFallbackTts(fallbackText, mySeq, afterSpeak);
             } else {
                 afterSpeak.run();
             }
         });
     }
 
-    private void resumeWakeIfNeeded() {
-        if (destroyed || captureRunning.get() || isSpeaking) return;
-        if (wakeDesired && hasMicPermission()) {
+    public void reloadWakeWordIfChanged() {
+        String wanted = AppConfig.isXiaobaiMode(ctx) ? "kws/keywords_xiaobai.txt" : "kws/keywords.txt";
+        if (kws == null || wanted.equals(loadedKwsFile)) return;
+        boolean wasRunning = wakeDesired;
+        stopWakeLoop();
+        try {
+            if (kwsStream != null) {
+                kwsStream.release();
+                kwsStream = null;
+            }
+            if (kws != null) {
+                kws.release();
+                kws = null;
+            }
+        } catch (Throwable ignored) {
+            kwsStream = null;
+            kws = null;
+        }
+        loadedKwsFile = "";
+        if (wasRunning && !destroyed && hasMicPermission()) {
             startWakeLoop();
-        } else {
+        }
+    }
+
+    private void resumeWakeIfNeeded() {
+        if (destroyed || captureRunning.get() || (isSpeaking && !allowBargeIn)) return;
+        if (wakeDesired && hasMicPermission()) {
+            if (!kwsLoopRunning.get()) {
+                startWakeLoop();
+            } else if (!isSpeaking) {
+                setState(State.WAKE_LISTENING, "喊「" + AppConfig.getActiveWakeWord(ctx) + "」唤醒");
+            }
+        } else if (!isSpeaking) {
             setState(State.IDLE, "");
         }
     }
 
     private boolean ensureKwsInitialized() {
-        if (kws != null) return true;
+        String wantedFile = AppConfig.isXiaobaiMode(ctx) ? "kws/keywords_xiaobai.txt" : "kws/keywords.txt";
+        if (kws != null && wantedFile.equals(loadedKwsFile)) return true;
+        if (kws != null) {
+            try {
+                if (kwsStream != null) { kwsStream.release(); kwsStream = null; }
+                kws.release();
+            } catch (Throwable ignored) {}
+            kws = null;
+            loadedKwsFile = "";
+        }
         try {
             FeatureConfig feat = new FeatureConfig();
             feat.setSampleRate(SAMPLE_RATE);
@@ -405,14 +511,15 @@ public class VoiceController {
             cfg.setFeatConfig(feat);
             cfg.setModelConfig(model);
             cfg.setMaxActivePaths(4);
-            cfg.setKeywordsFile("kws/keywords.txt");
+            cfg.setKeywordsFile(wantedFile);
             cfg.setKeywordsScore(2.2f);
             cfg.setKeywordsThreshold(0.20f);
             cfg.setNumTrailingBlanks(1);
 
             kws = new KeywordSpotter(ctx.getAssets(), cfg);
             kwsStream = kws.createStream("");
-            Log.i(TAG, "KWS initialized cleanly (大白大白, continuous AGC, score=2.2, threshold=0.20, threads=1)");
+            loadedKwsFile = wantedFile;
+            Log.i(TAG, "KWS initialized cleanly (" + AppConfig.getActiveWakeWord(ctx) + ", file=" + wantedFile + ", continuous AGC, score=2.2, threshold=0.20, threads=1)");
             return true;
         } catch (Throwable err) {
             err.printStackTrace();
@@ -442,12 +549,16 @@ public class VoiceController {
                 setState(State.IDLE, "唤醒模型加载失败");
                 return;
             }
-            setState(State.WAKE_LISTENING, "喊「大白大白」唤醒");
+            if (!isSpeaking && !allowBargeIn) {
+                setState(State.WAKE_LISTENING, "喊「" + AppConfig.getActiveWakeWord(ctx) + "」唤醒");
+            }
 
             AudioRecord rec = null;
+            AcousticEchoCanceler aec = null;
+            boolean recIsBargeInMode = false;
             short[] pcm = new short[CHUNK_SAMPLES];
             float[] floats = new float[CHUNK_SAMPLES];
-            ArrayDeque<byte[]> preRoll = new ArrayDeque<>(5);
+            ArrayDeque<byte[]> preRoll = new ArrayDeque<>(6);
             ArrayDeque<short[]> kwsPreRoll = new ArrayDeque<>(4);
             ByteArrayOutputStream utterancePcm = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 6);
             boolean inUtterance = false;
@@ -462,12 +573,18 @@ public class VoiceController {
 
             try {
                 while (kwsLoopRunning.get() && wakeDesired && !destroyed) {
-                    // 通话或微信语音时自动释放麦克风，绝不抢麦
-                    if (isCallOrCommsActive() || isSpeaking || captureRunning.get()) {
+                    // 通话/微信语音、非打断播报（如「在呢」应答）、或正在录指令时释放麦克风；
+                    // AI 长播报期间 (isSpeaking && allowBargeIn) 保持硬件 AEC 监听，支持随时喊「大白大白」打断！
+                    if (isCallOrCommsActive() || (isSpeaking && !allowBargeIn) || captureRunning.get()) {
+                        if (aec != null) {
+                            try { aec.release(); } catch (Throwable ignored) {}
+                            aec = null;
+                        }
                         if (rec != null) {
                             safeReleaseRecord(rec);
                             rec = null;
                         }
+                        recIsBargeInMode = false;
                         preRoll.clear();
                         kwsPreRoll.clear();
                         utterancePcm.reset();
@@ -477,8 +594,20 @@ public class VoiceController {
                         uttTotalFrames = 0;
                         kwsStreaming = false;
                         kwsQuietFrames = 0;
-                        try { Thread.sleep(400); } catch (InterruptedException ignored) { break; }
+                        try { Thread.sleep(250); } catch (InterruptedException ignored) { break; }
                         continue;
+                    }
+
+                    boolean wantBargeInMode = isSpeaking && allowBargeIn;
+                    if (rec != null && recIsBargeInMode != wantBargeInMode) {
+                        // 在普通待机 (MIC) 与播报打断 (VOICE_COMMUNICATION + 硬件 AEC) 之间无缝切换
+                        if (aec != null) {
+                            try { aec.release(); } catch (Throwable ignored) {}
+                            aec = null;
+                        }
+                        safeReleaseRecord(rec);
+                        rec = null;
+                        recIsBargeInMode = false;
                     }
 
                     if (rec == null) {
@@ -486,14 +615,18 @@ public class VoiceController {
                             SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
                         );
                         int bufSize = Math.max(minBuf * 2, CHUNK_SAMPLES * 4);
-                        rec = openBestAudioRecord(bufSize);
+                        rec = wantBargeInMode ? openBargeInAudioRecord(bufSize) : openBestAudioRecord(bufSize);
                         if (rec == null) {
                             Log.w(TAG, "AudioRecord init failed, retrying...");
                             try { Thread.sleep(1000); } catch (InterruptedException ignored) { break; }
                             continue;
                         }
+                        recIsBargeInMode = wantBargeInMode;
+                        if (wantBargeInMode) {
+                            aec = attachAecQuietly(rec.getAudioSessionId());
+                        }
                         rec.startRecording();
-                        Log.i(TAG, "AudioRecord started (src=" + rec.getAudioSource() + ") for hybrid 大白大白 wake-word");
+                        Log.i(TAG, "AudioRecord started (src=" + rec.getAudioSource() + " bargeIn=" + wantBargeInMode + " aec=" + (aec != null) + ") for 大白大白 wake-word");
                         preRoll.clear();
                         kwsPreRoll.clear();
                         utterancePcm.reset();
@@ -512,14 +645,20 @@ public class VoiceController {
                     int read = rec.read(pcm, 0, pcm.length);
                     if (read <= 0) {
                         if (read < 0) {
+                            if (aec != null) {
+                                try { aec.release(); } catch (Throwable ignored) {}
+                                aec = null;
+                            }
                             safeReleaseRecord(rec);
                             rec = null;
+                            recIsBargeInMode = false;
                             try { Thread.sleep(500); } catch (InterruptedException ignored) { break; }
                         }
                         continue;
                     }
 
-                    if (isSpeaking || captureRunning.get()) continue;
+                    if ((isSpeaking && !allowBargeIn) || captureRunning.get()) continue;
+                    boolean speakingBargeIn = isSpeaking && allowBargeIn;
 
                     byte[] frameBytes = new byte[read * 2];
                     double sumSq = 0;
@@ -539,8 +678,8 @@ public class VoiceController {
                         float alpha = targetGain < kwsSmoothGain ? 0.35f : 0.12f;
                         kwsSmoothGain = kwsSmoothGain * (1.0f - alpha) + targetGain * alpha;
                     }
-                    double kwsOnsetThresh = Math.max(50.0, ambientRms * 1.25);
-                    double kwsQuietThresh = Math.max(65.0, ambientRms * 1.25);
+                    double kwsOnsetThresh = speakingBargeIn ? 45.0 : Math.max(50.0, ambientRms * 1.25);
+                    double kwsQuietThresh = speakingBargeIn ? 55.0 : Math.max(65.0, ambientRms * 1.25);
                     if (!kwsStreaming) {
                         if (rms >= kwsOnsetThresh) {
                             kwsStreaming = true;
@@ -567,14 +706,34 @@ public class VoiceController {
                             }
                         }
                         if (!detected.isEmpty()) {
-                            Log.i(TAG, "Local KWS wake hit: " + detected + " rms=" + (int) rms + " gain=" + String.format(Locale.US, "%.1f", kwsSmoothGain));
-                            pendingWakeWav.set(null);
-                            safeReleaseRecord(rec);
-                            rec = null;
-                            kwsLoopRunning.set(false);
-                            vibrateBrief(40);
-                            playWakeAckThenRecord(false);
-                            return;
+                            boolean replyMentionsWake = speakingBargeIn
+                                && currentSpokenText != null
+                                && currentSpokenText.contains(AppConfig.getWakeShortName(ctx));
+                            if (!replyMentionsWake) {
+                                Log.i(TAG, "Local KWS wake hit (bargeIn=" + speakingBargeIn + "): " + detected + " rms=" + (int) rms + " gain=" + String.format(Locale.US, "%.1f", kwsSmoothGain));
+                                allowBargeIn = false;
+                                currentSpokenText = "";
+                                speakSeq.incrementAndGet();
+                                stopPlayback();
+                                pendingWakeWav.set(null);
+                                if (aec != null) {
+                                    try { aec.release(); } catch (Throwable ignored) {}
+                                    aec = null;
+                                }
+                                safeReleaseRecord(rec);
+                                rec = null;
+                                kwsLoopRunning.set(false);
+                                vibrateBrief(40);
+                                playWakeAckThenRecord(false);
+                                return;
+                            } else {
+                                // AI 播报文本自身包含「大白」：交由远程 SenseVoice + 主人声纹核验后再决定是否打断，0 自触发
+                                Log.i(TAG, "Local KWS hit during self-mention reply; delegating to voiceprint bargeIn check");
+                                if (utterancePcm.size() > 0) {
+                                    byte[] wavVerify = wrapPcmAsWav(normalizePcm16(utterancePcm.toByteArray()), SAMPLE_RATE);
+                                    dispatchRemoteWakeCheck(wavVerify, true);
+                                }
+                            }
                         }
                         if (rms < kwsQuietThresh) {
                             kwsQuietFrames++;
@@ -589,9 +748,10 @@ public class VoiceController {
                         }
                     }
 
-                    // 2. 远程 SenseVoice 复核窗口（3.6s 上限 + 0.5s 断句，作为嘈杂电视场景双保险）
+                    // 2. 远程 SenseVoice 复核窗口（待机 3.6s / 播报打断 2.0s 滚动窗口带 0.5s 重叠，嘈杂/播报场景双保险）
                     if (!inUtterance) {
-                        if (rms >= speechThresh) {
+                        double startGate = speakingBargeIn ? 140.0 : speechThresh;
+                        if (rms >= startGate) {
                             inUtterance = true;
                             speechFrames = 1;
                             quietFrames = 0;
@@ -604,21 +764,28 @@ public class VoiceController {
                             utterancePcm.write(frameBytes, 0, frameBytes.length);
                             uttTotalFrames++;
                             long nowMs = System.currentTimeMillis();
-                            if (nowMs - lastRmsLogMs > 1200L) {
+                            if (!speakingBargeIn && nowMs - lastRmsLogMs > 1200L) {
                                 lastRmsLogMs = nowMs;
                                 Log.i(TAG, "Speech start rms=" + (int) rms + " thresh=" + (int) speechThresh);
                             }
                         } else {
-                            ambientRms = Math.max(90.0, Math.min(340.0, ambientRms * 0.92 + rms * 0.08));
-                            lastAmbientRms = ambientRms;
-                            if (preRoll.size() >= 4) preRoll.removeFirst();
+                            if (!speakingBargeIn) {
+                                ambientRms = Math.max(90.0, Math.min(340.0, ambientRms * 0.92 + rms * 0.08));
+                                lastAmbientRms = ambientRms;
+                            }
+                            if (preRoll.size() >= 5) preRoll.removeFirst();
                             preRoll.addLast(frameBytes);
                             continue;
                         }
                     } else {
                         utterancePcm.write(frameBytes, 0, frameBytes.length);
                         uttTotalFrames++;
-                        double contThresh = Math.max(140.0, Math.min(520.0, ambientRms * 1.35));
+                        if (speakingBargeIn) {
+                            // 滚动保留最后 5 帧 (0.5s) 作为下一窗口的 preRoll，防止「大白大白」正好被切在 2s 边界
+                            if (preRoll.size() >= 5) preRoll.removeFirst();
+                            preRoll.addLast(frameBytes);
+                        }
+                        double contThresh = speakingBargeIn ? 120.0 : Math.max(140.0, Math.min(520.0, ambientRms * 1.35));
                         if (rms >= contThresh) {
                             speechFrames++;
                             quietFrames = 0;
@@ -627,7 +794,8 @@ public class VoiceController {
                         }
                     }
 
-                    if (quietFrames >= 5 || uttTotalFrames >= 36) {
+                    int maxUttFrames = speakingBargeIn ? 20 : 36;
+                    if (quietFrames >= 5 || uttTotalFrames >= maxUttFrames) {
                         byte[] wavToCheck = (speechFrames >= 3)
                             ? wrapPcmAsWav(normalizePcm16(utterancePcm.toByteArray()), SAMPLE_RATE)
                             : null;
@@ -637,19 +805,61 @@ public class VoiceController {
                         quietFrames = 0;
                         uttTotalFrames = 0;
                         if (wavToCheck != null) {
-                            dispatchRemoteWakeCheck(wavToCheck);
+                            dispatchRemoteWakeCheck(wavToCheck, speakingBargeIn);
                         }
                     }
                 }
             } catch (Throwable err) {
                 err.printStackTrace();
             } finally {
+                if (aec != null) {
+                    try { aec.release(); } catch (Throwable ignored) {}
+                }
                 safeReleaseRecord(rec);
                 kwsLoopRunning.set(false);
             }
         }, "dabai-kws");
         kwsThread.setPriority(Thread.NORM_PRIORITY - 1);
         kwsThread.start();
+    }
+
+    private AudioRecord openBargeInAudioRecord(int bufSize) {
+        // 播报期间优先使用 VOICE_COMMUNICATION 通道激活 Moto X40 硬件 AEC + NS 回声消除
+        int[] sources = new int[] {
+            MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        };
+        for (int src : sources) {
+            AudioRecord cand = null;
+            try {
+                cand = new AudioRecord(
+                    src,
+                    SAMPLE_RATE,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufSize
+                );
+                if (cand.getState() == AudioRecord.STATE_INITIALIZED) {
+                    return cand;
+                }
+            } catch (Throwable ignored) {}
+            safeReleaseRecord(cand);
+        }
+        return null;
+    }
+
+    private AcousticEchoCanceler attachAecQuietly(int audioSessionId) {
+        try {
+            if (!AcousticEchoCanceler.isAvailable()) return null;
+            AcousticEchoCanceler aec = AcousticEchoCanceler.create(audioSessionId);
+            if (aec != null) {
+                aec.setEnabled(true);
+            }
+            return aec;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private AudioRecord openBestAudioRecord(int bufSize) {
@@ -689,18 +899,34 @@ public class VoiceController {
         kwsStream.acceptWaveform(dst, SAMPLE_RATE);
     }
 
-    private void dispatchRemoteWakeCheck(byte[] wavBytes) {
-        if (destroyed || !wakeDesired || captureRunning.get() || isSpeaking) return;
-        // 若上一条电视语音正在校验中，保留最新一句到待检槽，绝不丢掉用户的「大白大白」
+    private boolean isBridgeIdentityMismatch(JSONObject json) {
+        if (json == null) return false;
+        String expected = AppConfig.getExpectedWakeWord(ctx);
+        if (expected == null || expected.isEmpty()) return false;
+        String actual = "";
+        JSONObject bridge = json.optJSONObject("bridge");
+        if (bridge != null) {
+            actual = bridge.optString("wakeWord", "").trim();
+        }
+        if (actual.isEmpty()) {
+            actual = json.optString("wakeWord", "").trim();
+        }
+        return !actual.isEmpty() && !expected.equals(actual);
+    }
+
+    private void dispatchRemoteWakeCheck(byte[] wavBytes, boolean bargeIn) {
+        if (destroyed || !wakeDesired || captureRunning.get() || (isSpeaking && !allowBargeIn)) return;
+        PendingWakeChunk chunk = new PendingWakeChunk(wavBytes, bargeIn);
+        // 若上一条语音正在校验中，保留最新一句到待检槽，绝不丢掉用户的「大白大白」
         if (!wakeCheckInFlight.compareAndSet(false, true)) {
-            pendingWakeWav.set(wavBytes);
+            pendingWakeWav.set(chunk);
             return;
         }
         wakeNetExecutor.execute(() -> {
-            byte[] current = wavBytes;
+            PendingWakeChunk current = chunk;
             try {
-                while (current != null && !destroyed && wakeDesired && !captureRunning.get() && !isSpeaking) {
-                    boolean woke = runSingleRemoteWakeCheck(current);
+                while (current != null && !destroyed && wakeDesired && !captureRunning.get() && (!isSpeaking || allowBargeIn)) {
+                    boolean woke = runSingleRemoteWakeCheck(current.wav, current.bargeIn);
                     if (woke) {
                         pendingWakeWav.set(null);
                         return;
@@ -709,39 +935,63 @@ public class VoiceController {
                 }
             } finally {
                 wakeCheckInFlight.set(false);
-                byte[] leftover = pendingWakeWav.getAndSet(null);
-                if (leftover != null && !destroyed && wakeDesired && !captureRunning.get() && !isSpeaking) {
-                    dispatchRemoteWakeCheck(leftover);
+                PendingWakeChunk leftover = pendingWakeWav.getAndSet(null);
+                if (leftover != null && !destroyed && wakeDesired && !captureRunning.get() && (!isSpeaking || allowBargeIn)) {
+                    dispatchRemoteWakeCheck(leftover.wav, leftover.bargeIn);
                 }
             }
         });
     }
 
-    private boolean runSingleRemoteWakeCheck(byte[] wavBytes) {
+    private boolean runSingleRemoteWakeCheck(byte[] wavBytes, boolean bargeIn) {
         try {
             String sessionId = callback != null ? callback.getActiveSessionId() : "main";
             if (sessionId == null || sessionId.isEmpty()) sessionId = "main";
-            String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4370";
+            String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4372";
             String fallback = callback != null ? callback.getFallbackBaseUrl() : "";
             String tok = callback != null ? callback.getToken() : "";
-            String path = "/api/console/voice/wake-check?sessionId=" + android.net.Uri.encode(sessionId);
+            String path = "/api/console/voice/wake-check?sessionId=" + android.net.Uri.encode(sessionId)
+                + (bargeIn ? "&bargeIn=1" : "");
 
+            JSONObject json = null;
             String respStr = postBinary(primary + path, wavBytes, tok);
-            if (respStr == null && fallback != null && !fallback.isEmpty() && !fallback.equals(primary)) {
-                respStr = postBinary(fallback + path, wavBytes, tok);
+            if (respStr != null) {
+                try {
+                    JSONObject cand = new JSONObject(respStr);
+                    if (!isBridgeIdentityMismatch(cand)) {
+                        json = cand;
+                    } else {
+                        Log.w(TAG, "Primary wake-check bridge mismatch, failing over to fallback");
+                    }
+                } catch (Throwable ignored) {}
             }
-            if (respStr == null || destroyed || !wakeDesired || captureRunning.get() || isSpeaking) return false;
+            if (json == null && fallback != null && !fallback.isEmpty() && !fallback.equals(primary)) {
+                String fbStr = postBinary(fallback + path, wavBytes, tok);
+                if (fbStr != null) {
+                    JSONObject cand = new JSONObject(fbStr);
+                    if (!isBridgeIdentityMismatch(cand)) {
+                        json = cand;
+                    }
+                }
+            }
+            if (json == null || destroyed || !wakeDesired || captureRunning.get() || (isSpeaking && !allowBargeIn)) return false;
 
-            JSONObject json = new JSONObject(respStr);
             boolean wake = json.optBoolean("wake", false);
             String rawText = json.optString("rawText", "");
-            Log.i(TAG, "Remote wake-check wake=" + wake + " raw=" + rawText);
+            if (wake || !bargeIn) {
+                Log.i(TAG, "Remote wake-check bargeIn=" + bargeIn + " wake=" + wake + " raw=" + rawText);
+            }
             if (!wake) return false;
 
             String command = json.optString("command", "").trim();
             String ackText = json.optString("ackText", "").trim();
             String ackAudioUrl = json.optString("ackAudioUrl", "").trim();
 
+            // 命中唤醒：若是播报期间打断，立刻静音并停止原播报，再回「在呢」或执行一句直达指令
+            allowBargeIn = false;
+            currentSpokenText = "";
+            final long mySeq = speakSeq.incrementAndGet();
+            stopPlayback();
             stopWakeLoop();
             vibrateBrief(40);
 
@@ -761,13 +1011,13 @@ public class VoiceController {
                 if (!ackAudioUrl.isEmpty()) {
                     setState(State.SPEAKING, ackText.isEmpty() ? "收到" : ackText);
                     File mp3 = downloadVoiceAudio(ackAudioUrl);
-                    if (mp3 != null) {
-                        playFileMp3(mp3, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
+                    if (mp3 != null && speakSeq.get() == mySeq) {
+                        playFileMp3(mp3, mySeq, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
                         return true;
                     }
                 }
                 if (!ackText.isEmpty()) {
-                    speakLocalFallbackTts(ackText, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
+                    speakLocalFallbackTts(ackText, mySeq, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
                 } else {
                     mainHandler.postDelayed(this::resumeWakeIfNeeded, 320);
                 }
@@ -792,10 +1042,17 @@ public class VoiceController {
 
     private void playWakeAckThenRecord(boolean isFollowUp) {
         if (destroyed) return;
+        allowBargeIn = false;
+        currentSpokenText = "";
+        final long mySeq = speakSeq.incrementAndGet();
         setState(State.SPEAKING, "在呢");
-        playAssetMp3("wake_ack.mp3", () -> {
-            if (destroyed) return;
-            mainHandler.postDelayed(() -> startCommandRecording(isFollowUp), 80);
+        playAssetMp3("wake_ack.mp3", mySeq, () -> {
+            if (destroyed || speakSeq.get() != mySeq) return;
+            mainHandler.postDelayed(() -> {
+                if (!destroyed && speakSeq.get() == mySeq) {
+                    startCommandRecording(isFollowUp);
+                }
+            }, 80);
         });
     }
 
@@ -803,8 +1060,12 @@ public class VoiceController {
         if (destroyed || !hasMicPermission()) return;
         if (!captureRunning.compareAndSet(false, true)) return;
         recordingCancelled = false;
+        allowBargeIn = false;
+        currentSpokenText = "";
+        speakSeq.incrementAndGet();
+        stopPlayback();
         stopWakeLoop();
-        setState(State.RECORDING, isFollowUp ? "继续听你说…" : "大白正在听…");
+        setState(State.RECORDING, isFollowUp ? "继续听你说…" : (AppConfig.getWakeShortName(ctx) + "正在听…"));
 
         new Thread(() -> {
             AudioRecord rec = null;
@@ -891,19 +1152,20 @@ public class VoiceController {
                 resumeWakeIfNeeded();
                 return;
             }
-            submitVoiceWav(wavBytes, null, false);
+            submitVoiceWav(wavBytes, null, false, isFollowUp);
         }, "dabai-record").start();
     }
 
-    private void submitVoiceWav(byte[] wavBytes, String overrideSessionId, boolean notifyHold) {
+    private void submitVoiceWav(byte[] wavBytes, String overrideSessionId, boolean notifyHold, boolean isFollowUp) {
         setState(State.PROCESSING, "识别中…");
+        final long mySeq = speakSeq.incrementAndGet();
         netExecutor.execute(() -> {
             try {
                 String sessionId = (overrideSessionId != null && !overrideSessionId.isEmpty())
                     ? overrideSessionId
                     : (callback != null ? callback.getActiveSessionId() : "main");
                 if (sessionId == null || sessionId.isEmpty()) sessionId = "main";
-                String respStr = postVoiceWavWithFallback(wavBytes, sessionId);
+                String respStr = postVoiceWavWithFallback(wavBytes, sessionId, notifyHold, isFollowUp);
                 if (respStr == null) {
                     if (notifyHold) emitHoldEvent("error", "连接 Mac 失败，请稍后重试");
                     resumeWakeIfNeeded();
@@ -934,13 +1196,13 @@ public class VoiceController {
                 if (!ackAudioUrl.isEmpty()) {
                     setState(State.SPEAKING, ackText.isEmpty() ? "收到" : ackText);
                     File mp3 = downloadVoiceAudio(ackAudioUrl);
-                    if (mp3 != null) {
-                        playFileMp3(mp3, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
+                    if (mp3 != null && speakSeq.get() == mySeq) {
+                        playFileMp3(mp3, mySeq, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
                         return;
                     }
                 }
                 if (!ackText.isEmpty()) {
-                    speakLocalFallbackTts(ackText, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
+                    speakLocalFallbackTts(ackText, mySeq, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
                     return;
                 }
             } catch (Throwable err) {
@@ -951,16 +1213,28 @@ public class VoiceController {
         });
     }
 
-    private String postVoiceWavWithFallback(byte[] wavBytes, String sessionId) {
-        String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4370";
+    private String postVoiceWavWithFallback(byte[] wavBytes, String sessionId, boolean isHold, boolean isFollowUp) {
+        String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4372";
         String fallback = callback != null ? callback.getFallbackBaseUrl() : "";
         String tok = callback != null ? callback.getToken() : "";
-        String path = "/api/console/voice/command?sessionId=" + android.net.Uri.encode(sessionId);
+        String path = "/api/console/voice/command?sessionId=" + android.net.Uri.encode(sessionId)
+            + (isHold ? "&source=hold" : "")
+            + (isFollowUp ? "&followUp=1" : "");
 
         String out = postBinary(primary + path, wavBytes, tok);
-        if (out != null) return out;
+        if (out != null) {
+            try {
+                if (!isBridgeIdentityMismatch(new JSONObject(out))) return out;
+                Log.w(TAG, "Primary voice command bridge mismatch, failing over to fallback");
+            } catch (Throwable ignored) {}
+        }
         if (fallback != null && !fallback.isEmpty() && !fallback.equals(primary)) {
-            return postBinary(fallback + path, wavBytes, tok);
+            String fb = postBinary(fallback + path, wavBytes, tok);
+            if (fb != null) {
+                try {
+                    if (!isBridgeIdentityMismatch(new JSONObject(fb))) return fb;
+                } catch (Throwable ignored) {}
+            }
         }
         return null;
     }
@@ -999,7 +1273,7 @@ public class VoiceController {
 
     private File downloadVoiceAudio(String audioUrlPath) {
         if (audioUrlPath == null || audioUrlPath.isEmpty()) return null;
-        String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4370";
+        String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4372";
         String fallback = callback != null ? callback.getFallbackBaseUrl() : "";
         String tok = callback != null ? callback.getToken() : "";
 
@@ -1036,9 +1310,11 @@ public class VoiceController {
         }
     }
 
-    private void playAssetMp3(String assetName, Runnable onDone) {
+    private void playAssetMp3(String assetName, long expectedSeq, Runnable onDone) {
         mainHandler.post(() -> {
+            if (destroyed || speakSeq.get() != expectedSeq) return;
             stopPlayback();
+            if (destroyed || speakSeq.get() != expectedSeq) return;
             isSpeaking = true;
             requestAudioFocus();
             try {
@@ -1048,21 +1324,37 @@ public class VoiceController {
                 mp.setAudioAttributes(buildSpeechAudioAttrs());
                 mp.setDataSource(afd.getFileDescriptor(), afd.getStartOffset(), afd.getLength());
                 afd.close();
-                wirePlayerCallbacks(mp, null, onDone);
+                wirePlayerCallbacks(mp, null, expectedSeq, onDone);
                 mp.prepare();
-                mp.start();
-                activePlayer = mp;
+                synchronized (playerLock) {
+                    if (destroyed || speakSeq.get() != expectedSeq) {
+                        try { mp.release(); } catch (Throwable ignored) {}
+                        isSpeaking = false;
+                        abandonAudioFocus();
+                        return;
+                    }
+                    activePlayer = mp;
+                    mp.start();
+                }
             } catch (Throwable err) {
                 isSpeaking = false;
                 abandonAudioFocus();
-                if (onDone != null) onDone.run();
+                if (speakSeq.get() == expectedSeq && onDone != null) onDone.run();
             }
         });
     }
 
-    private void playFileMp3(File file, Runnable onDone) {
+    private void playFileMp3(File file, long expectedSeq, Runnable onDone) {
         mainHandler.post(() -> {
+            if (destroyed || speakSeq.get() != expectedSeq) {
+                try { file.delete(); } catch (Throwable ignored) {}
+                return;
+            }
             stopPlayback();
+            if (destroyed || speakSeq.get() != expectedSeq) {
+                try { file.delete(); } catch (Throwable ignored) {}
+                return;
+            }
             isSpeaking = true;
             requestAudioFocus();
             try {
@@ -1070,32 +1362,49 @@ public class VoiceController {
                 mp.setWakeMode(ctx, PowerManager.PARTIAL_WAKE_LOCK);
                 mp.setAudioAttributes(buildSpeechAudioAttrs());
                 mp.setDataSource(file.getAbsolutePath());
-                wirePlayerCallbacks(mp, file, onDone);
+                wirePlayerCallbacks(mp, file, expectedSeq, onDone);
                 mp.prepare();
-                mp.start();
-                activePlayer = mp;
+                synchronized (playerLock) {
+                    if (destroyed || speakSeq.get() != expectedSeq) {
+                        try { mp.release(); } catch (Throwable ignored) {}
+                        try { file.delete(); } catch (Throwable ignored) {}
+                        isSpeaking = false;
+                        abandonAudioFocus();
+                        return;
+                    }
+                    activePlayer = mp;
+                    mp.start();
+                }
             } catch (Throwable err) {
                 try { file.delete(); } catch (Throwable ignored) {}
                 isSpeaking = false;
                 abandonAudioFocus();
-                if (onDone != null) onDone.run();
+                if (speakSeq.get() == expectedSeq && onDone != null) onDone.run();
             }
         });
     }
 
-    private void wirePlayerCallbacks(MediaPlayer mp, File tempFile, Runnable onDone) {
+    private void wirePlayerCallbacks(MediaPlayer mp, File tempFile, long expectedSeq, Runnable onDone) {
         final AtomicBoolean finished = new AtomicBoolean(false);
         Runnable finish = () -> {
             if (!finished.compareAndSet(false, true)) return;
-            if (activePlayer == mp) activePlayer = null;
+            boolean stillOwned;
+            synchronized (playerLock) {
+                stillOwned = (activePlayer == mp);
+                if (stillOwned) activePlayer = null;
+            }
             try { mp.release(); } catch (Throwable ignored) {}
             if (tempFile != null) {
                 try { tempFile.delete(); } catch (Throwable ignored) {}
             }
-            isSpeaking = false;
-            abandonAudioFocus();
-            syncWakeLock();
-            if (onDone != null) onDone.run();
+            if (stillOwned) {
+                isSpeaking = false;
+                abandonAudioFocus();
+                syncWakeLock();
+            }
+            if (stillOwned && speakSeq.get() == expectedSeq && onDone != null) {
+                onDone.run();
+            }
         };
         mp.setOnCompletionListener(p -> finish.run());
         mp.setOnErrorListener((p, w, e) -> {
@@ -1104,17 +1413,20 @@ public class VoiceController {
         });
     }
 
-    private void speakLocalFallbackTts(String text, Runnable onDone) {
+    private void speakLocalFallbackTts(String text, long expectedSeq, Runnable onDone) {
         mainHandler.post(() -> {
+            if (destroyed || speakSeq.get() != expectedSeq) return;
             isSpeaking = true;
             if (fallbackTts == null) {
                 fallbackTts = new TextToSpeech(ctx, status -> {
                     fallbackTtsReady = (status == TextToSpeech.SUCCESS);
+                    if (destroyed || speakSeq.get() != expectedSeq) return;
                     if (fallbackTtsReady) {
                         fallbackTts.setLanguage(Locale.SIMPLIFIED_CHINESE);
                         fallbackTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dabai_fb");
                     }
                     mainHandler.postDelayed(() -> {
+                        if (speakSeq.get() != expectedSeq) return;
                         isSpeaking = false;
                         if (onDone != null) onDone.run();
                     }, Math.min(4500, Math.max(1200, text.length() * 190L)));
@@ -1122,22 +1434,29 @@ public class VoiceController {
             } else if (fallbackTtsReady) {
                 fallbackTts.speak(text, TextToSpeech.QUEUE_FLUSH, null, "dabai_fb");
                 mainHandler.postDelayed(() -> {
+                    if (speakSeq.get() != expectedSeq) return;
                     isSpeaking = false;
                     if (onDone != null) onDone.run();
                 }, Math.min(4500, Math.max(1200, text.length() * 190L)));
             } else {
                 isSpeaking = false;
-                if (onDone != null) onDone.run();
+                if (speakSeq.get() == expectedSeq && onDone != null) onDone.run();
             }
         });
     }
 
     private void stopPlayback() {
-        MediaPlayer mp = activePlayer;
-        activePlayer = null;
+        MediaPlayer mp;
+        synchronized (playerLock) {
+            mp = activePlayer;
+            activePlayer = null;
+        }
         if (mp != null) {
             try { mp.stop(); } catch (Throwable ignored) {}
             try { mp.release(); } catch (Throwable ignored) {}
+        }
+        if (fallbackTts != null) {
+            try { fallbackTts.stop(); } catch (Throwable ignored) {}
         }
         isSpeaking = false;
         abandonAudioFocus();

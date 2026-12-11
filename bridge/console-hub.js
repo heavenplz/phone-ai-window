@@ -44,7 +44,7 @@ function tokensEqual(a, b) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-const { buildInstantAck, formatForSpeech, parseWakeTranscript } = require("./voice-runtime");
+const { buildInstantAck, formatForSpeech, parseWakeTranscript, isOtherAssistantAddress } = require("./voice-runtime");
 
 function createConsoleHub(deps) {
   const {
@@ -55,6 +55,7 @@ function createConsoleHub(deps) {
     maxOutputChars = 12000,
     storedMessages = 100,
     voiceRuntime = null,
+    bridgeIdentity = null,
     runTask,
     onSessionReset,
     abortActiveTask,
@@ -78,6 +79,12 @@ function createConsoleHub(deps) {
   const attachmentsDir = path.join(dataDir, "attachments");
   const sseClients = new Set();
 
+  const resolvedBridge = {
+    host: String(bridgeIdentity?.host || "").trim(),
+    wakeWord: String(bridgeIdentity?.wakeWord || voiceRuntime?.wakeWord || "大白大白").trim(),
+    deviceSerial: String(bridgeIdentity?.deviceSerial || "").trim()
+  };
+
   let sessions = [];
   let initialized = false;
   let paused = false;
@@ -90,6 +97,7 @@ function createConsoleHub(deps) {
   let quotaInflight = null;
   const sessionQueues = new Map(); // sessionId -> Array<{ msgId, text, createdAt }>
   const interruptedNotes = new Map(); // sessionId -> string (recent steps from an interrupted turn)
+  const pendingVoiceReplySessions = new Set(); // sessionId paused during a voice-originated turn
 
   let liveProgress = {
     running: false,
@@ -266,6 +274,7 @@ function createConsoleHub(deps) {
       paused,
       pausedSessionId,
       lastFinishedAt,
+      bridge: resolvedBridge,
       voiceAvailable: Boolean(voiceRuntime && voiceRuntime.isAvailable()),
       lastVoiceReply,
       quota: quotaCache?.data || null,
@@ -393,7 +402,8 @@ function createConsoleHub(deps) {
     // 合并同一会话短时间连续追加的多句话与图片
     const batch = q.splice(0, q.length);
     const combinedText = batch.map((b) => b.text).filter(Boolean).join("\n");
-    const wantsVoiceReply = batch.some((b) => Boolean(b.voiceReply));
+    const wantsVoiceReply = batch.some((b) => Boolean(b.voiceReply)) || pendingVoiceReplySessions.has(sid);
+    pendingVoiceReplySessions.delete(sid);
     const combinedImages = [];
     for (const b of batch) {
       if (Array.isArray(b.images)) combinedImages.push(...b.images);
@@ -417,6 +427,8 @@ function createConsoleHub(deps) {
       history.push({ role: "assistant", text: prevInterrupted });
     }
 
+    // 开始新一轮任务时立即清空上一轮的 lastVoiceReply，防止断线重连/轮询误重播旧语音
+    lastVoiceReply = null;
     runningConsole = true;
     liveProgress = {
       running: true,
@@ -466,6 +478,9 @@ function createConsoleHub(deps) {
         if (result.interruptedBy === "user_yield") {
           paused = true;
           pausedSessionId = sid;
+          if (wantsVoiceReply) {
+            pendingVoiceReplySessions.add(sid);
+          }
           const tailSteps = finishedSteps.slice(-4).map((s) => s.text).filter(Boolean).join(" → ");
           interruptedNotes.set(
             sid,
@@ -518,21 +533,29 @@ function createConsoleHub(deps) {
           text: finalText
         });
         lastFinishedAt = new Date().toISOString();
-        if (wantsVoiceReply && voiceRuntime && voiceRuntime.isAvailable()) {
+        if (wantsVoiceReply) {
           const replyId = `vr_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
           const formatted = formatForSpeech(finalText);
-          voiceRuntime
-            .synthesizeSpeech(formatted.spokenText, { format: false })
+          const synthPromise =
+            voiceRuntime && voiceRuntime.isAvailable()
+              ? voiceRuntime.synthesizeSpeech(formatted.spokenText, { format: false }).catch(() => ({ ok: false }))
+              : Promise.resolve({ ok: false });
+          synthPromise
             .then((ttsRes) => {
-              if (!ttsRes || !ttsRes.ok) return;
+              const nowMs = Date.now();
               lastVoiceReply = {
                 id: replyId,
                 sessionId: sid,
                 spokenText: formatted.spokenText,
-                audioUrl: ttsRes.audioUrl,
+                audioUrl: ttsRes && ttsRes.ok ? ttsRes.audioUrl : "",
                 expectFollowUp: formatted.expectFollowUp,
-                createdAt: new Date().toISOString()
+                createdAt: new Date(nowMs).toISOString(),
+                createdAtMs: nowMs,
+                bridge: resolvedBridge
               };
+              console.log(
+                `[VoiceReply] id=${replyId} sid=${sid} chars=${formatted.spokenText.length} audio=${Boolean(lastVoiceReply.audioUrl)} engine=${ttsRes?.engine || "local-fallback"} followUp=${formatted.expectFollowUp}`
+              );
               broadcast("voice_reply", lastVoiceReply);
               broadcastState(sid);
             })
@@ -600,16 +623,27 @@ function createConsoleHub(deps) {
     }
 
     if ((wasPaused || forceContinue || autoResume) && !runningConsole) {
+      const carryVoice = pendingVoiceReplySessions.has(sid);
       if (autoResume) {
         const sysMsg = await appendMessage(sid, {
           role: "system",
           status: "ok",
           text: `🔒 ${reason || "检测到已锁屏 3 秒"}，正在自动继续刚才的任务…`
         });
-        q.push({ msgId: sysMsg.id, text: "请根据上面的上下文继续执行刚才因用户操作手机而暂停的任务。", createdAt: sysMsg.createdAt });
+        q.push({
+          msgId: sysMsg.id,
+          text: "请根据上面的上下文继续执行刚才因用户操作手机而暂停的任务。",
+          voiceReply: carryVoice,
+          createdAt: sysMsg.createdAt
+        });
       } else {
         const msg = await appendMessage(sid, { role: "user", status: "sent", text: "继续" });
-        q.push({ msgId: msg.id, text: "请根据上面的上下文继续执行任务。", createdAt: msg.createdAt });
+        q.push({
+          msgId: msg.id,
+          text: "请根据上面的上下文继续执行任务。",
+          voiceReply: carryVoice,
+          createdAt: msg.createdAt
+        });
       }
       broadcastState(sid);
       scheduleDrain(sid, 0);
@@ -638,6 +672,7 @@ function createConsoleHub(deps) {
     }
     const aborted = abortActiveTask({ mode: "stop", reason: "用户点击停止", source: "console" });
     interruptedNotes.delete(sid);
+    pendingVoiceReplySessions.delete(sid);
     await appendMessage(sid, {
       role: "system",
       status: "ok",
@@ -1049,7 +1084,8 @@ function createConsoleHub(deps) {
         sessionId: body.sessionId || "main",
         text: body.text || "",
         images: Array.isArray(body.images) ? body.images : [],
-        interrupt: Boolean(body.interrupt)
+        interrupt: Boolean(body.interrupt),
+        voiceReply: Boolean(body.voiceReply)
       });
       sendJson(res, 200, result);
       return true;
@@ -1141,19 +1177,26 @@ function createConsoleHub(deps) {
 
     if (req.method === "POST" && pathname === "/api/console/autoyield") {
       const body = await readJsonBody(req);
+      const sid = safeSessionId(body.sessionId || "main");
+      const wasYieldPaused = Boolean(paused && getAutoYieldStatus().waitingForLock);
       await setAutoYield({
         enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
         resumeDelayMs: body.resumeDelayMs
       });
-      broadcastState("main");
-      sendJson(res, 200, { autoYield: getAutoYieldStatus() });
+      if (body.enabled === false && wasYieldPaused) {
+        paused = false;
+        pausedSessionId = "";
+      }
+      broadcastState(sid);
+      sendJson(res, 200, { autoYield: getAutoYieldStatus(), state: buildStateSnapshot(sid) });
       return true;
     }
 
     if (req.method === "GET" && pathname === "/api/console/voice/status") {
       sendJson(res, 200, {
         available: Boolean(voiceRuntime && voiceRuntime.isAvailable()),
-        wakeWord: voiceRuntime ? voiceRuntime.wakeWord : "大白大白",
+        wakeWord: resolvedBridge.wakeWord,
+        bridge: resolvedBridge,
         voice: voiceRuntime ? voiceRuntime.voiceName : "",
         voiceprint: voiceRuntime ? voiceRuntime.getVoiceprintStatus() : null,
         lastVoiceReply
@@ -1249,43 +1292,104 @@ function createConsoleHub(deps) {
       return true;
     }
 
+    if (req.method === "POST" && pathname === "/api/console/voice/speak") {
+      const body = await readJsonBody(req);
+      const rawText = String(body.text || "").trim();
+      if (!rawText) {
+        sendJson(res, 400, { ok: false, error: "empty_text" });
+        return true;
+      }
+      const shouldFormat = body.format !== false;
+      const formatted = shouldFormat
+        ? formatForSpeech(rawText)
+        : { spokenText: rawText, expectFollowUp: /[？?]\s*$/.test(rawText) };
+      const replyId = `vs_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
+      let ttsRes = { ok: false };
+      if (voiceRuntime && voiceRuntime.isAvailable()) {
+        ttsRes = await voiceRuntime.synthesizeSpeech(formatted.spokenText, { format: false }).catch(() => ({ ok: false }));
+      }
+      sendJson(res, 200, {
+        ok: true,
+        id: replyId,
+        spokenText: formatted.spokenText,
+        audioUrl: ttsRes && ttsRes.ok ? ttsRes.audioUrl : "",
+        expectFollowUp: formatted.expectFollowUp,
+        engine: ttsRes?.engine || "local-fallback"
+      });
+      return true;
+    }
+
     if (req.method === "POST" && pathname === "/api/console/voice/wake-check") {
       if (!voiceRuntime || !voiceRuntime.isAvailable()) {
-        sendJson(res, 503, { ok: false, wake: false, error: "voice_runtime_not_installed" });
+        sendJson(res, 503, { ok: false, wake: false, error: "voice_runtime_not_installed", bridge: resolvedBridge });
         return true;
       }
       const sid = safeSessionId(url.searchParams.get("sessionId") || "main");
+      const isBargeIn = url.searchParams.get("bargeIn") === "1";
       const audioBuf = await readRawBody(req, 8 * 1024 * 1024);
       // 唤醒复核阶段只跑 STT，绝不对电视/旁人背景音白跑声纹模型（速度提 3 倍，CPU 降 80%）
       const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ".wav", { withEmbedding: false });
       if (!sttRes || !sttRes.ok) {
-        sendJson(res, 200, { ok: false, wake: false, error: sttRes?.error || "stt_failed" });
+        sendJson(res, 200, { ok: false, wake: false, error: sttRes?.error || "stt_failed", bridge: resolvedBridge });
         return true;
       }
       const rawText = String(sttRes.rawText || sttRes.text || "").replace(/<\|[^|]*\|>/g, "").trim();
-      const parsed = parseWakeTranscript(rawText);
-      if (rawText) {
-        console.log(`[VoiceWakeCheck] sttMs=${sttRes.elapsedMs || 0} wake=${parsed.matched} raw=${JSON.stringify(rawText)} cmd=${JSON.stringify(parsed.command)}`);
+      const parsed = parseWakeTranscript(rawText, { bargeIn: isBargeIn, wakeWord: resolvedBridge.wakeWord });
+      if (rawText && (!isBargeIn || parsed.matched)) {
+        console.log(`[VoiceWakeCheck] bargeIn=${isBargeIn} sttMs=${sttRes.elapsedMs || 0} wake=${parsed.matched} raw=${JSON.stringify(rawText)} cmd=${JSON.stringify(parsed.command)}`);
       }
       if (!parsed.matched) {
-        sendJson(res, 200, { ok: true, wake: false, rawText, sttMs: sttRes.elapsedMs || 0 });
+        sendJson(res, 200, { ok: true, wake: false, rawText, sttMs: sttRes.elapsedMs || 0, bridge: resolvedBridge });
         return true;
       }
+
+      // 播报打断（bargeIn=1）时若开启声纹锁，即便是纯唤醒词也做声纹校验，彻底防止 AI 播报文本里提到「大白大白」自触发
+      const vpStatus = voiceRuntime.getVoiceprintStatus();
+      const vpEnabled = Boolean(vpStatus && vpStatus.enabled);
+      if (isBargeIn && vpEnabled) {
+        const embRes = await voiceRuntime.extractEmbeddingBuffer(audioBuf, ".wav").catch(() => null);
+        const emb = embRes && embRes.ok ? embRes.embedding : null;
+        const bargeThreshold = Math.max(0.28, (vpStatus.threshold || 0.4) - 0.08);
+        const vpBarge = voiceRuntime.verifyEmbedding(emb, {
+          text: parsed.command || rawText,
+          durationSec: sttRes.durationSec || 0,
+          thresholdOverride: bargeThreshold,
+          allowAutoEnroll: false
+        });
+        console.log(`[VoiceBargeVerify] allowed=${vpBarge.allowed} score=${vpBarge.score} threshold=${vpBarge.threshold} raw=${JSON.stringify(rawText)}`);
+        if (!vpBarge.allowed) {
+          sendJson(res, 200, {
+            ok: true,
+            wake: false,
+            bargeInRejected: true,
+            rawText,
+            voiceprint: vpBarge,
+            sttMs: sttRes.elapsedMs || 0,
+            bridge: resolvedBridge
+          });
+          return true;
+        }
+      }
+
       if (!parsed.command) {
-        // 模式 A：仅唤醒阶段不卡声纹，保持 0 延迟无感唤醒
-        sendJson(res, 200, { ok: true, wake: true, command: "", rawText, sttMs: sttRes.elapsedMs || 0 });
+        // 模式 A：仅唤醒阶段不卡声纹（播报打断除外），保持 0 延迟无感唤醒
+        sendJson(res, 200, { ok: true, wake: true, command: "", rawText, sttMs: sttRes.elapsedMs || 0, bridge: resolvedBridge });
         return true;
       }
 
       // 一句话直达带具体指令：仅在此时按需提取声纹并校验
       const cmdText = parsed.command;
-      const vpEnabled = Boolean(voiceRuntime.getVoiceprintStatus().enabled);
       let emb = null;
       if (vpEnabled) {
         const embRes = await voiceRuntime.extractEmbeddingBuffer(audioBuf, ".wav").catch(() => null);
         emb = embRes && embRes.ok ? embRes.embedding : null;
       }
-      const vpCheck = voiceRuntime.verifyEmbedding(emb, { text: cmdText, durationSec: sttRes.durationSec || 0 });
+      const vpCheck = voiceRuntime.verifyEmbedding(emb, {
+        text: cmdText,
+        durationSec: sttRes.durationSec || 0,
+        thresholdOverride: isBargeIn ? Math.max(0.28, (vpStatus.threshold || 0.4) - 0.08) : null,
+        allowAutoEnroll: !isBargeIn
+      });
       if (vpCheck.checked) {
         console.log(`[VoiceVerify] one-breath allowed=${vpCheck.allowed} score=${vpCheck.score} maxSim=${vpCheck.maxSampleSim || 0} threshold=${vpCheck.threshold} cmd=${JSON.stringify(cmdText)}`);
       }
@@ -1302,7 +1406,8 @@ function createConsoleHub(deps) {
           rawText,
           ackText: rejectText,
           ackAudioUrl: rejectTts && rejectTts.ok ? rejectTts.audioUrl : "",
-          taskStarted: false
+          taskStarted: false,
+          bridge: resolvedBridge
         });
         return true;
       }
@@ -1330,7 +1435,8 @@ function createConsoleHub(deps) {
         ackText,
         ackAudioUrl: ackTts && ackTts.ok ? ackTts.audioUrl : "",
         instant: Boolean(sendResult?.instant),
-        taskStarted: !sendResult?.instant
+        taskStarted: !sendResult?.instant,
+        bridge: resolvedBridge
       });
       return true;
     }
@@ -1356,24 +1462,51 @@ function createConsoleHub(deps) {
         else if (ct.includes("ogg")) ext = ".ogg";
       }
 
-      const vpEnabled = Boolean(voiceRuntime.getVoiceprintStatus().enabled);
+      const source = String(url.searchParams.get("source") || "").toLowerCase();
+      const isFollowUp = url.searchParams.get("followUp") === "1";
+      const skipVoiceprint = source === "hold";
+      const vpEnabled = !skipVoiceprint && Boolean(voiceRuntime.getVoiceprintStatus().enabled);
       const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ext, { withEmbedding: vpEnabled });
       if (!sttRes || !sttRes.ok) {
-        sendJson(res, 500, { ok: false, error: sttRes?.error || "stt_failed" });
+        sendJson(res, 500, { ok: false, error: sttRes?.error || "stt_failed", bridge: resolvedBridge });
         return true;
       }
       const text = String(sttRes.text || "").trim();
       if (!text) {
-        sendJson(res, 200, { ok: true, empty: true, text: "", sttMs: sttRes.elapsedMs || 0 });
+        sendJson(res, 200, { ok: true, empty: true, text: "", sttMs: sttRes.elapsedMs || 0, bridge: resolvedBridge });
         return true;
       }
 
-      // 模式 A 指令级声纹锁：并行提取完声纹，未识别为主人则直接拦截，不执行任何操作
-      const vpCheck = voiceRuntime.verifyEmbedding(sttRes.embedding, { text, durationSec: sttRes.durationSec || 0 });
+      // 若录到的内容明显是在喊另一台手机的助手（如「小白小白」），直接忽略避免两台手机串话
+      if (!skipVoiceprint && isOtherAssistantAddress(text, resolvedBridge.wakeWord)) {
+        console.log(`[VoiceCommand] ignored other assistant address: ${JSON.stringify(text)}`);
+        sendJson(res, 200, { ok: true, empty: true, ignoredOtherAssistant: true, text, sttMs: sttRes.elapsedMs || 0, bridge: resolvedBridge });
+        return true;
+      }
+
+      // 模式 A 指令级声纹锁：免提唤醒走声纹校验，手机屏幕按住输入栏（source=hold）直接放行避免误拒
+      const vpCheck = skipVoiceprint
+        ? { checked: false, allowed: true, score: 1, threshold: 0 }
+        : voiceRuntime.verifyEmbedding(sttRes.embedding, { text, durationSec: sttRes.durationSec || 0 });
       if (vpCheck.checked) {
-        console.log(`[VoiceVerify] command allowed=${vpCheck.allowed} score=${vpCheck.score} maxSim=${vpCheck.maxSampleSim || 0} threshold=${vpCheck.threshold} dur=${sttRes.durationSec || 0}s embedMs=${sttRes.embedMs || 0} text=${JSON.stringify(text)}`);
+        console.log(`[VoiceVerify] command followUp=${isFollowUp} allowed=${vpCheck.allowed} score=${vpCheck.score} maxSim=${vpCheck.maxSampleSim || 0} threshold=${vpCheck.threshold} dur=${sttRes.durationSec || 0}s embedMs=${sttRes.embedMs || 0} text=${JSON.stringify(text)}`);
       }
       if (!vpCheck.allowed) {
+        if (isFollowUp) {
+          // 追问连麦期间如果录到环境杂音/电视声，静默退回待机，不突然大声播报拒绝提示
+          sendJson(res, 200, {
+            ok: true,
+            empty: true,
+            rejected: true,
+            silentReject: true,
+            reason: "voiceprint_mismatch",
+            voiceprint: vpCheck,
+            text,
+            sttMs: sttRes.elapsedMs || 0,
+            bridge: resolvedBridge
+          });
+          return true;
+        }
         const rejectText = "抱歉，未识别为主人声音。";
         const rejectTts = await voiceRuntime.synthesizeSpeech(rejectText, { format: false }).catch(() => ({ ok: false }));
         sendJson(res, 200, {
@@ -1386,7 +1519,8 @@ function createConsoleHub(deps) {
           sttMs: sttRes.elapsedMs || 0,
           ackText: rejectText,
           ackAudioUrl: rejectTts && rejectTts.ok ? rejectTts.audioUrl : "",
-          taskStarted: false
+          taskStarted: false,
+          bridge: resolvedBridge
         });
         return true;
       }
@@ -1417,6 +1551,7 @@ function createConsoleHub(deps) {
         ackAudioUrl: ackTts && ackTts.ok ? ackTts.audioUrl : "",
         instant: Boolean(sendResult?.instant),
         taskStarted: !sendResult?.instant,
+        bridge: resolvedBridge,
         state: sendResult?.state || buildStateSnapshot(sid)
       });
       return true;

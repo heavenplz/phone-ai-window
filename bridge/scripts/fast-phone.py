@@ -10,6 +10,7 @@ Fast ADB phone control helper for AI agents.
 """
 
 import base64
+import json
 import os
 import re
 import shlex
@@ -22,6 +23,66 @@ import xml.etree.ElementTree as ET
 
 
 _SERIAL = None
+_CONTROL_STATE_FILE = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "data",
+    "phone-control-state.json",
+)
+_CONTROL_BLOCK_TTL_MS = 120_000
+
+
+def _ensure_control_allowed():
+    """Stop immediately if the bridge aborted/paused the task due to user touch or stop."""
+    if os.environ.get("FAST_PHONE_IGNORE_LOCK") == "1":
+        return
+    try:
+        with open(_CONTROL_STATE_FILE, "r", encoding="utf-8") as f:
+            state = json.load(f)
+    except Exception:
+        return
+    if not isinstance(state, dict) or not state.get("blocked"):
+        return
+    blocked_at = state.get("blockedAt") or 0
+    if blocked_at and (time.time() * 1000 - float(blocked_at)) > _CONTROL_BLOCK_TTL_MS:
+        return
+    reason = str(state.get("reason") or "用户正在操作手机")
+    print(f"ABORTED_BY_USER_YIELD: {reason}", file=sys.stderr)
+    raise SystemExit(130)
+
+
+def _read_configured_device_serial():
+    env_hw = os.environ.get("PHONE_DEVICE_SERIAL", "").strip()
+    if env_hw:
+        return env_hw
+    env_file = os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        ".env",
+    )
+    try:
+        with open(env_file, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if line.startswith("PHONE_DEVICE_SERIAL="):
+                    return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except Exception:
+        pass
+    return ""
+
+
+def _get_hw_serial(dev):
+    if ":" not in dev:
+        return dev
+    try:
+        res = subprocess.run(
+            ["adb", "-s", dev, "shell", "getprop", "ro.serialno"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        return (res.stdout or "").strip().splitlines()[0].strip() if res.stdout else ""
+    except Exception:
+        return ""
 
 
 def pick_serial():
@@ -43,6 +104,13 @@ def pick_serial():
             devs.append(parts[0])
     if not devs:
         return ""
+    allowed_hw = _read_configured_device_serial()
+    if allowed_hw:
+        matched = [d for d in devs if _get_hw_serial(d) == allowed_hw]
+        if matched:
+            devs = matched
+        else:
+            return ""
     # Prefer USB (no colon) over wireless IP:port for dramatically lower latency
     usb = [d for d in devs if ":" not in d]
     _SERIAL = usb[0] if usb else devs[0]
@@ -126,6 +194,7 @@ def parse_ui_nodes(xml_text):
 
 
 def cmd_ui(limit=120):
+    _ensure_control_allowed()
     xml_text = dump_xml()
     nodes = parse_ui_nodes(xml_text)
     if not nodes:
@@ -152,6 +221,7 @@ def cmd_ui(limit=120):
 
 
 def cmd_shot(out_path="", max_px=540, quality=72):
+    _ensure_control_allowed()
     if not out_path:
         out_path = os.path.join(tempfile.gettempdir(), f"phone_shot_{int(time.time()*1000)}.jpg")
     raw = adb("exec-out", "screencap", "-p", timeout=15, capture=True, text=False).stdout
@@ -225,6 +295,7 @@ def _type_with_adb_ime(text):
 
 
 def cmd_type(text):
+    _ensure_control_allowed()
     prev = _capture_ime()
     try:
         shell("ime set com.android.adbkeyboard/.AdbIME >/dev/null 2>&1", timeout=5)
@@ -237,6 +308,7 @@ def cmd_type(text):
 
 
 def cmd_find_tap(query, exact=False):
+    _ensure_control_allowed()
     nodes = parse_ui_nodes(dump_xml())
     q = query.strip()
     hit = None
@@ -252,12 +324,14 @@ def cmd_find_tap(query, exact=False):
     if not hit:
         print(f"NOT_FOUND {q}")
         return False
+    _ensure_control_allowed()
     shell(f"input tap {hit['cx']} {hit['cy']}", timeout=8)
     print(f"TAPPED {q} @ {hit['cx']},{hit['cy']}")
     return True
 
 
 def cmd_open(target):
+    _ensure_control_allowed()
     if "/" in target:
         shell(f"am start --user 0 -n {target} >/dev/null 2>&1", timeout=10)
     else:
@@ -275,12 +349,14 @@ def cmd_do(steps):
             s = raw.strip()
             if not s:
                 continue
+            _ensure_control_allowed()
             if s.startswith("type "):
                 text = s[5:]
                 if not adb_ime_active:
                     shell("ime set com.android.adbkeyboard/.AdbIME >/dev/null 2>&1", timeout=5)
                     time.sleep(0.25)
                     adb_ime_active = True
+                _ensure_control_allowed()
                 _type_with_adb_ime(text)
                 time.sleep(0.15)
                 print(f"TYPED {len(text)} chars")
@@ -298,7 +374,13 @@ def cmd_do(steps):
                 shell(f"input keyevent {parts[1]}", timeout=8)
                 print(f"KEY {parts[1]}")
             elif op == "sleep" and len(parts) >= 2:
-                time.sleep(max(0.0, min(15.0, float(parts[1]))))
+                # Break longer sleeps into 100ms chunks so abort guard reacts near-instantly
+                remain = max(0.0, min(15.0, float(parts[1])))
+                while remain > 0:
+                    _ensure_control_allowed()
+                    step = min(0.1, remain)
+                    time.sleep(step)
+                    remain -= step
             elif op == "open" and len(parts) >= 2:
                 cmd_open(parts[1])
             elif op == "find-tap" and len(parts) >= 2:

@@ -16,8 +16,9 @@ public class CloseConfirmActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         boolean wakeOn = AppConfig.isWakeWordEnabled(this);
+        String wakeWord = AppConfig.getActiveWakeWord(this);
         String msg = wakeOn
-            ? "确定关闭 AI 悬浮控制窗吗？\n关闭后悬浮球和「大白大白」语音唤醒都将停止。"
+            ? "确定关闭 AI 悬浮控制窗吗？\n关闭后悬浮球和「" + wakeWord + "」语音唤醒都将停止。"
             : "确定关闭 AI 悬浮控制窗并停止后台服务吗？";
 
         dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)

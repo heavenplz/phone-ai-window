@@ -32,6 +32,7 @@ detect_existing_bridge_dir() {
   # 2. 扫描常见目录
   for candidate in \
     "$HOME/Documents/New project/feishu-codex-bridge" \
+    "$HOME/Antigravity/feishu-codex-bridge" \
     "$HOME/feishu-codex-bridge" \
     "$HOME/projects/feishu-codex-bridge" \
     "$HOME/Desktop/feishu-codex-bridge"; do
@@ -56,14 +57,23 @@ mkdir -p "$TARGET_DIR/scripts" "$TARGET_DIR/launchd" "$TARGET_DIR/test" "$TARGET
 if [ -f "$TARGET_DIR/server.js" ]; then
   BACKUP_DIR="$TARGET_DIR/backup-before-console-$(date +%Y%m%d-%H%M%S)"
   mkdir -p "$BACKUP_DIR"
-  for f in server.js console-hub.js console-web.html gemini-runner.js phone-estop.js bridge-runtime.js voice-runtime.js package.json; do
+  for f in server.js console-hub.js console-web.html gemini-runner.js phone-estop.js process-tree.js bridge-runtime.js voice-runtime.js package.json; do
     [ -f "$TARGET_DIR/$f" ] && cp "$TARGET_DIR/$f" "$BACKUP_DIR/$f"
   done
   echo "==> 已备份旧代码到: $BACKUP_DIR（保留你原有的 .env 和聊天记录 data/）"
 fi
 
+# 若旧版曾把唤醒词「小白小白」直接改写在 voice-runtime.js 而未写入 .env，覆盖前自动保留到 .env
+if [ -f "$TARGET_DIR/.env" ] && [ -f "$TARGET_DIR/voice-runtime.js" ] && ! grep -q '^VOICE_WAKE_WORD=' "$TARGET_DIR/.env"; then
+  if grep -q 'VOICE_WAKE_WORD || "小白小白"' "$TARGET_DIR/voice-runtime.js"; then
+    printf '\nVOICE_WAKE_WORD=小白小白\n' >> "$TARGET_DIR/.env"
+    chmod 600 "$TARGET_DIR/.env"
+    echo "==> 检测到原机器为「小白小白」，已自动写入 .env 的 VOICE_WAKE_WORD=小白小白"
+  fi
+fi
+
 echo "==> 1. 同步最新版桥接与实时悬浮窗控制台代码"
-for f in server.js console-hub.js console-web.html gemini-runner.js phone-estop.js bridge-runtime.js voice-runtime.js package.json package-lock.json .env.example .gitignore README.md; do
+for f in server.js console-hub.js console-web.html gemini-runner.js phone-estop.js process-tree.js bridge-runtime.js voice-runtime.js package.json package-lock.json .env.example .gitignore README.md; do
   cp "$KIT_DIR/bridge/$f" "$TARGET_DIR/$f"
 done
 cp "$KIT_DIR/bridge/scripts/"* "$TARGET_DIR/scripts/"
@@ -132,6 +142,11 @@ fi
 sleep 1.5
 PORT="$(awk -F= '/^PORT=/{print $2}' "$TARGET_DIR/.env" 2>/dev/null | tr -d '"\r\n' | head -n 1)"
 PORT="${PORT:-4370}"
+REMOTE_PORT="$(awk -F= '/^PHONE_REVERSE_REMOTE_PORT=/{print $2}' "$TARGET_DIR/.env" 2>/dev/null | tr -d '"\r\n' | head -n 1)"
+REMOTE_PORT="${REMOTE_PORT:-$PORT}"
+WAKE_WORD="$(awk -F= '/^VOICE_WAKE_WORD=/{print $2}' "$TARGET_DIR/.env" 2>/dev/null | tr -d '"\r\n' | head -n 1)"
+PINNED_HW_SERIAL="$(awk -F= '/^PHONE_DEVICE_SERIAL=/{print $2}' "$TARGET_DIR/.env" 2>/dev/null | tr -d '"\r\n' | head -n 1)"
+PREF_SERIAL="$(awk -F= '/^PHONE_ESTOP_SERIAL=/{print $2}' "$TARGET_DIR/.env" 2>/dev/null | tr -d '"\r\n' | head -n 1)"
 echo "健康检查:"
 curl -sS --noproxy '*' "http://127.0.0.1:${PORT}/health" || true
 echo ""
@@ -145,16 +160,62 @@ if ! command -v adb >/dev/null 2>&1; then
   exit 0
 fi
 
-SERIAL="$(adb devices | awk 'NR>1 && $2=="device" {print $1; exit}')"
+pick_target_serial() {
+  local all_devs usb_match any_match dev hw
+  all_devs="$(adb devices | awk 'NR>1 && $2=="device" {print $1}')"
+  [ -z "$all_devs" ] && return 0
+
+  if [ -n "$PINNED_HW_SERIAL" ]; then
+    usb_match=""
+    any_match=""
+    while IFS= read -r dev; do
+      [ -z "$dev" ] && continue
+      if [ "$dev" = "$PINNED_HW_SERIAL" ]; then
+        echo "$dev"
+        return 0
+      fi
+      hw="$(adb -s "$dev" shell getprop ro.serialno 2>/dev/null | tr -d '\r\n ' || true)"
+      if [ "$hw" = "$PINNED_HW_SERIAL" ]; then
+        if [[ "$dev" != *:* ]]; then
+          usb_match="$dev"
+        elif [ -z "$any_match" ]; then
+          any_match="$dev"
+        fi
+      fi
+    done <<< "$all_devs"
+    if [ -n "$usb_match" ]; then echo "$usb_match"; return 0; fi
+    if [ -n "$any_match" ]; then echo "$any_match"; return 0; fi
+    return 1
+  fi
+
+  if [ -n "$PREF_SERIAL" ] && printf '%s\n' "$all_devs" | grep -Fxq "$PREF_SERIAL"; then
+    echo "$PREF_SERIAL"
+    return 0
+  fi
+
+  # 优先选 USB 设备，其次选第一个无线设备
+  usb_match="$(printf '%s\n' "$all_devs" | awk 'index($0, ":") == 0 {print; exit}')"
+  if [ -n "$usb_match" ]; then
+    echo "$usb_match"
+  else
+    printf '%s\n' "$all_devs" | head -n 1
+  fi
+}
+
+SERIAL="$(pick_target_serial || true)"
 if [ -z "$SERIAL" ]; then
-  echo "⚠️ 当前未检测到在线 ADB 手机。请先 USB/无线连接第二台手机，然后执行："
+  if [ -n "$PINNED_HW_SERIAL" ]; then
+    echo "⚠️ .env 已绑定硬件序列号 PHONE_DEVICE_SERIAL=${PINNED_HW_SERIAL}，但当前 adb devices 未发现该手机（已拒绝误装到其他手机）。"
+  else
+    echo "⚠️ 当前未检测到在线 ADB 手机。请先 USB/无线连接第二台手机，然后执行："
+  fi
   echo "   adb install -r \"$KIT_DIR/PhoneAIWindow.apk\""
-  echo "   adb reverse tcp:${PORT} tcp:${PORT}"
+  echo "   adb reverse tcp:${REMOTE_PORT} tcp:${PORT}"
   echo "   adb shell am start -n com.quanquan.phoneaiwindow/.MainActivity"
   exit 0
 fi
 
-echo "检测到手机: $SERIAL"
+echo "检测到目标手机: $SERIAL"
 if ! adb -s "$SERIAL" install --user 0 -r "$KIT_DIR/PhoneAIWindow.apk" 2>/dev/null; then
   adb -s "$SERIAL" install -r "$KIT_DIR/PhoneAIWindow.apk"
 fi
@@ -170,11 +231,21 @@ if [ -f "$KIT_DIR/ADBKeyboard.apk" ]; then
   adb -s "$SERIAL" shell "ime enable com.android.adbkeyboard/.AdbIME" >/dev/null 2>&1 || true
 fi
 
-adb -s "$SERIAL" reverse "tcp:${PORT}" "tcp:${PORT}"
-adb -s "$SERIAL" shell "am start --user 0 -n com.quanquan.phoneaiwindow/.MainActivity" || \
-  adb -s "$SERIAL" shell "am start -n com.quanquan.phoneaiwindow/.MainActivity" || true
+adb -s "$SERIAL" reverse "tcp:${REMOTE_PORT}" "tcp:${PORT}"
+AM_EXTRAS="--es server_url http://127.0.0.1:${REMOTE_PORT}"
+if [ -n "$WAKE_WORD" ]; then
+  WAKE_ARG="$WAKE_WORD"
+  case "$WAKE_WORD" in
+    *小白*) WAKE_ARG="xiaobai" ;;
+    *大白*) WAKE_ARG="dabai" ;;
+  esac
+  AM_EXTRAS="${AM_EXTRAS} --es expected_wake_word ${WAKE_ARG}"
+fi
+adb -s "$SERIAL" shell "am start --user 0 -n com.quanquan.phoneaiwindow/.MainActivity ${AM_EXTRAS}" || \
+  adb -s "$SERIAL" shell "am start -n com.quanquan.phoneaiwindow/.MainActivity ${AM_EXTRAS}" || true
 
 echo ""
 echo "✅ 全部部署完成！"
 echo "   • Mac 浏览器控制台: http://127.0.0.1:${PORT}/console"
+echo "   • 手机端隧道: 127.0.0.1:${REMOTE_PORT} -> Mac 127.0.0.1:${PORT}（唤醒词: ${WAKE_WORD:-自动跟随后端}）"
 echo "   • 手机端: 已打开「AI 控制窗」，首次请在手机上开启「显示在其他应用上层」悬浮窗权限即可！"

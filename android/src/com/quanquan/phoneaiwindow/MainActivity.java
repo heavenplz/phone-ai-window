@@ -41,6 +41,9 @@ import java.nio.charset.StandardCharsets;
 
 public class MainActivity extends Activity {
     public static final String EXTRA_OPEN_SETTINGS = "open_settings";
+    public static final String EXTRA_SERVER_URL = "server_url";
+    public static final String EXTRA_EXPECTED_WAKE_WORD = "expected_wake_word";
+    private boolean configUpdatedFromIntent = false;
 
     private TextView overlayStatusText;
     private Button btnOverlayPerm;
@@ -62,7 +65,20 @@ public class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
-        openSettingsOnly = getIntent() != null && getIntent().getBooleanExtra(EXTRA_OPEN_SETTINGS, false);
+        Intent in = getIntent();
+        openSettingsOnly = in != null && in.getBooleanExtra(EXTRA_OPEN_SETTINGS, false);
+        if (in != null) {
+            String extraUrl = in.getStringExtra(EXTRA_SERVER_URL);
+            if (extraUrl != null && !extraUrl.trim().isEmpty()) {
+                AppConfig.setServerUrl(this, extraUrl.trim());
+                configUpdatedFromIntent = true;
+            }
+            String extraWake = in.getStringExtra(EXTRA_EXPECTED_WAKE_WORD);
+            if (extraWake != null && !extraWake.trim().isEmpty()) {
+                AppConfig.setExpectedWakeWord(this, extraWake.trim());
+                configUpdatedFromIntent = true;
+            }
+        }
 
         if (!openSettingsOnly && Settings.canDrawOverlays(this)) {
             requestNotifIfNeeded();
@@ -251,7 +267,7 @@ public class MainActivity extends Activity {
         root.addView(btnWakeToggle, wakeLp);
 
         btnBatteryOpt = new Button(this);
-        btnBatteryOpt.setText("关闭电池优化（锁屏/息屏保持「大白大白」唤醒）");
+        btnBatteryOpt.setText("关闭电池优化（锁屏/息屏保持「" + AppConfig.getActiveWakeWord(this) + "」唤醒）");
         btnBatteryOpt.setTextColor(Color.parseColor("#FDE68A"));
         btnBatteryOpt.setAllCaps(false);
         btnBatteryOpt.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
@@ -372,7 +388,7 @@ public class MainActivity extends Activity {
         root.addView(btnStop, stopLp);
 
         TextView tip = new TextView(this);
-        tip.setText("提示：按住聊天输入栏（或长按悬浮圆点）即可语音输入；开启「大白大白」唤醒可免提对话，关闭即停止监听不耗电。");
+        tip.setText("提示：长按悬浮圆点即可语音输入；开启「" + AppConfig.getActiveWakeWord(this) + "」唤醒可免提对话，关闭即停止监听不耗电。");
         tip.setTextColor(Color.parseColor("#64748B"));
         tip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
         tip.setGravity(Gravity.CENTER_HORIZONTAL);
@@ -400,6 +416,9 @@ public class MainActivity extends Activity {
     }
 
     private String getFallbackBaseUrl(String primary) {
+        if ("http://127.0.0.1:4372".equals(primary) || "http://localhost:4372".equals(primary)) {
+            return primary.replace(":4372", ":4371");
+        }
         if ("http://127.0.0.1:4370".equals(primary) || "http://localhost:4370".equals(primary)) {
             return primary.replace(":4370", ":4371");
         }
@@ -503,7 +522,7 @@ public class MainActivity extends Activity {
         vpRecording = true;
         FloatingWindowService.setMicPausedForEnroll(true);
         btnVpEnroll.setEnabled(false);
-        btnVpEnroll.setText("正在录音 3 秒… 请说「大白大白，帮我看看消息」");
+        btnVpEnroll.setText("正在录音 3 秒… 请说「" + AppConfig.getActiveWakeWord(this) + "，帮我看看消息」");
         btnVpEnroll.setBackground(roundedBg(Color.parseColor("#0891B2"), 10, 0));
 
         new Thread(() -> {
@@ -622,7 +641,7 @@ public class MainActivity extends Activity {
             btnBatteryOpt.setTextColor(Color.parseColor("#6EE7B7"));
             btnBatteryOpt.setBackground(roundedBg(Color.parseColor("#064E3B"), 10, Color.parseColor("#10B981")));
         } else {
-            btnBatteryOpt.setText("关闭电池优化（锁屏/息屏保持「大白大白」唤醒）");
+            btnBatteryOpt.setText("关闭电池优化（锁屏/息屏保持「" + AppConfig.getActiveWakeWord(this) + "」唤醒）");
             btnBatteryOpt.setTextColor(Color.parseColor("#FDE68A"));
             btnBatteryOpt.setBackground(roundedBg(Color.parseColor("#292524"), 10, Color.parseColor("#F59E0B")));
         }
@@ -631,7 +650,8 @@ public class MainActivity extends Activity {
     private void refreshWakeButton() {
         if (btnWakeToggle == null) return;
         boolean on = AppConfig.isWakeWordEnabled(this);
-        btnWakeToggle.setText(on ? "「大白大白」免提语音唤醒：已开启（点击关闭）" : "开启「大白大白」免提语音唤醒");
+        String wakeWord = AppConfig.getActiveWakeWord(this);
+        btnWakeToggle.setText(on ? "「" + wakeWord + "」免提语音唤醒：已开启（点击关闭）" : "开启「" + wakeWord + "」免提语音唤醒");
         btnWakeToggle.setTextColor(Color.parseColor(on ? "#ECFEFF" : "#CBD5E1"));
         btnWakeToggle.setBackground(roundedBg(
             Color.parseColor(on ? "#0E7490" : "#1E293B"),
@@ -643,7 +663,7 @@ public class MainActivity extends Activity {
     private void launchFloatingWindow() {
         Intent svc = new Intent(this, FloatingWindowService.class);
         svc.setAction(FloatingWindowService.ACTION_RESTORE);
-        svc.putExtra("reload", openSettingsOnly);
+        svc.putExtra("reload", openSettingsOnly || configUpdatedFromIntent);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(svc);
         } else {

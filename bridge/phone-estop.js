@@ -1,5 +1,6 @@
 const { spawn, execFile } = require("node:child_process");
 const { createInterface } = require("node:readline");
+const { killProcessTree } = require("./process-tree");
 
 const ESTOP_KEYS = new Set(["KEY_VOLUMEDOWN", "KEY_VOLUMEUP"]);
 
@@ -16,6 +17,9 @@ function parseUserTouchEvent(line) {
   const mtMatch = text.match(/\bEV_ABS\s+ABS_MT_TRACKING_ID\s+([0-9a-fA-F]+)\b/);
   if (mtMatch && mtMatch[1].toLowerCase() !== "ffffffff") {
     return "ABS_MT_TRACKING_ID";
+  }
+  if (/\bEV_ABS\s+ABS_MT_POSITION_[XY]\s+[0-9a-fA-F]+\b/.test(text)) {
+    return "ABS_MT_POSITION";
   }
   return null;
 }
@@ -74,13 +78,23 @@ function createBurstDetector({ threshold = 3, windowMs = 2500 } = {}) {
 }
 
 function parseAdbDevices(stdout) {
+  return parseAdbDevicesDetailed(stdout).map((item) => item.serial);
+}
+
+function parseAdbDevicesDetailed(stdout) {
   const devices = [];
   for (const rawLine of String(stdout || "").split(/\r?\n/)) {
     const line = rawLine.trim();
     if (!line || line.startsWith("List of devices")) continue;
     const parts = line.split(/\s+/);
     if (parts.length >= 2 && parts[1] === "device") {
-      devices.push(parts[0]);
+      const serial = parts[0];
+      const transportMatch = line.match(/\btransport_id:(\S+)/);
+      devices.push({
+        serial,
+        transportId: transportMatch ? transportMatch[1] : "",
+        isWireless: serial.includes(":")
+      });
     }
   }
   return devices;
@@ -94,78 +108,327 @@ function pickAdbSerial(devices, preferredSerial = "") {
   return wireless || devices[0];
 }
 
-function resolveTargetSerial(adbBin, preferredSerial) {
+function pickMonitorSerial(devicesOrEntries, preferredSerial = "") {
+  if (!Array.isArray(devicesOrEntries) || devicesOrEntries.length === 0) return "";
+  const serials = devicesOrEntries
+    .map((item) => (typeof item === "string" ? item : item?.serial || ""))
+    .filter(Boolean);
+  if (serials.length === 0) return "";
+  const preferred = String(preferredSerial || "").trim();
+  if (preferred && serials.includes(preferred)) return preferred;
+  // 监听事件流优先选择稳定的 USB 连接（零断连/低延迟），无 USB 时自动用无线 ADB
+  const usb = serials.find((s) => !s.includes(":"));
+  return usb || serials[0];
+}
+
+const deviceHwSerialCache = new Map();
+const DEVICE_HW_SERIAL_TTL_MS = 30000;
+
+async function getDeviceHardwareSerial(adbBin, serial) {
+  const s = String(serial || "").trim();
+  if (!s) return "";
+  if (!s.includes(":")) return s;
+  const cached = deviceHwSerialCache.get(s);
+  if (cached && Date.now() - cached.ts < DEVICE_HW_SERIAL_TTL_MS) {
+    return cached.hwSerial;
+  }
+  const res = await execAdb(adbBin, ["-s", s, "shell", "getprop", "ro.serialno"], 2500);
+  const hwSerial = res.ok ? res.stdout.trim().split(/\r?\n/)[0].trim() : "";
+  if (hwSerial) {
+    deviceHwSerialCache.set(s, { hwSerial, ts: Date.now() });
+  }
+  return hwSerial;
+}
+
+async function filterAllowedDevices(adbBin, devicesOrEntries, allowedDeviceSerial = "") {
+  const allowed = String(allowedDeviceSerial || "").trim();
+  if (!allowed || !Array.isArray(devicesOrEntries) || devicesOrEntries.length === 0) {
+    return Array.isArray(devicesOrEntries) ? devicesOrEntries : [];
+  }
+  const out = [];
+  for (const item of devicesOrEntries) {
+    const serial = typeof item === "string" ? item : item?.serial || "";
+    if (!serial) continue;
+    if (!serial.includes(":")) {
+      if (serial === allowed) out.push(item);
+      continue;
+    }
+    const hw = await getDeviceHardwareSerial(adbBin, serial);
+    if (hw === allowed) {
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+function listAdbDevicesDetailed(adbBin, allowedDeviceSerial = "") {
   return new Promise((resolve) => {
-    execFile(adbBin, ["devices"], { timeout: 2500 }, (error, stdout) => {
+    execFile(adbBin, ["devices", "-l"], { timeout: 2500 }, async (error, stdout) => {
       if (error) {
-        resolve("");
+        resolve([]);
         return;
       }
-      resolve(pickAdbSerial(parseAdbDevices(stdout), preferredSerial));
+      const parsed = parseAdbDevicesDetailed(stdout);
+      resolve(await filterAllowedDevices(adbBin, parsed, allowedDeviceSerial));
     });
   });
 }
 
+function resolveTargetSerial(adbBin, preferredSerial, allowedDeviceSerial = "") {
+  return new Promise((resolve) => {
+    execFile(adbBin, ["devices"], { timeout: 2500 }, async (error, stdout) => {
+      if (error) {
+        resolve("");
+        return;
+      }
+      const devices = await filterAllowedDevices(adbBin, parseAdbDevices(stdout), allowedDeviceSerial);
+      resolve(pickAdbSerial(devices, preferredSerial));
+    });
+  });
+}
+
+async function resolveMonitorDevice(adbBin, preferredSerial = "", allowedDeviceSerial = "") {
+  const entries = await listAdbDevicesDetailed(adbBin, allowedDeviceSerial);
+  const serial = pickMonitorSerial(entries, preferredSerial);
+  if (!serial) return null;
+  return entries.find((item) => item.serial === serial) || { serial, transportId: "", isWireless: serial.includes(":") };
+}
+
 function killChildQuietly(child) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  try {
-    if (process.platform !== "win32" && child.pid) {
-      process.kill(-child.pid, "SIGTERM");
-    } else {
-      child.kill("SIGTERM");
+  if (!child) return;
+  killProcessTree(child, 200);
+}
+
+function createResilientGetEventStream({
+  adbBin = "adb",
+  serial = "",
+  allowedDeviceSerial = "",
+  reconnectDelayMs = 800,
+  offlineRetryMs = 1200,
+  watchdogIntervalMs = 4000,
+  onLine = () => {},
+  onAttach = () => {},
+  onDisconnect = () => {}
+} = {}) {
+  let stopped = false;
+  let child = null;
+  let rl = null;
+  let activeSerial = "";
+  let activeTransportId = "";
+  let retryTimer = null;
+  let watchdogTimer = null;
+  let attaching = false;
+  let watchdogInFlight = false;
+  let attempt = 0;
+
+  const clearRetry = () => {
+    if (retryTimer) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
     }
-  } catch {
-    try { child.kill("SIGTERM"); } catch {}
-  }
-  const killTimer = setTimeout(() => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
+  };
+
+  const detachChild = () => {
+    if (rl) {
+      try { rl.close(); } catch {}
+      rl = null;
+    }
+    if (child) {
+      const prev = child;
+      child = null;
+      killChildQuietly(prev);
+    }
+    activeSerial = "";
+    activeTransportId = "";
+  };
+
+  const scheduleAttach = (delayMs) => {
+    if (stopped || retryTimer) return;
+    const wait = Math.max(50, Number.isFinite(delayMs) ? delayMs : 800);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      attach();
+    }, wait);
+    retryTimer.unref();
+  };
+
+  const attach = async () => {
+    if (stopped || attaching || child) return;
+    attaching = true;
     try {
-      if (process.platform !== "win32" && child.pid) {
-        process.kill(-child.pid, "SIGKILL");
-      } else {
-        child.kill("SIGKILL");
+      const dev = await resolveMonitorDevice(adbBin, serial, allowedDeviceSerial);
+      if (stopped) return;
+      if (!dev || !dev.serial) {
+        scheduleAttach(offlineRetryMs);
+        return;
+      }
+
+      const targetSerial = dev.serial;
+      const targetTransportId = dev.transportId || "";
+      attempt += 1;
+
+      const spawned = spawn(adbBin, ["-s", targetSerial, "shell", "getevent", "-l"], {
+        stdio: ["ignore", "pipe", "ignore"],
+        detached: process.platform !== "win32"
+      });
+      child = spawned;
+      activeSerial = targetSerial;
+      activeTransportId = targetTransportId;
+
+      try {
+        onAttach({ serial: targetSerial, transportId: targetTransportId, attempt });
+      } catch {}
+
+      let handledEnd = false;
+      const handleStreamEnd = (reason) => {
+        if (handledEnd) return;
+        handledEnd = true;
+        if (child === spawned) {
+          if (rl) {
+            try { rl.close(); } catch {}
+            rl = null;
+          }
+          child = null;
+          activeSerial = "";
+          activeTransportId = "";
+          if (!stopped) {
+            try {
+              onDisconnect({ serial: targetSerial, transportId: targetTransportId, reason });
+            } catch {}
+            scheduleAttach(reconnectDelayMs);
+          }
+        }
+      };
+
+      spawned.on("error", () => handleStreamEnd("error"));
+      spawned.on("close", () => handleStreamEnd("close"));
+
+      rl = createInterface({ input: spawned.stdout, crlfDelay: Infinity });
+      rl.on("line", (line) => {
+        if (stopped || child !== spawned) return;
+        onLine(line, targetSerial);
+      });
+    } catch {
+      if (!stopped) scheduleAttach(offlineRetryMs);
+    } finally {
+      attaching = false;
+    }
+  };
+
+  const runWatchdog = async () => {
+    if (stopped || watchdogInFlight) return;
+    watchdogInFlight = true;
+    try {
+      const entries = await listAdbDevicesDetailed(adbBin, allowedDeviceSerial);
+      if (stopped) return;
+
+      if (!child) {
+        if (!attaching && !retryTimer && entries.length > 0) {
+          attach();
+        }
+        return;
+      }
+
+      const current = entries.find((item) => item.serial === activeSerial);
+      const preferred = String(serial || "").trim();
+      const betterSerial = !preferred ? pickMonitorSerial(entries, "") : "";
+      const shouldUpgradeToUsb = Boolean(
+        activeSerial &&
+        activeSerial.includes(":") &&
+        betterSerial &&
+        !betterSerial.includes(":")
+      );
+      const transportChanged = Boolean(
+        current &&
+        activeTransportId &&
+        current.transportId &&
+        current.transportId !== activeTransportId
+      );
+
+      if (!current || transportChanged || shouldUpgradeToUsb) {
+        const prevSerial = activeSerial;
+        const reason = !current
+          ? "device_lost"
+          : transportChanged
+            ? "transport_changed"
+            : "upgrade_usb";
+        detachChild();
+        try {
+          onDisconnect({ serial: prevSerial, reason });
+        } catch {}
+        if (entries.length > 0) {
+          attach();
+        } else {
+          scheduleAttach(offlineRetryMs);
+        }
       }
     } catch {
-      try { child.kill("SIGKILL"); } catch {}
+    } finally {
+      watchdogInFlight = false;
     }
-  }, 300);
-  killTimer.unref();
+  };
+
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    clearRetry();
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    detachChild();
+  };
+
+  attach();
+  if (Number.isFinite(watchdogIntervalMs) && watchdogIntervalMs > 0) {
+    watchdogTimer = setInterval(runWatchdog, Math.max(200, watchdogIntervalMs));
+    watchdogTimer.unref();
+  }
+
+  return { stop };
 }
 
 function startPhoneEmergencyStop({
   enabled = false,
   adbBin = "adb",
   serial = "",
+  allowedDeviceSerial = "",
   threshold = 3,
   windowMs = 2500,
   onTrigger = () => {},
   detectUserTouch = false,
   userTouchGraceMs = 900,
   isBlackScreenActive = () => false,
-  onUserOperate = () => {}
+  onUserOperate = () => {},
+  reconnectDelayMs = 800,
+  offlineRetryMs = 1200,
+  watchdogIntervalMs = 4000,
+  onAttach = () => {},
+  onDisconnect = () => {}
 } = {}) {
-  if (!enabled && !detectUserTouch) {
+  const isTouchDetectEnabled = typeof detectUserTouch === "function"
+    ? () => {
+        try { return Boolean(detectUserTouch()); } catch { return false; }
+      }
+    : () => Boolean(detectUserTouch);
+
+  if (!enabled && typeof detectUserTouch !== "function" && !detectUserTouch) {
     return { stop() {} };
   }
 
   let stopped = false;
   let triggered = false;
-  let child = null;
-  let rl = null;
   const startedAt = Date.now();
   const grace = Math.max(0, Number.isFinite(userTouchGraceMs) ? userTouchGraceMs : 900);
   const detectBurst = createBurstDetector({ threshold, windowMs });
+  let stream = null;
 
   const stop = () => {
     if (stopped) return;
     stopped = true;
-    if (rl) {
-      try { rl.close(); } catch {}
-      rl = null;
-    }
-    if (child) {
-      killChildQuietly(child);
-      child = null;
+    if (stream) {
+      try { stream.stop(); } catch {}
+      stream = null;
     }
   };
 
@@ -176,69 +439,59 @@ function startPhoneEmergencyStop({
     onUserOperate({ serial: targetSerial, kind, reason });
   };
 
-  resolveTargetSerial(adbBin, serial)
-    .then((targetSerial) => {
-      if (stopped || !targetSerial) return;
-      const args = ["-s", targetSerial, "shell", "getevent", "-l"];
-      const spawned = spawn(adbBin, args, {
-        stdio: ["ignore", "pipe", "ignore"],
-        detached: process.platform !== "win32"
-      });
-      child = spawned;
+  stream = createResilientGetEventStream({
+    adbBin,
+    serial,
+    allowedDeviceSerial,
+    reconnectDelayMs,
+    offlineRetryMs,
+    watchdogIntervalMs,
+    onAttach,
+    onDisconnect,
+    onLine: (line, targetSerial) => {
+      if (stopped || triggered) return;
 
-      spawned.on("error", () => {
-        if (child === spawned) child = null;
-      });
-      spawned.on("close", () => {
-        if (child === spawned) child = null;
-      });
-
-      rl = createInterface({ input: spawned.stdout, crlfDelay: Infinity });
-      rl.on("line", (line) => {
-        if (stopped || triggered) return;
-
-        // 1. 物理音量键连按急停（优先级最高）
-        if (enabled) {
-          const key = parseKeyDownEvent(line);
-          if (key) {
-            const burst = detectBurst(key);
-            if (burst) {
-              triggered = true;
-              stop();
-              onTrigger({
-                key: burst.key,
-                count: burst.count,
-                serial: targetSerial,
-                reason: `手机连按 ${burst.count} 次${burst.label}`
-              });
-            }
-            return;
+      // 1. 物理音量键连按急停（优先级最高）
+      if (enabled) {
+        const key = parseKeyDownEvent(line);
+        if (key) {
+          const burst = detectBurst(key);
+          if (burst) {
+            triggered = true;
+            stop();
+            onTrigger({
+              key: burst.key,
+              count: burst.count,
+              serial: targetSerial,
+              reason: `手机连按 ${burst.count} 次${burst.label}`
+            });
           }
+          return;
         }
+      }
 
-        // 2. 用户操作手机自动避让（单进程共享同一条 getevent -l，零额外开销）
-        if (detectUserTouch && Date.now() - startedAt >= grace) {
-          const touch = parseUserTouchEvent(line);
-          if (touch) {
-            if (!isBlackScreenActive()) {
-              fireUserOperate(targetSerial, "touch", "检测到你触摸了手机屏幕");
-            }
-            return;
+      // 2. 用户操作手机自动避让（单进程共享同一条 getevent -l，断线自动秒级重连，支持运行中实时开关）
+      if (isTouchDetectEnabled() && Date.now() - startedAt >= grace) {
+        const touch = parseUserTouchEvent(line);
+        if (touch) {
+          if (!isBlackScreenActive()) {
+            fireUserOperate(targetSerial, "touch", "检测到你触摸了手机屏幕");
           }
-          if (/\bEV_KEY\s+KEY_POWER\s+UP\b/.test(line) && isBlackScreenActive()) {
-            const t = setTimeout(async () => {
-              if (stopped || triggered) return;
-              const isOn = await getPhoneDisplayOn({ adbBin, serial: targetSerial }).catch(() => null);
-              if (!stopped && !triggered && isOn === true) {
-                fireUserOperate(targetSerial, "power_wake", "检测到你按下电源键点亮了屏幕");
-              }
-            }, 400);
-            t.unref();
-          }
+          return;
         }
-      });
-    })
-    .catch(() => {});
+        if (/\bEV_KEY\s+KEY_POWER\s+UP\b/.test(line) && isBlackScreenActive()) {
+          const t = setTimeout(async () => {
+            if (stopped || triggered) return;
+            const isOn = await getPhoneDisplayOn({ adbBin, serial: targetSerial }).catch(() => null);
+            if (!stopped && !triggered && isOn === true) {
+              fireUserOperate(targetSerial, "power_wake", "检测到你按下电源键点亮了屏幕");
+            }
+          }, 400);
+          t.unref();
+        }
+      }
+    }
+  });
 
   return { stop };
 }
@@ -274,7 +527,15 @@ function execAdb(adbBin, args, timeout = 5000) {
   });
 }
 
-async function reconnectPhoneAdb({ adbBin = "adb", knownEndpoints = [], extraAddress = "", forceDisconnectAll = false } = {}) {
+async function reconnectPhoneAdb({
+  adbBin = "adb",
+  knownEndpoints = [],
+  extraAddress = "",
+  forceDisconnectAll = false,
+  disableMdns = false,
+  allowedDeviceSerial = ""
+} = {}) {
+  const allowed = String(allowedDeviceSerial || "").trim();
   const candidates = [];
   const addCandidate = (addr) => {
     const normalized = String(addr || "").trim();
@@ -283,24 +544,41 @@ async function reconnectPhoneAdb({ adbBin = "adb", knownEndpoints = [], extraAdd
     if (!candidates.includes(withPort)) candidates.push(withPort);
   };
 
-  // 先清理处于 offline（或反向隧道失败需要强制重连）的无线 ADB 连接，避免 adb connect 卡死在 already connected
+  // 先清理处于 offline（或反向隧道失败需要强制重连）的无线 ADB 连接，避免 adb connect 卡死在 already connected；
+  // 若已绑定硬件序列号 (allowedDeviceSerial)，顺手踢掉混入的其他手机无线连接，避免串机。
   const initialRes = await execAdb(adbBin, ["devices"], 3000);
   if (initialRes.ok) {
     for (const rawLine of initialRes.stdout.split(/\r?\n/)) {
       const parts = rawLine.trim().split(/\s+/);
-      if (parts.length >= 2 && parts[0].includes(":") && (forceDisconnectAll || parts[1] !== "device")) {
-        await execAdb(adbBin, ["disconnect", parts[0]], 2000);
-        addCandidate(parts[0]);
+      if (parts.length < 2 || !parts[0].includes(":")) continue;
+      const addr = parts[0];
+      const status = parts[1];
+      if (allowed && status === "device") {
+        const hw = await getDeviceHardwareSerial(adbBin, addr);
+        if (hw && hw !== allowed) {
+          deviceHwSerialCache.delete(addr);
+          await execAdb(adbBin, ["disconnect", addr], 2000);
+          continue;
+        }
+      }
+      if (forceDisconnectAll || status !== "device") {
+        deviceHwSerialCache.delete(addr);
+        await execAdb(adbBin, ["disconnect", addr], 2000);
+        if (!allowed || (knownEndpoints || []).some((k) => String(k || "").trim() === addr || `${String(k || "").trim()}:5555` === addr)) {
+          addCandidate(addr);
+        }
       }
     }
   }
 
   if (extraAddress) addCandidate(extraAddress);
 
-  const mdns = await execAdb(adbBin, ["mdns", "services"], 3000);
-  if (mdns.ok) {
-    for (const item of parseMdnsEndpoints(mdns.stdout)) {
-      addCandidate(item.address);
+  if (!disableMdns) {
+    const mdns = await execAdb(adbBin, ["mdns", "services"], 3000);
+    if (mdns.ok) {
+      for (const item of parseMdnsEndpoints(mdns.stdout)) {
+        addCandidate(item.address);
+      }
     }
   }
 
@@ -312,21 +590,33 @@ async function reconnectPhoneAdb({ adbBin = "adb", knownEndpoints = [], extraAdd
   for (const addr of candidates) {
     const res = await execAdb(adbBin, ["connect", addr], 4000);
     const msg = `${res.stdout} ${res.stderr}`.trim();
-    const ok = res.ok && /connected to|already connected/i.test(msg);
+    let ok = res.ok && /connected to|already connected/i.test(msg);
+    if (ok && allowed) {
+      deviceHwSerialCache.delete(addr);
+      const hw = await getDeviceHardwareSerial(adbBin, addr);
+      if (hw && hw !== allowed) {
+        await execAdb(adbBin, ["disconnect", addr], 2000);
+        deviceHwSerialCache.delete(addr);
+        ok = false;
+        attempts.push({ address: addr, ok: false, message: `serial_mismatch:${hw}` });
+        continue;
+      }
+    }
     attempts.push({ address: addr, ok, message: msg || res.error });
   }
 
   const devRes = await execAdb(adbBin, ["devices"], 3000);
-  const devices = devRes.ok ? parseAdbDevices(devRes.stdout) : [];
+  const rawDevices = devRes.ok ? parseAdbDevices(devRes.stdout) : [];
+  const devices = await filterAllowedDevices(adbBin, rawDevices, allowed);
   return { devices, attempts };
 }
 
-async function getPhoneAdbStatus({ adbBin = "adb", preferredSerial = "" } = {}) {
+async function getPhoneAdbStatus({ adbBin = "adb", preferredSerial = "", allowedDeviceSerial = "" } = {}) {
   const devRes = await execAdb(adbBin, ["devices"], 3000);
   if (!devRes.ok) {
     return { devices: [], activeSerial: "", error: devRes.error || devRes.stderr.trim() };
   }
-  const devices = parseAdbDevices(devRes.stdout);
+  const devices = await filterAllowedDevices(adbBin, parseAdbDevices(devRes.stdout), allowedDeviceSerial);
   const activeSerial = pickAdbSerial(devices, preferredSerial);
   if (!activeSerial) {
     return { devices, activeSerial: "", error: "" };
@@ -348,9 +638,10 @@ async function startPhoneBlackScreen({
   adbBin = "adb",
   scrcpyBin = "scrcpy",
   preferredSerial = "",
+  allowedDeviceSerial = "",
   onExit = () => {}
 } = {}) {
-  const targetSerial = await resolveTargetSerial(adbBin, preferredSerial);
+  const targetSerial = await resolveTargetSerial(adbBin, preferredSerial, allowedDeviceSerial);
   if (!targetSerial) {
     return {
       ok: false,
@@ -455,67 +746,58 @@ async function getPhoneDisplayOn({ adbBin = "adb", serial = "", preferredSerial 
 function startPowerKeyMonitor({ adbBin = "adb", serial = "", onPowerWake = () => {} } = {}) {
   if (!serial) return { stop() {} };
   let stopped = false;
-  let child = null;
-  let rl = null;
   const startedAt = Date.now();
+  let stream = null;
 
   const stop = () => {
     if (stopped) return;
     stopped = true;
-    if (rl) {
-      try { rl.close(); } catch {}
-      rl = null;
-    }
-    if (child) {
-      killChildQuietly(child);
-      child = null;
+    if (stream) {
+      try { stream.stop(); } catch {}
+      stream = null;
     }
   };
 
-  try {
-    child = spawn(adbBin, ["-s", serial, "shell", "getevent", "-l"], {
-      stdio: ["ignore", "pipe", "ignore"],
-      detached: process.platform !== "win32"
-    });
-    child.on("error", () => { child = null; });
-    child.on("close", () => { child = null; });
-    rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
-    rl.on("line", (line) => {
+  stream = createResilientGetEventStream({
+    adbBin,
+    serial,
+    onLine: (line, targetSerial) => {
       if (stopped) return;
       if (Date.now() - startedAt < 2000) return;
       if (/\bEV_KEY\s+KEY_POWER\s+UP\b/.test(line)) {
         // 用户按下物理电源键后延迟检测屏幕是否已点亮
         const t = setTimeout(async () => {
           if (stopped) return;
-          const isOn = await getPhoneDisplayOn({ adbBin, serial }).catch(() => null);
+          const isOn = await getPhoneDisplayOn({ adbBin, serial: targetSerial }).catch(() => null);
           if (!stopped && isOn === true) {
             stop();
-            onPowerWake({ serial, reason: "power_key_wake" });
+            onPowerWake({ serial: targetSerial, reason: "power_key_wake" });
           }
         }, 450);
         t.unref();
       }
-    });
-  } catch {}
+    }
+  });
 
   return { stop };
 }
 
-async function getPhoneScreenLockState({ adbBin = "adb", serial = "", preferredSerial = "" } = {}) {
-  const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial));
+async function getPhoneScreenLockState({ adbBin = "adb", serial = "", preferredSerial = "", allowedDeviceSerial = "" } = {}) {
+  const probeCmd =
+    "dumpsys power 2>/dev/null | grep -m1 mWakefulness=; dumpsys display 2>/dev/null | grep -m1 -E 'mScreenState=|Display Power: state='; dumpsys window policy 2>/dev/null | grep -m1 -E 'showing=|mIsShowing='";
+  let targetSerial = serial || (await resolveMonitorDevice(adbBin, preferredSerial, allowedDeviceSerial))?.serial || "";
   if (!targetSerial) {
     return { ok: false, serial: "", awake: null, displayOn: null, keyguardShowing: null, locked: null };
   }
-  const res = await execAdb(
-    adbBin,
-    [
-      "-s",
-      targetSerial,
-      "shell",
-      "dumpsys power 2>/dev/null | grep -m1 mWakefulness=; dumpsys display 2>/dev/null | grep -m1 -E 'mScreenState=|Display Power: state='; dumpsys window policy 2>/dev/null | grep -m1 -E 'showing=|mIsShowing='"
-    ],
-    3000
-  );
+  let res = await execAdb(adbBin, ["-s", targetSerial, "shell", probeCmd], 3000);
+  if (!res.ok && serial) {
+    // 无线/USB 切换导致原 serial 失效时自动回退到当前在线设备
+    const fallback = (await resolveMonitorDevice(adbBin, preferredSerial, allowedDeviceSerial))?.serial || "";
+    if (fallback && fallback !== targetSerial) {
+      targetSerial = fallback;
+      res = await execAdb(adbBin, ["-s", targetSerial, "shell", probeCmd], 3000);
+    }
+  }
   if (!res.ok) {
     return { ok: false, serial: targetSerial, awake: null, displayOn: null, keyguardShowing: null, locked: null };
   }
@@ -528,7 +810,12 @@ function startPhoneUserActivityMonitor({
   serial = "",
   graceMs = 900,
   isBlackScreenActive = () => false,
-  onUserOperate = () => {}
+  onUserOperate = () => {},
+  reconnectDelayMs = 800,
+  offlineRetryMs = 1200,
+  watchdogIntervalMs = 4000,
+  onAttach = () => {},
+  onDisconnect = () => {}
 } = {}) {
   if (!enabled) {
     return { stop() {} };
@@ -536,21 +823,16 @@ function startPhoneUserActivityMonitor({
 
   let stopped = false;
   let triggered = false;
-  let child = null;
-  let rl = null;
   const startedAt = Date.now();
   const grace = Math.max(0, Number.isFinite(graceMs) ? graceMs : 900);
+  let stream = null;
 
   const stop = () => {
     if (stopped) return;
     stopped = true;
-    if (rl) {
-      try { rl.close(); } catch {}
-      rl = null;
-    }
-    if (child) {
-      killChildQuietly(child);
-      child = null;
+    if (stream) {
+      try { stream.stop(); } catch {}
+      stream = null;
     }
   };
 
@@ -561,49 +843,41 @@ function startPhoneUserActivityMonitor({
     onUserOperate({ serial: targetSerial, kind, reason });
   };
 
-  resolveTargetSerial(adbBin, serial)
-    .then((targetSerial) => {
-      if (stopped || !targetSerial) return;
-      const spawned = spawn(adbBin, ["-s", targetSerial, "shell", "getevent", "-l"], {
-        stdio: ["ignore", "pipe", "ignore"],
-        detached: process.platform !== "win32"
-      });
-      child = spawned;
-      spawned.on("error", () => {
-        if (child === spawned) child = null;
-      });
-      spawned.on("close", () => {
-        if (child === spawned) child = null;
-      });
+  stream = createResilientGetEventStream({
+    adbBin,
+    serial,
+    allowedDeviceSerial,
+    reconnectDelayMs,
+    offlineRetryMs,
+    watchdogIntervalMs,
+    onAttach,
+    onDisconnect,
+    onLine: (line, targetSerial) => {
+      if (stopped || triggered) return;
+      if (Date.now() - startedAt < grace) return;
 
-      rl = createInterface({ input: spawned.stdout, crlfDelay: Infinity });
-      rl.on("line", (line) => {
-        if (stopped || triggered) return;
-        if (Date.now() - startedAt < grace) return;
+      // 1. 物理触摸屏事件（仅真人手指触发，ADB/uiautomator/scrcpy 注入绝不会触发）
+      const touch = parseUserTouchEvent(line);
+      if (touch) {
+        if (!isBlackScreenActive()) {
+          fire(targetSerial, "touch", "检测到你触摸了手机屏幕");
+        }
+        return;
+      }
 
-        // 1. 物理触摸屏事件（仅真人手指触发，ADB/uiautomator/scrcpy 注入绝不会触发）
-        const touch = parseUserTouchEvent(line);
-        if (touch) {
-          if (!isBlackScreenActive()) {
-            fire(targetSerial, "touch", "检测到你触摸了手机屏幕");
+      // 2. 物理电源键抬起：若在黑屏模式下被用户按下点亮屏幕，也视为用户接管手机
+      if (/\bEV_KEY\s+KEY_POWER\s+UP\b/.test(line) && isBlackScreenActive()) {
+        const t = setTimeout(async () => {
+          if (stopped || triggered) return;
+          const isOn = await getPhoneDisplayOn({ adbBin, serial: targetSerial }).catch(() => null);
+          if (!stopped && !triggered && isOn === true) {
+            fire(targetSerial, "power_wake", "检测到你按下电源键点亮了屏幕");
           }
-          return;
-        }
-
-        // 2. 物理电源键抬起：若在黑屏模式下被用户按下点亮屏幕，也视为用户接管手机
-        if (/\bEV_KEY\s+KEY_POWER\s+UP\b/.test(line) && isBlackScreenActive()) {
-          const t = setTimeout(async () => {
-            if (stopped || triggered) return;
-            const isOn = await getPhoneDisplayOn({ adbBin, serial: targetSerial }).catch(() => null);
-            if (!stopped && !triggered && isOn === true) {
-              fire(targetSerial, "power_wake", "检测到你按下电源键点亮了屏幕");
-            }
-          }, 400);
-          t.unref();
-        }
-      });
-    })
-    .catch(() => {});
+        }, 400);
+        t.unref();
+      }
+    }
+  });
 
   return { stop };
 }
@@ -612,6 +886,7 @@ function startPhoneLockWaiter({
   adbBin = "adb",
   serial = "",
   preferredSerial = "",
+  allowedDeviceSerial = "",
   stableLockMs = 3000,
   pollIntervalMs = 700,
   probeLockState = null,
@@ -626,7 +901,7 @@ function startPhoneLockWaiter({
   const doProbe =
     typeof probeLockState === "function"
       ? probeLockState
-      : () => getPhoneScreenLockState({ adbBin, serial, preferredSerial });
+      : () => getPhoneScreenLockState({ adbBin, serial, preferredSerial, allowedDeviceSerial });
 
   const stop = () => {
     if (stopped) return;
@@ -680,8 +955,8 @@ function startPhoneLockWaiter({
   return { stop };
 }
 
-async function wakePhoneScreen({ adbBin = "adb", serial = "", preferredSerial = "" } = {}) {
-  const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial));
+async function wakePhoneScreen({ adbBin = "adb", serial = "", preferredSerial = "", allowedDeviceSerial = "" } = {}) {
+  const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial, allowedDeviceSerial));
   if (!targetSerial) return { ok: false, serial: "" };
   const res = await execAdb(adbBin, ["-s", targetSerial, "shell", "input", "keyevent", "KEYCODE_WAKEUP"], 3000);
   return { ok: res.ok, serial: targetSerial };
@@ -720,8 +995,8 @@ function pickPreferredUserIme(availableImes, { preferredIme = "", previousIme = 
   return nonAdb[0] || "";
 }
 
-async function capturePhoneIme({ adbBin = "adb", serial = "", preferredSerial = "" } = {}) {
-  const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial));
+async function capturePhoneIme({ adbBin = "adb", serial = "", preferredSerial = "", allowedDeviceSerial = "" } = {}) {
+  const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial, allowedDeviceSerial));
   if (!targetSerial) return { serial: "", ime: "" };
   const res = await execAdb(
     adbBin,
@@ -736,10 +1011,11 @@ async function restorePhoneIme({
   adbBin = "adb",
   serial = "",
   preferredSerial = "",
+  allowedDeviceSerial = "",
   preferredIme = "",
   previousIme = ""
 } = {}) {
-  const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial));
+  const targetSerial = serial || (await resolveTargetSerial(adbBin, preferredSerial, allowedDeviceSerial));
   if (!targetSerial) return { ok: false, changed: false, serial: "", ime: "" };
 
   const probe = await execAdb(
@@ -782,10 +1058,18 @@ async function restorePhoneIme({
 
 const usbTcpipCheckedAt = new Map();
 
-async function ensurePhoneReverseTunnel({ adbBin = "adb", preferredSerial = "", port = 4370, autoEnableTcpip = false } = {}) {
+async function ensurePhoneReverseTunnel({
+  adbBin = "adb",
+  preferredSerial = "",
+  allowedDeviceSerial = "",
+  port = 4370,
+  remotePort = 0,
+  autoEnableTcpip = false
+} = {}) {
   const devRes = await execAdb(adbBin, ["devices"], 3000);
   if (!devRes.ok) return { ok: false, serial: "", serials: [], error: devRes.error || "adb_failed" };
-  const devices = parseAdbDevices(devRes.stdout);
+  const rawDevices = parseAdbDevices(devRes.stdout);
+  const devices = await filterAllowedDevices(adbBin, rawDevices, allowedDeviceSerial);
   if (devices.length === 0) return { ok: false, serial: "", serials: [], error: "no_device" };
 
   // 若 USB 设备重启后 5555 无线端口被清空，自动开启 adb tcpip 5555（拔线后可直接 4G/Tailscale 无线连，无需 WLAN）
@@ -807,12 +1091,13 @@ async function ensurePhoneReverseTunnel({ adbBin = "adb", preferredSerial = "", 
     }
   }
 
-  // 给所有在线设备（USB + 无线）同时建立反向隧道，避免插上 USB 时只给失效无线设备建隧道
+  // 给所有本机绑定且在线的设备（USB + 无线）建立反向隧道；绝不越权改写其他手机的端口
   const p = Number(port) || 4370;
+  const rp = Number(remotePort) > 0 ? Number(remotePort) : p;
   const succeeded = [];
   let lastError = "";
   for (const serial of devices) {
-    const res = await execAdb(adbBin, ["-s", serial, "reverse", `tcp:${p}`, `tcp:${p}`], 3500);
+    const res = await execAdb(adbBin, ["-s", serial, "reverse", `tcp:${rp}`, `tcp:${p}`], 6000);
     if (res.ok) {
       succeeded.push(serial);
     } else {
@@ -826,6 +1111,7 @@ async function ensurePhoneReverseTunnel({ adbBin = "adb", preferredSerial = "", 
     serials: succeeded,
     enabledTcpipSerial,
     port: p,
+    remotePort: rp,
     error: succeeded.length > 0 ? "" : (lastError || "reverse_failed")
   };
 }
@@ -836,8 +1122,10 @@ module.exports = {
   parsePhoneScreenLockOutput,
   createBurstDetector,
   parseAdbDevices,
+  parseAdbDevicesDetailed,
   parseMdnsEndpoints,
   pickAdbSerial,
+  pickMonitorSerial,
   isAdbIme,
   pickPreferredUserIme,
   capturePhoneIme,
@@ -851,6 +1139,8 @@ module.exports = {
   startPhoneUserActivityMonitor,
   startPhoneLockWaiter,
   wakePhoneScreen,
+  getDeviceHardwareSerial,
+  filterAllowedDevices,
   ensurePhoneReverseTunnel,
   startPhoneEmergencyStop
 };

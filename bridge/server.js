@@ -10,6 +10,7 @@ const { trimHistoryForPrompt: boundedHistory, codexExecutionResult } = require("
 const { runGeminiPrompt, createGeminiWorkerPool, fetchGeminiQuota } = require("./gemini-runner");
 const { createConsoleHub } = require("./console-hub");
 const { createVoiceRuntime } = require("./voice-runtime");
+const { killProcessTree } = require("./process-tree");
 const {
   startPhoneEmergencyStop,
   startPhoneUserActivityMonitor,
@@ -88,6 +89,9 @@ const config = {
   phoneEstopEnabled: parseBool(process.env.PHONE_ESTOP_ENABLED),
   phoneEstopAdbBin: process.env.PHONE_ESTOP_ADB_BIN || "adb",
   phoneEstopSerial: process.env.PHONE_ESTOP_SERIAL || "",
+  phoneDeviceSerial: process.env.PHONE_DEVICE_SERIAL || "",
+  phoneAdbDisableMdns: parseBool(process.env.PHONE_ADB_DISABLE_MDNS),
+  phoneReverseRemotePort: Number(process.env.PHONE_REVERSE_REMOTE_PORT || 0),
   phoneEstopPressCount: Number(process.env.PHONE_ESTOP_PRESS_COUNT || 3),
   phoneEstopWindowMs: Number(process.env.PHONE_ESTOP_WINDOW_MS || 2500),
   phoneScrcpyBin: process.env.PHONE_SCRCPY_BIN || "scrcpy",
@@ -100,7 +104,21 @@ const config = {
 
 const BLACKSCREEN_PREF_FILE = path.join(DATA_DIR, "phone-blackscreen.json");
 const AUTOYIELD_PREF_FILE = path.join(DATA_DIR, "phone-autoyield.json");
+const PHONE_CONTROL_STATE_FILE = path.join(DATA_DIR, "phone-control-state.json");
 const DEFAULT_AUTOYIELD_RESUME_DELAY_MS = 3000;
+
+function writePhoneControlState({ blocked = false, reason = "" } = {}) {
+  try {
+    fsSync.mkdirSync(DATA_DIR, { recursive: true });
+    const payload = {
+      blocked: Boolean(blocked),
+      reason: String(reason || ""),
+      blockedAt: blocked ? Date.now() : 0,
+      updatedAt: new Date().toISOString()
+    };
+    fsSync.writeFileSync(PHONE_CONTROL_STATE_FILE, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
+  } catch {}
+}
 let tokenCache = { token: "", expiresAt: 0 };
 let botInfoCache = { value: null, expiresAt: 0 };
 const seenMessageIds = new Set();
@@ -178,41 +196,56 @@ function startPhoneReverseTunnelLoop() {
   if (!PORT || PORT <= 0) return;
   let inFlight = false;
   let lastAutoReconnectAt = 0;
+  let consecutiveReverseFailures = 0;
   const syncReverse = async () => {
     if (inFlight) return;
     inFlight = true;
     try {
+      const remotePort = config.phoneReverseRemotePort > 0 ? config.phoneReverseRemotePort : PORT;
       let res = await ensurePhoneReverseTunnel({
         adbBin: config.phoneEstopAdbBin,
         preferredSerial: config.phoneEstopSerial,
+        allowedDeviceSerial: config.phoneDeviceSerial,
         port: PORT,
+        remotePort,
         autoEnableTcpip: !activeTask
       });
       if (res.enabledTcpipSerial) {
         console.log(`Auto-enabled wireless ADB tcpip:5555 on USB device (${res.enabledTcpipSerial})`);
       }
-      if (!res.ok && Date.now() - lastAutoReconnectAt >= 10000) {
-        lastAutoReconnectAt = Date.now();
-        const reconn = await reconnectPhoneAdb({
-          adbBin: config.phoneEstopAdbBin,
-          knownEndpoints: config.phoneAdbEndpoints,
-          forceDisconnectAll: res.error !== "no_device"
-        });
-        if (reconn.devices.length > 0) {
-          res = await ensurePhoneReverseTunnel({
+      if (!res.ok) {
+        consecutiveReverseFailures += 1;
+        const isNoDevice = res.error === "no_device";
+        const forceThreshold = activeTask ? 3 : 2;
+        const shouldReconnect = isNoDevice || consecutiveReverseFailures >= forceThreshold;
+        if (shouldReconnect && Date.now() - lastAutoReconnectAt >= 10000) {
+          lastAutoReconnectAt = Date.now();
+          const reconn = await reconnectPhoneAdb({
             adbBin: config.phoneEstopAdbBin,
-            preferredSerial: config.phoneEstopSerial,
-            port: PORT
+            knownEndpoints: config.phoneAdbEndpoints,
+            forceDisconnectAll: !isNoDevice,
+            disableMdns: config.phoneAdbDisableMdns,
+            allowedDeviceSerial: config.phoneDeviceSerial
           });
+          if (reconn.devices.length > 0) {
+            res = await ensurePhoneReverseTunnel({
+              adbBin: config.phoneEstopAdbBin,
+              preferredSerial: config.phoneEstopSerial,
+              allowedDeviceSerial: config.phoneDeviceSerial,
+              port: PORT,
+              remotePort
+            });
+          }
         }
       }
       if (!res.ok) {
         lastReverseSerial = "";
       } else {
+        consecutiveReverseFailures = 0;
         const key = (res.serials && res.serials.length ? res.serials.join(",") : res.serial);
         if (key !== lastReverseSerial) {
           lastReverseSerial = key;
-          console.log(`Phone ADB reverse tunnel ready: phone 127.0.0.1:${PORT} -> Mac 127.0.0.1:${PORT} (${key})`);
+          console.log(`Phone ADB reverse tunnel ready: phone 127.0.0.1:${remotePort} -> Mac 127.0.0.1:${PORT} (${key})`);
         }
       }
     } catch {
@@ -402,6 +435,11 @@ async function route(req, res) {
     sendJson(res, 200, {
       ok: true,
       time: new Date().toISOString(),
+      bridge: {
+        host: os.hostname(),
+        wakeWord: voiceRuntime.wakeWord,
+        deviceSerial: config.phoneDeviceSerial || ""
+      },
       eventMode: config.eventMode,
       websocket: wsStatus,
       codexWorkdir: config.codexWorkdir,
@@ -703,6 +741,8 @@ function triggerAutoYieldPause(task, info = {}) {
   }
 
   const reason = info.reason || "检测到你在操作手机";
+  console.log(`[AutoYield] triggered (${info.kind || "touch"}) on ${info.serial || "unknown"}: ${reason}`);
+  writePhoneControlState({ blocked: true, reason });
   task.interruptedBy = "user_yield";
   task.stopMode = "pause";
   task.controller.abort(reason);
@@ -716,6 +756,7 @@ function triggerAutoYieldPause(task, info = {}) {
     adbBin: config.phoneEstopAdbBin,
     serial,
     preferredSerial: config.phoneEstopSerial,
+    allowedDeviceSerial: config.phoneDeviceSerial,
     stableLockMs: resumeDelayMs,
     pollIntervalMs: 700,
     onLockedStable: () => {
@@ -790,6 +831,7 @@ async function ensurePhoneBlackScreen() {
     adbBin: config.phoneEstopAdbBin,
     scrcpyBin: config.phoneScrcpyBin,
     preferredSerial: config.phoneEstopSerial,
+    allowedDeviceSerial: config.phoneDeviceSerial,
     onExit: () => {
       if (blackScreenState.handle === started) {
         if (blackScreenState.powerMonitor) {
@@ -881,7 +923,8 @@ async function handleInstantPhoneScreenCommand(event, command) {
     const wake = await wakePhoneScreen({
       adbBin: config.phoneEstopAdbBin,
       serial,
-      preferredSerial: config.phoneEstopSerial
+      preferredSerial: config.phoneEstopSerial,
+      allowedDeviceSerial: config.phoneDeviceSerial
     });
     if (stopped || wake.ok) {
       await replyText(event.messageId, "已退出黑屏防误触模式并尝试唤醒屏幕（如仍黑屏，轻按一下手机电源键即可）。");
@@ -968,6 +1011,7 @@ async function handleInterruptCommand(event, command) {
       : command.mode === "pause"
         ? "用户暂停当前操作"
         : "用户主动停止当前操作";
+    writePhoneControlState({ blocked: true, reason });
     activeTask.controller.abort(reason);
 
     if (command.nextText) {
@@ -1079,7 +1123,8 @@ async function handleMessageEvent(event) {
     }
     const savedImePromise = capturePhoneIme({
       adbBin: config.phoneEstopAdbBin,
-      preferredSerial: config.phoneEstopSerial
+      preferredSerial: config.phoneEstopSerial,
+      allowedDeviceSerial: config.phoneDeviceSerial
     }).catch(() => ({ serial: "", ime: "" }));
 
     const controller = new AbortController();
@@ -1101,22 +1146,33 @@ async function handleMessageEvent(event) {
       interruptedBy: "",
       stopMode: ""
     };
+    writePhoneControlState({ blocked: false });
     activeTask = task;
     consoleHub.notifyExternalStateChange();
     const estop = startPhoneEmergencyStop({
       enabled: config.phoneEstopEnabled,
       adbBin: config.phoneEstopAdbBin,
       serial: config.phoneEstopSerial,
+      allowedDeviceSerial: config.phoneDeviceSerial,
       threshold: config.phoneEstopPressCount,
       windowMs: config.phoneEstopWindowMs,
+      onAttach: (info) => {
+        if (info.attempt > 1) {
+          console.log(`[PhoneEstop] re-attached getevent on ${info.serial} (attempt=${info.attempt})`);
+        }
+      },
+      onDisconnect: (info) => {
+        console.log(`[PhoneEstop] getevent disconnected on ${info.serial || "unknown"} (${info.reason}), retrying...`);
+      },
       onTrigger: (info) => {
         if (activeTask !== task || controller.signal.aborted) return;
         cancelAutoYield();
+        writePhoneControlState({ blocked: true, reason: info.reason || "手机物理急停" });
         task.interruptedBy = "phone";
         task.stopMode = "pause";
         controller.abort(info.reason || "手机物理急停");
       },
-      detectUserTouch: readAutoYieldPref().enabled,
+      detectUserTouch: () => readAutoYieldPref().enabled,
       userTouchGraceMs: 900,
       isBlackScreenActive: () => Boolean(blackScreenState.active && blackScreenState.handle),
       onUserOperate: (info) => {
@@ -1130,11 +1186,17 @@ async function handleMessageEvent(event) {
     } finally {
       estop.stop();
       if (activeTask === task) activeTask = null;
+      if (controller.signal.aborted) {
+        await new Promise((r) => setTimeout(r, 220));
+      } else {
+        writePhoneControlState({ blocked: false });
+      }
       const savedIme = await savedImePromise;
       await restorePhoneIme({
         adbBin: config.phoneEstopAdbBin,
         serial: savedIme.serial,
         preferredSerial: config.phoneEstopSerial,
+        allowedDeviceSerial: config.phoneDeviceSerial,
         preferredIme: config.phoneDefaultIme,
         previousIme: savedIme.ime
       }).catch(() => {});
@@ -1261,7 +1323,8 @@ async function handleBridgeCommand(event, command) {
   if (command.type === "phone_status") {
     const status = await getPhoneAdbStatus({
       adbBin: config.phoneEstopAdbBin,
-      preferredSerial: config.phoneEstopSerial
+      preferredSerial: config.phoneEstopSerial,
+      allowedDeviceSerial: config.phoneDeviceSerial
     });
     if (status.error && !status.devices.length) {
       await replyText(event.messageId, `手机状态检测失败：${status.error}`);
@@ -1291,7 +1354,9 @@ async function handleBridgeCommand(event, command) {
     const result = await reconnectPhoneAdb({
       adbBin: config.phoneEstopAdbBin,
       knownEndpoints: config.phoneAdbEndpoints,
-      extraAddress: command.address
+      extraAddress: command.address,
+      disableMdns: config.phoneAdbDisableMdns,
+      allowedDeviceSerial: config.phoneDeviceSerial
     });
     const lines = [];
     if (result.devices.length) {
@@ -1979,7 +2044,7 @@ function buildAgentPrompt(event, options) {
 
   const lines = isConsole
     ? [
-        "你正在通过手机悬浮控制窗收到用户请求。直接、快速完成任务并用中文精简回复（关键结论、名称、价格、状态请用 **粗体** 标出）。",
+        "你正在通过手机悬浮控制窗收到用户请求。直接、快速完成任务并用中文精简回复：最重点的关键结论、核心数字/价格、待确认事项或风险必须用 ==红色重点== 标出（控制窗会渲染为红色醒目字体），其余次要重点可用 **粗体** 标出；只讲重点结果，忽略冗余过程性描述。",
         `高速手机操控规范（必须遵守以提速）：优先使用内置脚本 python3 "${FAST_PHONE_HELPER}"（自动选最快 USB 设备，输入中文后自动切回微信输入法/原输入法）：`,
         `- 单次批量执行：用 do 把连续动作合并在一次命令里完成，例如：python3 "${FAST_PHONE_HELPER}" do "tap 480 2160" "sleep 0.3" "type 好的" "tap 960 2160" "sleep 0.6" "ui"（支持 tap/swipe/key/sleep/open/type/find-tap/ui/shot），严禁每点一下就单独跑一轮思考。`,
         `- 快速看屏：优先用 ui 查看坐标和文字；仅在必须看图片/商品/非文字界面时用 shot /tmp/s.jpg（已自动压缩 540px 小图，禁止直接用全尺寸 screencap -p PNG 拖慢速度）。`,
@@ -2449,26 +2514,9 @@ function readBody(req) {
   });
 }
 
-function killChildProcessGroup(child, forceAfterMs = 300) {
+function killChildProcessGroup(child, forceAfterMs = 200) {
   if (!child || child.exitCode !== null || child.signalCode !== null) return null;
-  const send = (sig) => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    if (child.pid && process.platform !== "win32") {
-      try {
-        process.kill(-child.pid, sig);
-        return;
-      } catch {}
-    }
-    try { child.kill(sig); } catch {}
-  };
-  send("SIGTERM");
-  if (forceAfterMs > 0) {
-    const forceTimer = setTimeout(() => send("SIGKILL"), forceAfterMs);
-    forceTimer.unref();
-    return forceTimer;
-  }
-  send("SIGKILL");
-  return null;
+  return killProcessTree(child, forceAfterMs);
 }
 
 function spawnWithInput(command, args, input, options) {
@@ -2511,7 +2559,7 @@ function spawnWithInput(command, args, input, options) {
       if (aborted) return;
       aborted = true;
       abortReason = String(signal?.reason || "用户主动停止");
-      forceKillTimer = killChildProcessGroup(child, 300);
+      forceKillTimer = killChildProcessGroup(child, 150);
     };
     if (signal) {
       signal.addEventListener("abort", onAbort, { once: true });
@@ -2519,7 +2567,7 @@ function spawnWithInput(command, args, input, options) {
 
     const cleanup = () => {
       if (timer) clearTimeout(timer);
-      if (forceKillTimer) clearTimeout(forceKillTimer);
+      if (forceKillTimer && !aborted && !timedOut) clearTimeout(forceKillTimer);
       if (signal) signal.removeEventListener("abort", onAbort);
     };
 
@@ -2696,6 +2744,11 @@ const consoleHub = createConsoleHub({
   maxOutputChars: config.maxOutputChars,
   storedMessages: config.storedMessages,
   voiceRuntime,
+  bridgeIdentity: {
+    host: os.hostname(),
+    wakeWord: voiceRuntime.wakeWord,
+    deviceSerial: config.phoneDeviceSerial || ""
+  },
   onSessionReset: (sessionId) => {
     geminiPool.resetSession(`console:${sessionId}`);
   },
@@ -2705,7 +2758,8 @@ const consoleHub = createConsoleHub({
     }
     const savedImePromise = capturePhoneIme({
       adbBin: config.phoneEstopAdbBin,
-      preferredSerial: config.phoneEstopSerial
+      preferredSerial: config.phoneEstopSerial,
+      allowedDeviceSerial: config.phoneDeviceSerial
     }).catch(() => ({ serial: "", ime: "" }));
     const event = {
       channel: "console",
@@ -2735,22 +2789,33 @@ const consoleHub = createConsoleHub({
       interruptedBy: "",
       stopMode: ""
     };
+    writePhoneControlState({ blocked: false });
     activeTask = task;
     consoleHub.notifyExternalStateChange();
     const estop = startPhoneEmergencyStop({
       enabled: config.phoneEstopEnabled,
       adbBin: config.phoneEstopAdbBin,
       serial: config.phoneEstopSerial,
+      allowedDeviceSerial: config.phoneDeviceSerial,
       threshold: config.phoneEstopPressCount,
       windowMs: config.phoneEstopWindowMs,
+      onAttach: (info) => {
+        if (info.attempt > 1) {
+          console.log(`[PhoneEstop] re-attached getevent on ${info.serial} (attempt=${info.attempt})`);
+        }
+      },
+      onDisconnect: (info) => {
+        console.log(`[PhoneEstop] getevent disconnected on ${info.serial || "unknown"} (${info.reason}), retrying...`);
+      },
       onTrigger: (info) => {
         if (activeTask !== task || controller.signal.aborted) return;
         cancelAutoYield();
+        writePhoneControlState({ blocked: true, reason: info.reason || "手机物理急停" });
         task.interruptedBy = "phone";
         task.stopMode = "pause";
         controller.abort(info.reason || "手机物理急停");
       },
-      detectUserTouch: readAutoYieldPref().enabled,
+      detectUserTouch: () => readAutoYieldPref().enabled,
       userTouchGraceMs: 900,
       isBlackScreenActive: () => Boolean(blackScreenState.active && blackScreenState.handle),
       onUserOperate: (info) => {
@@ -2772,11 +2837,17 @@ const consoleHub = createConsoleHub({
     } finally {
       estop.stop();
       if (activeTask === task) activeTask = null;
+      if (controller.signal.aborted) {
+        await new Promise((r) => setTimeout(r, 220));
+      } else {
+        writePhoneControlState({ blocked: false });
+      }
       const savedIme = await savedImePromise;
       await restorePhoneIme({
         adbBin: config.phoneEstopAdbBin,
         serial: savedIme.serial,
         preferredSerial: config.phoneEstopSerial,
+        allowedDeviceSerial: config.phoneDeviceSerial,
         preferredIme: config.phoneDefaultIme,
         previousIme: savedIme.ime
       }).catch(() => {});
@@ -2788,6 +2859,7 @@ const consoleHub = createConsoleHub({
       return { aborted: false, displayName: "" };
     }
     const displayName = activeTask.displayName;
+    writePhoneControlState({ blocked: true, reason });
     activeTask.interruptedBy = source;
     activeTask.stopMode = mode;
     activeTask.controller.abort(reason);
@@ -2801,7 +2873,8 @@ const consoleHub = createConsoleHub({
     const wake = await wakePhoneScreen({
       adbBin: config.phoneEstopAdbBin,
       serial,
-      preferredSerial: config.phoneEstopSerial
+      preferredSerial: config.phoneEstopSerial,
+      allowedDeviceSerial: config.phoneDeviceSerial
     });
     return { ok: Boolean(stopped || wake.ok), stopped, wake };
   },
@@ -2811,7 +2884,8 @@ const consoleHub = createConsoleHub({
   cancelAutoYield,
   getPhoneStatus: () => getPhoneAdbStatus({
     adbBin: config.phoneEstopAdbBin,
-    preferredSerial: config.phoneEstopSerial
+    preferredSerial: config.phoneEstopSerial,
+    allowedDeviceSerial: config.phoneDeviceSerial
   }),
   getGeminiQuota: () => fetchGeminiQuota({
     bin: config.geminiBin,
@@ -2819,15 +2893,20 @@ const consoleHub = createConsoleHub({
     httpsProxy: config.geminiHttpsProxy
   }),
   reconnectPhone: async (address) => {
+    const remotePort = config.phoneReverseRemotePort > 0 ? config.phoneReverseRemotePort : PORT;
     const res = await reconnectPhoneAdb({
       adbBin: config.phoneEstopAdbBin,
       knownEndpoints: config.phoneAdbEndpoints,
-      extraAddress: address
+      extraAddress: address,
+      disableMdns: config.phoneAdbDisableMdns,
+      allowedDeviceSerial: config.phoneDeviceSerial
     });
     await ensurePhoneReverseTunnel({
       adbBin: config.phoneEstopAdbBin,
       preferredSerial: config.phoneEstopSerial,
-      port: PORT
+      allowedDeviceSerial: config.phoneDeviceSerial,
+      port: PORT,
+      remotePort
     }).catch(() => {});
     return res;
   },

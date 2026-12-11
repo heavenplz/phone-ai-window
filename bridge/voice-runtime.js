@@ -11,22 +11,40 @@ const readline = require("readline");
 function cleanSpeechFragment(text) {
   let s = String(text || "");
   s = s.replace(/```[\s\S]*?```/g, "");
-  s = s.replace(/\[([^\]]+)\]\((?:https?|file):\/\/[^)]+\)/g, "$1");
+  // Markdown 链接：代码/本地文件路径直接省略，普通文字链接保留标题
+  s = s.replace(/\[([^\]]+)\]\((?:https?|file):\/\/[^)]+\)/g, (_, label) => {
+    const cleanLabel = String(label || "").trim();
+    if (/\.(?:js|ts|py|java|html|css|json|md|sh|log|xml|apk|txt|csv)$/i.test(cleanLabel)) {
+      return "";
+    }
+    return cleanLabel;
+  });
   s = s.replace(/(?:https?|file):\/\/\S+/g, "");
   s = s.replace(/\/(?:Users|data|tmp|var|opt|etc)\/[^\s，。！？,)]+/g, "");
-  // 去掉括号里的文件名、版本号、大小、IP、长解释等口播噪音
-  s = s.replace(/[（(][^（）()]{6,}[）)]/g, (m) => {
-    if (/(?:\.mkv|\.mp4|\.apk|v\d+\.\d+|MB|GB|127\.|100\.|BluRay|x265|1080p|¥|起送|配送|月售|户号|定位|来自|当前|注：)/i.test(m) || m.length >= 16) {
+  // 去掉红字标记，保留内部重点文字
+  s = s.replace(/==([^\s=](?:[^=\n]*[^\s=])?)==/g, "$1");
+  s = s.replace(/<\/?red>/gi, "");
+  // 价格符号转口语（¥1,582 -> 1582元，¥198 -> 198元）
+  s = s.replace(/[¥￥]\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?)/g, (_, num) => `${num.replace(/,/g, "")}元`);
+  // 去掉括号里的文件名、版本号、大小、IP、输入法恢复等纯过程/技术噪音
+  s = s.replace(/[（(][^（）()]{4,}[）)]/g, (m) => {
+    if (/(?:\.mkv|\.mp4|\.apk|\.js|\.java|\.html|v\d+\.\d+|MB|GB|127\.|100\.|BluRay|x265|1080p|输入法|红点已消|实屏核验|未改动|已核验恢复|当前停在|户号|定位|注：)/i.test(m) || m.length >= 24) {
       return "";
     }
     return m;
   });
   s = s.replace(/^\s*(?:[-*•]|\d+[.、])\s*/g, "");
   s = s.replace(/[|`*_#>~]+/g, "");
+  // 去掉行内过程性附注
+  s = s.replace(/[，,、；;]?\s*(?:已恢复默认|仍保持默认|未改动默认)\s*[\u4e00-\u9fffA-Za-z0-9]*输入法/g, "");
+  s = s.replace(/[，,、；;]?\s*(?:并)?(?:实屏|逐条)?核验(?:发出)?成功/g, "");
+  s = s.replace(/[｜|]/g, "，");
+  s = s.replace(/\s*[—–]\s*/g, "，");
   s = s.replace(/\b\d{8,}\b/g, "");
   s = s.replace(/[^\u4e00-\u9fffA-Za-z0-9《》「」【】，。！？、：；,.!?:;%\-+ ]+/g, " ");
   s = s.replace(/\s+/g, " ");
   s = s.replace(/([\u4e00-\u9fff])\s+([\u4e00-\u9fff])/g, "$1$2");
+  s = s.replace(/[，,、；;]{2,}/g, "，");
   s = s.replace(/[。，、：；\s]*([。！？])[。，、：；\s]*/g, "$1");
   s = s.replace(/^[。，、：；\s]+/, "").trim();
   return s;
@@ -35,37 +53,91 @@ function cleanSpeechFragment(text) {
 function isIntermediateProgressLine(line) {
   const t = String(line || "").trim();
   if (!t) return true;
-  if (/(?:请稍候|稍候片刻|稍等片刻|稍后自动继续|马上查看|马上为您打开)/.test(t)) return true;
-  if (/^(?:正在打开|正在检查|正在等待|正在巡检|正在复核|正在下载|已点击\s*继续下载|手机已重新解锁[，,]正在)/.test(t)) return true;
+  if (/^[-_*=]{3,}$/.test(t)) return true;
+  const plain = t
+    .replace(/==([^\s=](?:[^=\n]*[^\s=])?)==/g, "$1")
+    .replace(/<\/?red>/gi, "")
+    .replace(/[`*_#>~]+/g, "")
+    .trim();
+  if (!plain) return true;
+  if (/(?:请稍候|稍候片刻|稍等片刻|稍后自动继续|马上查看|马上为您打开|马上汇报|马上完成|马上结束|马上处理|很快就好|正在为您推进|稍候马上|随后立刻|几秒钟内完成)/.test(plain)) {
+    return true;
+  }
+  if (/^(?:正在|准备|即将|马上|接下来正在|现在正在|已点击\s*继续下载|手机已重新解锁[，,]正在|已切换到.*正在|已切换回.*正在|已定位到.*正在|已扫完.*正在|已进入.*正在|已看清.*正在|已修复.*正在|已启动.*正在)/.test(plain)) {
+    return true;
+  }
+  if (/^(?:修改文件|相关文件|改动文件|本地文件|电脑端文件|交付位置|预约脚本|执行脚本|手机当前页面|日志位置|验证与生效)[：:]/.test(plain)) {
+    return true;
+  }
+  if (/^(?:已恢复默认|本次未切换输入法|当前画面已停留在)/.test(plain)) {
+    return true;
+  }
   return false;
 }
 
 function isFillerClosingLine(line) {
-  const t = String(line || "").trim();
-  return /^(?:如需|如果您需要|有需要|若需).*(?:告诉我|联系我|即可)[。！]?$/.test(t);
+  const t = String(line || "").replace(/[`*_#>~]+/g, "").trim();
+  return /^(?:如需|如果您需要|有需要|若需|看中哪几套|晚安).*(?:告诉我|联系我|即可|结果)[。！!]?$/.test(t);
 }
 
-function formatForSpeech(rawText, { maxChars = 78 } = {}) {
+function trimToBoundary(text, maxChars, expectFollowUp = false) {
+  let s = String(text || "").trim();
+  if (s.length > maxChars) {
+    const slice = s.slice(0, maxChars);
+    const lastEnd = Math.max(
+      slice.lastIndexOf("。"),
+      slice.lastIndexOf("！"),
+      slice.lastIndexOf("？"),
+      slice.lastIndexOf("；"),
+      slice.lastIndexOf("，")
+    );
+    s = lastEnd >= Math.floor(maxChars * 0.45) ? slice.slice(0, lastEnd) : slice;
+  }
+  s = s.replace(/[，,、：:；;]+$/, "").trim();
+  if (s && !/[。！？?]$/.test(s)) {
+    s += expectFollowUp ? "？" : "。";
+  }
+  return s;
+}
+
+function formatForSpeech(rawText, { maxChars = 420 } = {}) {
   const raw = String(rawText || "").replace(/```[\s\S]*?```/g, "\n");
   const rawLines = raw
     .split(/\r?\n+/)
     .map((l) => l.trim())
-    .filter((l) => l && !/^\|[-:| ]+\|$/.test(l));
+    .filter((l) => l && !/^\|[-:| ]+\|$/.test(l) && !/^[-_*=]{3,}$/.test(l));
 
-  // 1. 过滤掉多轮工具调用残留的中间进度播报与客套尾句
+  // 1. 严格过滤中间过程播报、文件路径附注与客套尾句
   const meaningful = rawLines.filter((l) => !isIntermediateProgressLine(l) && !isFillerClosingLine(l));
   const lines = meaningful.length > 0 ? meaningful : rawLines;
 
   let lead = "";
   let blocker = "";
   let actionPrompt = "";
+  const items = [];
+  let currentHeading = "";
+  let sectionIdx = 0;
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    const isHeading = /^#{1,4}\s+/.test(line);
     const isBullet = /^\s*(?:[-*•]|\d+[.、])\s+/.test(line);
+    const hasRed = /==[^\s=][^=\n]*==|<red>[^<\n]+<\/red>/i.test(line);
+    const hasBold = /\*\*[^*\n]+\*\*/.test(line);
     const cleaned = cleanSpeechFragment(line);
-    if (!cleaned || cleaned.length < 3) continue;
+    if (!cleaned || cleaned.length < 2) continue;
 
-    // 捕获关键阻塞原因（例如「阻塞原因：打开网上国网 App 后弹出检测到 wifi 代理并闪退」）
+    if (isHeading) {
+      sectionIdx += 1;
+      currentHeading = cleaned.replace(/^[一二三四五六七八九十\d]+[、.．]\s*/, "").replace(/[：:]+$/, "").trim();
+      // 若标题本身就是独立结论句且后面没有列表，也记录为候选
+      if (!lead && lines.length <= 4 && currentHeading.length >= 4) {
+        lead = currentHeading;
+      }
+      continue;
+    }
+
+    // 捕获关键阻塞/失败原因
     if (!blocker && /^(?:阻塞原因|失败原因|报错原因|原因)[：:]/.test(cleaned)) {
       const body = cleaned.replace(/^(?:阻塞原因|失败原因|报错原因|原因)[：:]\s*/, "");
       const firstSent = body.split(/[。！？]/)[0].trim();
@@ -76,103 +148,213 @@ function formatForSpeech(rawText, { maxChars = 78 } = {}) {
     }
 
     // 捕获末尾需要用户拍板/回答的问题句
-    if (/(?:请确认|请告诉我|是否|要不要|二选一|哪家|请问|？|\?)/.test(cleaned) && !isBullet) {
+    if (/(?:请确认|请告诉我|是否|要不要|二选一|哪家|请问|怎么回|怎么处理|？|\?)/.test(cleaned) && !isBullet) {
       actionPrompt = cleaned;
       continue;
     }
 
-    // 捕获主结论行（优先非列表项，且跳过纯“情况如下：”过渡句）
-    if (!lead && !isBullet && !/(?:以下情况|如下)[：:]?$/.test(cleaned)) {
-      lead = cleaned;
+    const isIntroStub = /(?:以下情况|如下|汇总如下|详情如下|状态如下)[：:]?$/.test(cleaned);
+    if (!lead && !isBullet && !isIntroStub) {
+      lead = cleaned
+        .replace(/[，,]?\s*目前已为您核查到以下情况[：:]?/, "")
+        .replace(/[，,]?\s*但启动时遇到了拦截[：:]?/, "，但启动被拦截")
+        .replace(/[：:]+$/, "")
+        .trim();
+      continue;
     }
+    if (isIntroStub) continue;
+
+    const isLowPriority =
+      !hasRed &&
+      (/^(?:其余分身|其余\s*\d+\s*个|未重复发布|注：|顺带提醒)/.test(cleaned) ||
+        /(?:无新增|未登录|0\s*条未读|0\s*未读|无新待回复)$/.test(cleaned));
+
+    items.push({
+      idx: i,
+      sectionIdx,
+      heading: currentHeading,
+      text: cleaned.replace(/[：:]+$/, "").trim(),
+      hasRed,
+      hasBold,
+      isBullet,
+      isLowPriority
+    });
   }
 
-  // 若开头是“以下情况：”导致没抓到非列表 lead，取第一条干净列表项作为要点
-  if (!lead) {
-    for (const line of lines) {
-      const cleaned = cleanSpeechFragment(line);
-      if (cleaned && cleaned.length >= 4 && !/(?:以下情况|如下)[：:]?$/.test(cleaned)) {
-        lead = cleaned;
-        break;
-      }
-    }
+  // 若未抓到 lead 且存在正文项，取第一条提升为 lead（仅当没有多条结构化项时）
+  if (!lead && items.length > 0 && !items[0].heading) {
+    lead = items.shift().text;
   }
 
-  // 精简主结论里的尾部冗余
-  lead = lead
-    .replace(/[，,]?\s*已恢复默认\s*[\u4e00-\u9fffA-Za-z0-9]*输入法/, "")
-    .replace(/[，,]?\s*目前已为您核查到以下情况[：:]?/, "")
-    .replace(/[，,]?\s*但启动时遇到了拦截[：:]?/, "，但启动被拦截")
-    .replace(/[：:]+$/, "")
-    .trim();
-
-  // 精简 actionPrompt 到核心问句（只取含问号或确认词的 1 个短句）
+  // 精简 actionPrompt 到核心问句
   if (actionPrompt) {
     const qParts = actionPrompt
       .split(/(?<=[。！？?])/)
       .map((x) => x.trim())
       .filter(Boolean);
-    const qHit = qParts.find((x) => /[？?]|请确认|请告诉我|是否|要不要/.test(x)) || qParts[0] || "";
+    const qHit = qParts.find((x) => /[？?]|请确认|请告诉我|是否|要不要|怎么回|怎么处理/.test(x)) || qParts[0] || "";
     actionPrompt = qHit
       .replace(/^[，,、\s]+/, "")
-      .replace(/[，,]?\s*(?:我马上帮您|您确认后我立刻).*$/, "")
+      .replace(/[，,]?\s*(?:我马上帮您|您确认后我立刻|我立刻帮您).*$/, "")
       .replace(/\s*\+\s*/g, "和")
       .trim();
   }
 
-  // 组装最终口语结论：核心结论 +（若有）关键阻塞 +（若有）需确认的问题
-  const parts = [];
-  if (lead) parts.push(lead);
-  if (blocker && !lead.includes(blocker.slice(0, 8))) parts.push(blocker);
-  if (actionPrompt && !lead.includes(actionPrompt.slice(0, 8)) && !(blocker && actionPrompt.startsWith("为避免"))) {
-    parts.push(actionPrompt);
+  const expectFollowUp =
+    /[？?]\s*$/.test(actionPrompt) ||
+    /(?:请确认|请告诉我|是否|要不要|怎么回|怎么处理)/.test(actionPrompt);
+
+  // 组装正文段落：带齐所有重点内容（优先保留每个分区的核心结论与红字重点，自动省略无新增/过程噪音）
+  const joinPieces = (selectedItems) => {
+    const segs = [];
+    if (lead) segs.push(lead);
+    if (blocker && !lead.includes(blocker.slice(0, 8))) segs.push(blocker);
+
+    let lastHeading = "";
+    for (const it of selectedItems) {
+      let piece = it.text;
+      if (!piece) continue;
+      if (lead && lead.includes(piece.slice(0, Math.min(12, piece.length)))) continue;
+      if (it.heading && it.heading !== lastHeading && !piece.startsWith(it.heading)) {
+        piece = `${it.heading}：${piece}`;
+        lastHeading = it.heading;
+      }
+      segs.push(piece);
+    }
+
+    if (actionPrompt) {
+      const joinedSoFar = segs.join("。");
+      if (!joinedSoFar.includes(actionPrompt.slice(0, Math.min(8, actionPrompt.length))) && !(blocker && actionPrompt.startsWith("为避免"))) {
+        segs.push(actionPrompt);
+      }
+    }
+
+    return segs
+      .map((p) => p.replace(/[。！，,：:；;]+$/, "").trim())
+      .filter(Boolean)
+      .join("。");
+  };
+
+  // 先尝试放入所有高价值条目（非低优先级）
+  const primaryItems = items.filter((it) => !it.isLowPriority);
+  const allItems = primaryItems.length > 0 ? primaryItems : items;
+  let full = joinPieces(allItems);
+
+  // 如果全部放得下且还有空间，保留简短低优先级项也无妨；通常忽略无新增噪音更干脆
+  if (full.length > maxChars && allItems.length > 1) {
+    // 按优先级挑重点（红字重点 > 每分区首条 > 加粗条 > 其余），再恢复原顺序
+    const seenSections = new Set();
+    const scored = allItems.map((it) => {
+      let score = 0;
+      if (it.hasRed) score += 100;
+      if (it.sectionIdx > 0 && !seenSections.has(it.sectionIdx)) {
+        seenSections.add(it.sectionIdx);
+        score += 40;
+      }
+      if (it.hasBold) score += 20;
+      if (/[¥￥]|\d+元|\d+%|\d+条|\d+套/.test(it.text)) score += 10;
+      return { it, score };
+    });
+    scored.sort((a, b) => b.score - a.score || a.it.idx - b.it.idx);
+
+    const picked = [];
+    for (const entry of scored) {
+      const cand = [...picked, entry.it].sort((a, b) => a.idx - b.idx);
+      const textCand = joinPieces(cand);
+      if (textCand.length <= maxChars || picked.length === 0) {
+        picked.push(entry.it);
+      }
+    }
+    picked.sort((a, b) => a.idx - b.idx);
+    full = joinPieces(picked);
   }
 
-  let s = parts
-    .map((p) => p.replace(/[。！，,：:]+$/, ""))
-    .filter(Boolean)
-    .join("。");
-
-  if (!s) {
+  if (!full) {
     return { spokenText: "操作已完成。", expectFollowUp: false };
   }
 
-  // 保留问号结尾判定（触发播完后自动连麦等待口头答复）
-  const expectFollowUp = /[？?]\s*$/.test(actionPrompt) || /[？?]\s*$/.test(s) || /(?:请确认|请告诉我|是否|要不要)/.test(actionPrompt);
+  const finalExpectFollowUp = expectFollowUp || /[？?]\s*$/.test(full);
 
-  if (s.length > maxChars) {
-    // 若含需要用户确认的问句，优先保住问句 + 压缩前半句
-    if (actionPrompt && actionPrompt.length < maxChars - 14 && lead) {
+  if (full.length > maxChars) {
+    if (actionPrompt && actionPrompt.length < maxChars - 16) {
       const budget = Math.max(18, maxChars - actionPrompt.length - 2);
-      const shortLead = lead.split(/[。！？，,]/)[0].slice(0, budget);
-      s = `${shortLead}。${actionPrompt}`;
+      const bodyOnly = full.endsWith(actionPrompt.replace(/[。！？?]+$/, ""))
+        ? full.slice(0, Math.max(0, full.length - actionPrompt.length)).replace(/[。！，,：:；;]+$/, "")
+        : full;
+      const trimmedBody = trimToBoundary(bodyOnly, budget, false).replace(/[。！？?]+$/, "");
+      full = trimmedBody ? `${trimmedBody}。${actionPrompt}` : actionPrompt;
     } else {
-      const slice = s.slice(0, maxChars);
-      const lastEnd = Math.max(slice.lastIndexOf("。"), slice.lastIndexOf("！"), slice.lastIndexOf("？"), slice.lastIndexOf("，"));
-      s = lastEnd >= Math.floor(maxChars * 0.45) ? slice.slice(0, lastEnd) : slice;
+      full = trimToBoundary(full, maxChars, finalExpectFollowUp);
     }
   }
 
-  s = s.replace(/[，,、：:]+$/, "").trim();
-  if (!/[。！？?]$/.test(s)) {
-    s += expectFollowUp ? "？" : "。";
-  }
-
-  return { spokenText: s, expectFollowUp };
+  const spokenText = trimToBoundary(full, maxChars + 4, finalExpectFollowUp);
+  return { spokenText, expectFollowUp: finalExpectFollowUp };
 }
 
-function parseWakeTranscript(rawText) {
+function parseWakeTranscript(rawText, { bargeIn = false, wakeWord = "大白大白" } = {}) {
   const txt = String(rawText || "").trim();
   if (!txt) return { matched: false, command: "", raw: "" };
 
-  // 1. 主唤醒词「大白大白」（ABAB 近音容错 + 首字轻吞音及高噪环境常见转写；经全量 2342 条真实语料验证 0 误触）
-  const dabaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:大白大白|大白[，,\s]+大白|[白来摆百]大[白来]|大白蛋白|大概大白|大白大概|大概大饼|大俾大饼|打俾得饼|打啤得饼|[大打搭达答哒嗒][白百摆拜败伯柏别来牌拍派买饼啤俾彼][，,\s]*[大打搭达答哒嗒得德了][白百摆拜败伯柏别来牌拍派买饼啤俾彼])(?:[，,、。.\s:：!！?？]*)(.*)$/;
+  const isXiaobai = String(wakeWord || "").includes("小白");
+  if (isXiaobai) {
+    // 1. 精确「小白小白」（含播报打断前导漏音）
+    const exactXiaobaiRe = /(?:小白小白|小白[，,\s]+小白)(?:[，,、。.\s:：!！?？]*)(.*)$/;
+    const ex = txt.match(exactXiaobaiRe);
+    if (ex) {
+      return { matched: true, command: String(ex[1] || "").trim(), raw: txt };
+    }
+
+    // 2. 主唤醒词「小白小白」ABAB 近音容错
+    const xiaobaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:[白来摆百]小[白来]|小白小百|小百小白|晓白小白|小白晓白|[小晓孝笑销][白百摆拜败伯柏别来][，,\s]*[小晓孝笑销][白百摆拜败伯柏别来])(?:[，,、。.\s:：!！?？]*)(.*)$/;
+    const xm = txt.match(xiaobaiRe);
+    if (xm) {
+      return { matched: true, command: String(xm[1] || "").trim(), raw: txt };
+    }
+
+    // 3. 播报打断模式：允许前导漏音后紧接常见近音
+    if (bargeIn) {
+      const bargeXbRe = /(?:[小晓孝笑销][白百摆拜败别来][，,\s]*[小晓孝笑销][白百摆拜败别来])(?:[，,、。.\s:：!！?？]*)(.*)$/;
+      const bx = txt.match(bargeXbRe);
+      if (bx) {
+        return { matched: true, command: String(bx[1] || "").trim(), raw: txt };
+      }
+    }
+
+    // 4. 开头单喊「小白，帮我...」（排除小白菜/小白兔/小白鼠等词）
+    const singleXiaobaiRe = /^(?:[嗯啊哦呃，,。.\s]*)小白[，,、\s]+(.{2,})$/;
+    const sx = txt.match(singleXiaobaiRe);
+    if (sx && !/^[菜兔鼠鞋龙脸羊花]/.test(sx[1].trim())) {
+      return { matched: true, command: sx[1].trim(), raw: txt };
+    }
+
+    return { matched: false, command: "", raw: txt };
+  }
+
+  // 1. 精确「大白大白」（播报打断场景中前面可能紧贴 AI 语音漏音，不要求前导标点/空格）
+  const exactDabaiRe = /(?:大白大白|大白[，,\s]+大白)(?:[，,、。.\s:：!！?？]*)(.*)$/;
+  const em = txt.match(exactDabaiRe);
+  if (em) {
+    return { matched: true, command: String(em[1] || "").trim(), raw: txt };
+  }
+
+  // 2. 主唤醒词「大白大白」（ABAB 近音容错 + 首字轻吞音及高噪环境常见转写；经全量 2342 条真实语料验证 0 误触）
+  const dabaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:[白来摆百]大[白来]|大白蛋白|大概大白|大白大概|大概大饼|大俾大饼|打俾得饼|打啤得饼|[大打搭达答哒嗒][白百摆拜败伯柏别来牌拍派买饼啤俾彼][，,\s]*[大打搭达答哒嗒得德了][白百摆拜败伯柏别来牌拍派买饼啤俾彼])(?:[，,、。.\s:：!！?？]*)(.*)$/;
   const dm = txt.match(dabaiRe);
   if (dm) {
     return { matched: true, command: String(dm[1] || "").trim(), raw: txt };
   }
 
-  // 2. 开头单喊「大白，帮我...」（后面明确接指令时也顺手支持，避免纯聊「大白菜」误触）
+  // 3. 播报打断模式：允许前导漏音后紧接常见近音「打白打白 / 大来大来 / 大别大白」
+  if (bargeIn) {
+    const bargeRe = /(?:[大打搭达答][白百摆拜败别来][，,\s]*[大打搭达答][白百摆拜败别来])(?:[，,、。.\s:：!！?？]*)(.*)$/;
+    const bm = txt.match(bargeRe);
+    if (bm) {
+      return { matched: true, command: String(bm[1] || "").trim(), raw: txt };
+    }
+  }
+
+  // 4. 开头单喊「大白，帮我...」（后面明确接指令时也顺手支持，避免纯聊「大白菜」误触）
   const singleDabaiRe = /^(?:[嗯啊哦呃，,。.\s]*)大白[，,、\s]+(.{2,})$/;
   const sm = txt.match(singleDabaiRe);
   if (sm && !/^[菜兔鹅熊鲨蛋]/.test(sm[1].trim())) {
@@ -180,6 +362,17 @@ function parseWakeTranscript(rawText) {
   }
 
   return { matched: false, command: "", raw: txt };
+}
+
+function isOtherAssistantAddress(rawText, wakeWord = "大白大白") {
+  const txt = String(rawText || "").trim();
+  if (!txt) return false;
+  if (String(wakeWord || "").includes("小白")) {
+    // 当前是「小白小白」：明显在喊另一台机器的「大白 / 大白大白」时忽略，避免串话
+    return /^(?:[嗯啊哦呃，,。.\s]*)(?:大白大白|大白[，,、\s]*$|(?:走|找|叫)?大白大白)/.test(txt);
+  }
+  // 当前是「大白大白」：明显在喊另一台机器的「小白 / 小白小白」时直接忽略，避免两台手机串话
+  return /^(?:[嗯啊哦呃，,。.\s]*)(?:小白小白|小白[，,、\s]*$|(?:走|找|叫)?小白小白)/.test(txt);
 }
 
 function cosineSimilarity(a, b) {
@@ -302,22 +495,25 @@ function createVoiceRuntime({
     };
   }
 
-  function verifyEmbedding(embedding, { text = "", durationSec = 0 } = {}) {
+  function verifyEmbedding(embedding, { text = "", durationSec = 0, thresholdOverride = null, allowAutoEnroll = true } = {}) {
     const st = getVoiceprintStatus();
+    const effThreshold = Number.isFinite(Number(thresholdOverride))
+      ? Math.max(0.22, Math.min(0.85, Number(thresholdOverride)))
+      : st.threshold;
     if (!st.enabled) {
-      return { checked: false, allowed: true, score: 1, threshold: st.threshold };
+      return { checked: false, allowed: true, score: 1, threshold: effThreshold };
     }
     if (!Array.isArray(embedding) || embedding.length === 0) {
       // 过短的极短指令（<0.45s，如“停”）无法提稳定声纹：仅拒绝非急停指令，急停放行交给上层处理
-      return { checked: true, allowed: false, missingEmbedding: true, score: 0, threshold: st.threshold };
+      return { checked: true, allowed: false, missingEmbedding: true, score: 0, threshold: effThreshold };
     }
     const { score, centroidSim, maxSampleSim } = scoreVoiceprint(embedding, voiceprintState.samples);
-    const allowed = score >= st.threshold;
-    lastVerify = { allowed, score, centroidSim, maxSampleSim, threshold: st.threshold, at: new Date().toISOString() };
+    const allowed = score >= effThreshold;
+    lastVerify = { allowed, score, centroidSim, maxSampleSim, threshold: effThreshold, at: new Date().toISOString() };
 
     // 防漂移主人自适应校准：仅当与「人工录入样本」高置信匹配 (>=0.54) 且时长充足 (>=0.9s) 时，
     // 最多追加 4 条真实手机麦样本，解决录音通道/远场声学差异，绝不覆盖人工样本、绝不向陌生人漂移。
-    if (allowed && durationSec >= 0.9 && String(text || "").trim().length >= 4) {
+    if (allowAutoEnroll && allowed && durationSec >= 0.9 && String(text || "").trim().length >= 4) {
       const manualSamples = voiceprintState.samples.filter((s) => s.source !== "auto");
       const autoSamples = voiceprintState.samples.filter((s) => s.source === "auto");
       if (manualSamples.length > 0 && autoSamples.length < 4) {
@@ -336,7 +532,7 @@ function createVoiceRuntime({
       }
     }
 
-    return { checked: true, allowed, score, centroidSim, maxSampleSim, threshold: st.threshold };
+    return { checked: true, allowed, score, centroidSim, maxSampleSim, threshold: effThreshold };
   }
 
   async function enrollVoiceprintBuffer(audioBuf, ext = ".wav") {
@@ -632,7 +828,7 @@ function createVoiceRuntime({
       };
     }
 
-    const res = await callWorker({ op: "tts", text: spokenText, voice, rate, outPath }, 15000);
+    const res = await callWorker({ op: "tts", text: spokenText, voice, rate, outPath }, 30000);
     if (!res.ok) {
       return { ok: false, error: res.error || "tts_failed", spokenText, expectFollowUp: formatted.expectFollowUp };
     }
@@ -682,6 +878,7 @@ function createVoiceRuntime({
 module.exports = {
   formatForSpeech,
   parseWakeTranscript,
+  isOtherAssistantAddress,
   cosineSimilarity,
   scoreVoiceprint,
   buildInstantAck,

@@ -1,5 +1,6 @@
 const { spawn, execFile } = require("node:child_process");
 const { createInterface } = require("node:readline");
+const { killProcessTree } = require("./process-tree");
 
 function geminiEnvironment(httpsProxy) {
   const env = {};
@@ -26,28 +27,6 @@ function failure(reason, code) {
     return "Gemini CLI 暂时无法连接服务。";
   }
   return code ? `Gemini CLI 执行失败（退出码 ${code}）。` : "Gemini CLI 未返回完整答复。";
-}
-
-function killProcessTree(child, forceAfterMs = 300) {
-  if (!child || child.exitCode !== null || child.signalCode !== null) return;
-  const send = (sig) => {
-    if (child.exitCode !== null || child.signalCode !== null) return;
-    if (child.pid && process.platform !== "win32") {
-      try {
-        process.kill(-child.pid, sig);
-        return;
-      } catch {}
-    }
-    try { child.kill(sig); } catch {}
-  };
-  send("SIGTERM");
-  if (forceAfterMs > 0) {
-    const timer = setTimeout(() => send("SIGKILL"), forceAfterMs);
-    timer.unref();
-    return timer;
-  }
-  send("SIGKILL");
-  return null;
 }
 
 function normalizeTimeoutMs(timeoutMs, fallbackMs = 600000) {
@@ -140,7 +119,7 @@ function runGeminiPrompt(prompt, { bin, cwd, timeoutMs = 600000, httpsProxy, mod
       if (aborted) return;
       aborted = true;
       abortReason = String(signal?.reason || "用户主动停止");
-      forceKillTimer = killProcessTree(child, 300);
+      forceKillTimer = killProcessTree(child, 150);
     };
     if (signal) {
       signal.addEventListener("abort", onAbort, { once: true });
@@ -165,7 +144,7 @@ function runGeminiPrompt(prompt, { bin, cwd, timeoutMs = 600000, httpsProxy, mod
     child.stdin.on("error", (error) => { if (error.code !== "EPIPE") spawnError = error; });
     child.on("close", (code) => {
       if (timer) clearTimeout(timer);
-      if (forceKillTimer) clearTimeout(forceKillTimer);
+      if (forceKillTimer && !aborted && !timedOut) clearTimeout(forceKillTimer);
       if (signal) signal.removeEventListener("abort", onAbort);
       if (aborted) {
         resolve({ ok: false, aborted: true, abortReason, output: abortReason });
@@ -448,7 +427,7 @@ function createGeminiWorkerPool({
         if (aborted || settled) return;
         aborted = true;
         abortReason = String(signal?.reason || "用户主动停止");
-        destroyWorker(worker, 300);
+        destroyWorker(worker, 150);
         schedulePrewarm(1200);
         finish({ ok: false, aborted: true, abortReason, output: abortReason });
       };

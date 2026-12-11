@@ -4,14 +4,121 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.net.Uri;
 
+import java.util.ArrayList;
+import java.util.List;
+
 public final class AppConfig {
     private static final String PREFS = "phone_ai_window_prefs";
     private static final String KEY_URL = "server_url";
     private static final String KEY_TOKEN = "console_token";
     private static final String KEY_WAKE_WORD = "wake_word_enabled";
     private static final String KEY_AUTO_SPEAK = "voice_auto_speak";
+    private static final String KEY_SPOKEN_IDS = "spoken_reply_ids_v1";
+    private static final String KEY_EXPECTED_WAKE_WORD = "expected_wake_word";
+    private static final String KEY_ACTIVE_WAKE_WORD = "active_wake_word";
+    private static final int MAX_SPOKEN_IDS = 32;
 
     private AppConfig() {}
+
+    public static String getExpectedWakeWord(Context ctx) {
+        String builtIn = BuildConfig.EXPECTED_WAKE_WORD;
+        if (builtIn != null && !builtIn.trim().isEmpty()) {
+            return builtIn.trim();
+        }
+        if (ctx == null) return "";
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String saved = sp.getString(KEY_EXPECTED_WAKE_WORD, "");
+        return saved == null ? "" : saved.trim();
+    }
+
+    public static void setExpectedWakeWord(Context ctx, String wakeWord) {
+        if (ctx == null) return;
+        String clean = wakeWord == null ? "" : wakeWord.trim();
+        if ("xiaobai".equalsIgnoreCase(clean)) clean = "小白小白";
+        else if ("dabai".equalsIgnoreCase(clean)) clean = "大白大白";
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        SharedPreferences.Editor ed = sp.edit().putString(KEY_EXPECTED_WAKE_WORD, clean);
+        if (!clean.isEmpty()) {
+            ed.putString(KEY_ACTIVE_WAKE_WORD, clean);
+        }
+        ed.apply();
+    }
+
+    public static String getActiveWakeWord(Context ctx) {
+        String expected = getExpectedWakeWord(ctx);
+        if (!expected.isEmpty()) return expected;
+        if (ctx != null) {
+            SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+            String detected = sp.getString(KEY_ACTIVE_WAKE_WORD, "");
+            if (detected != null && !detected.trim().isEmpty()) {
+                return detected.trim();
+            }
+        }
+        return "大白大白";
+    }
+
+    public static boolean setDetectedWakeWord(Context ctx, String wakeWord) {
+        if (ctx == null || wakeWord == null || wakeWord.trim().isEmpty()) return false;
+        if (!getExpectedWakeWord(ctx).isEmpty()) return false;
+        String clean = wakeWord.trim();
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String prev = sp.getString(KEY_ACTIVE_WAKE_WORD, "");
+        if (clean.equals(prev)) return false;
+        sp.edit().putString(KEY_ACTIVE_WAKE_WORD, clean).apply();
+        return true;
+    }
+
+    public static boolean isXiaobaiMode(Context ctx) {
+        return getActiveWakeWord(ctx).contains("小白");
+    }
+
+    public static String getWakeShortName(Context ctx) {
+        return isXiaobaiMode(ctx) ? "小白" : "大白";
+    }
+
+    public static void setServerUrl(Context ctx, String url) {
+        if (ctx == null || url == null || url.trim().isEmpty()) return;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        sp.edit().putString(KEY_URL, stripTrailingSlash(url.trim())).apply();
+    }
+
+    public static synchronized boolean hasSpokenReplyId(Context ctx, String replyId) {
+        if (ctx == null || replyId == null || replyId.trim().isEmpty()) return false;
+        String id = replyId.trim();
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String raw = sp.getString(KEY_SPOKEN_IDS, "");
+        if (raw == null || raw.isEmpty()) return false;
+        for (String item : raw.split(",")) {
+            if (id.equals(item)) return true;
+        }
+        return false;
+    }
+
+    public static synchronized void markSpokenReplyId(Context ctx, String replyId) {
+        if (ctx == null || replyId == null || replyId.trim().isEmpty()) return;
+        String id = replyId.trim().replace(",", "");
+        if (id.isEmpty()) return;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String raw = sp.getString(KEY_SPOKEN_IDS, "");
+        List<String> list = new ArrayList<>();
+        if (raw != null && !raw.isEmpty()) {
+            for (String item : raw.split(",")) {
+                if (!item.isEmpty() && !id.equals(item)) {
+                    list.add(item);
+                }
+            }
+        }
+        list.add(id);
+        while (list.size() > MAX_SPOKEN_IDS) {
+            list.remove(0);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(list.get(i));
+        }
+        sp.edit().putString(KEY_SPOKEN_IDS, sb.toString()).apply();
+    }
 
     public static boolean isWakeWordEnabled(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
@@ -36,10 +143,18 @@ public final class AppConfig {
     public static String getServerUrl(Context ctx) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         String saved = sp.getString(KEY_URL, "");
+        String defUrl = stripTrailingSlash(BuildConfig.DEFAULT_SERVER_URL);
         if (saved != null && !saved.trim().isEmpty()) {
-            return stripTrailingSlash(saved.trim());
+            String clean = stripTrailingSlash(saved.trim());
+            // 若新包启用了专用隔离端口（如 4372），自动把旧保存的共享 4370 迁移到专用端口，防止被另一台 Mac 串连
+            if (("http://127.0.0.1:4370".equals(clean) || "http://localhost:4370".equals(clean))
+                && defUrl.endsWith(":4372")) {
+                sp.edit().putString(KEY_URL, defUrl).apply();
+                return defUrl;
+            }
+            return clean;
         }
-        return stripTrailingSlash(BuildConfig.DEFAULT_SERVER_URL);
+        return defUrl;
     }
 
     public static String getToken(Context ctx) {
