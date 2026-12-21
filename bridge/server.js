@@ -7,7 +7,13 @@ const crypto = require("crypto");
 const { spawn } = require("child_process");
 const Lark = require("@larksuiteoapi/node-sdk");
 const { trimHistoryForPrompt: boundedHistory, codexExecutionResult } = require("./bridge-runtime");
-const { runGeminiPrompt, createGeminiWorkerPool, fetchGeminiQuota } = require("./gemini-runner");
+const {
+  DEFAULT_GEMINI_TIER_MODELS,
+  resolveGeminiRouting,
+  runGeminiPrompt,
+  createGeminiWorkerPool,
+  fetchGeminiQuota
+} = require("./gemini-runner");
 const { createConsoleHub } = require("./console-hub");
 const { createVoiceRuntime } = require("./voice-runtime");
 const { killProcessTree } = require("./process-tree");
@@ -62,12 +68,13 @@ const config = {
   geminiBin: process.env.GEMINI_CLI_BIN || path.join(os.homedir(), ".local", "bin", "agy"),
   geminiTimeoutMs: parseTimeoutMs(process.env.GEMINI_CLI_TIMEOUT_MS || process.env.GEMINI_TIMEOUT_MS, codexTimeoutMs),
   geminiHttpsProxy: process.env.GEMINI_CLI_HTTPS_PROXY || "",
-  geminiModel: process.env.GEMINI_CLI_MODEL !== undefined ? process.env.GEMINI_CLI_MODEL : "gemini-4-hydrogen-medium",
+  geminiModel: process.env.GEMINI_CLI_MODEL !== undefined ? process.env.GEMINI_CLI_MODEL : DEFAULT_GEMINI_TIER_MODELS.low,
   geminiTierModels: {
-    low: process.env.GEMINI_MODEL_LOW || (process.env.GEMINI_CLI_MODEL !== undefined ? process.env.GEMINI_CLI_MODEL : "gemini-4-hydrogen-medium"),
-    mid: process.env.GEMINI_MODEL_MID || "gemini-4-neon-medium",
-    high: process.env.GEMINI_MODEL_HIGH || "gemini-4-neon-xhigh"
+    low: process.env.GEMINI_MODEL_LOW || DEFAULT_GEMINI_TIER_MODELS.low,
+    mid: process.env.GEMINI_MODEL_MID || DEFAULT_GEMINI_TIER_MODELS.mid,
+    high: process.env.GEMINI_MODEL_HIGH || DEFAULT_GEMINI_TIER_MODELS.high
   },
+  geminiAutoRouting: parseBool(process.env.GEMINI_AUTO_ROUTING ?? "1"),
   geminiEffort: process.env.GEMINI_CLI_EFFORT || "",
   geminiWarmPool: parseBool(process.env.GEMINI_WARM_POOL ?? "1"),
   claudePrefix: process.env.CLAUDE_CODE_PREFIX || "CC",
@@ -912,7 +919,9 @@ async function handleInstantPhoneScreenCommand(event, command) {
           ? `手机黑屏防误触模式已在运行中（设备：${res.serial}）。`
           : `已开启手机黑屏防误触模式（设备：${res.serial}）。`,
         "物理屏幕与触摸屏已关闭，放兜里不会误触，AI 仍可正常操控。",
-        "急停仍可用（连按 3 次音量下键）；需要看屏幕时按手机电源键或发“亮屏”即可。"
+        config.phoneEstopEnabled
+          ? "急停仍可用（连按 3 次音量下键）；需要看屏幕时按手机电源键或发“亮屏”即可。"
+          : "需要看屏幕时按手机电源键或发“亮屏”即可。"
       ].join("\n")
     );
     return;
@@ -1342,7 +1351,7 @@ async function handleBridgeCommand(event, command) {
       "手机连接状态：",
       `已连接设备：${status.devices.join("、")}`,
       `优先设备：${status.activeSerial}`,
-      `物理急停：${config.phoneEstopEnabled ? `已开启（连按 ${config.phoneEstopPressCount} 次音量键）` : "未开启"}`,
+      `物理急停：${config.phoneEstopEnabled ? `已开启（连按 ${config.phoneEstopPressCount} 次音量键）` : "已关闭"}`,
       `黑屏防误触：${bs.active ? "运行中" : "未开启"}（自动黑屏：${bs.auto ? "开" : "关"}）`
     ];
     if (status.details) lines.push(status.details);
@@ -1449,7 +1458,7 @@ async function buildBridgeStatusText() {
     `GUI 操作：${formatGuiAvailability(session.locked)}`,
     `当前任务：${taskStatus.active ? `运行中（${taskStatus.displayName}，已运行 ${taskStatus.elapsedSeconds} 秒）` : "空闲"}`,
     `执行超时：Codex ${formatTimeoutMs(config.codexTimeoutMs)} / Gemini ${formatTimeoutMs(config.geminiTimeoutMs)} / Claude ${formatTimeoutMs(config.claudeTimeoutMs)}`,
-    `手机物理急停：${config.phoneEstopEnabled ? `已开启（${(config.phoneEstopWindowMs / 1000).toFixed(1)} 秒内连按 ${config.phoneEstopPressCount} 次音量键）` : "未开启"}`,
+    `手机物理急停：${config.phoneEstopEnabled ? `已开启（${(config.phoneEstopWindowMs / 1000).toFixed(1)} 秒内连按 ${config.phoneEstopPressCount} 次音量键）` : "已关闭"}`,
     `手机黑屏防误触：${blackScreenState.active ? "运行中" : "未开启"}（自动黑屏：${readAutoBlackScreenPref() ? "开" : "关"}）`
   ];
 
@@ -1985,39 +1994,67 @@ async function runClaudeCode(event, runOptions = {}) {
 
 const FAST_PHONE_HELPER = path.join(__dirname, "scripts", "fast-phone.py");
 
-function resolveGeminiModelForTier(tier) {
-  const key = String(tier || "").trim().toLowerCase();
-  if (key && Object.prototype.hasOwnProperty.call(config.geminiTierModels, key)) {
-    return config.geminiTierModels[key];
-  }
-  return config.geminiModel;
+function resolveGeminiRouteForEvent(event) {
+  const explicit = event?.tier !== undefined && String(event.tier).trim() !== ""
+    ? String(event.tier).trim().toLowerCase()
+    : (config.geminiAutoRouting ? "auto" : "low");
+  return resolveGeminiRouting({
+    tier: explicit,
+    text: event?.text || "",
+    images: event?.images || [],
+    history: event?.history || [],
+    previousTier: event?.previousTier || "",
+    tierModels: config.geminiTierModels,
+    fallbackModel: config.geminiModel
+  });
 }
 
 async function runGemini(event, runOptions = {}) {
   const prompt = buildAgentPrompt(event, { agentName: "Gemini", imagesAreCliAttachments: false });
-  const targetModel = resolveGeminiModelForTier(event.tier);
+  const route = resolveGeminiRouteForEvent(event);
+  console.log(
+    `[GeminiRoute] channel=${event.channel || "feishu"} mode=${route.requestedTier} -> tier=${route.resolvedTier} model=${route.model} reason=${route.reason}`
+  );
+  if (typeof runOptions.onProgress === "function") {
+    try {
+      runOptions.onProgress({
+        kind: "status",
+        summary: route.isAuto
+          ? `智能调度 → ${route.modelLabel}（${route.reason}）`
+          : `模型：${route.modelLabel}`
+      });
+    } catch {}
+  }
+  const routeMeta = {
+    resolvedTier: route.resolvedTier,
+    resolvedModel: route.model,
+    modelLabel: route.modelLabel,
+    routeReason: route.reason
+  };
   if (event.channel === "console" && config.geminiWarmPool) {
     const warmPrompt = buildWarmConsoleFollowUp(event);
-    return geminiPool.runTurn({
+    const res = await geminiPool.runTurn({
       sessionKey: event.chatId || "console:main",
-      model: targetModel,
+      model: route.model,
       prompt,
       warmPrompt,
       timeoutMs: config.geminiTimeoutMs,
       signal: runOptions.signal,
       onProgress: runOptions.onProgress
     });
+    return { ...res, ...routeMeta };
   }
-  return runGeminiPrompt(prompt, {
+  const res = await runGeminiPrompt(prompt, {
     bin: config.geminiBin,
     cwd: config.codexWorkdir,
     timeoutMs: config.geminiTimeoutMs,
     httpsProxy: config.geminiHttpsProxy,
-    model: targetModel,
+    model: route.model,
     effort: config.geminiEffort,
     signal: runOptions.signal,
     onProgress: runOptions.onProgress
   });
+  return { ...res, ...routeMeta };
 }
 
 function buildWarmConsoleFollowUp(event) {
@@ -2044,7 +2081,7 @@ function buildAgentPrompt(event, options) {
 
   const lines = isConsole
     ? [
-        "你正在通过手机悬浮控制窗收到用户请求。直接、快速完成任务并用中文精简回复：最重点的关键结论、核心数字/价格、待确认事项或风险必须用 ==红色重点== 标出（控制窗会渲染为红色醒目字体），其余次要重点可用 **粗体** 标出；只讲重点结果，忽略冗余过程性描述。",
+        "你正在通过手机悬浮控制窗收到用户请求。直接、快速完成任务并用中文精简回复：所有重点内容（包括全部核心结论、关键数字/价格/时间、执行结果、待确认事项、风险提醒与下一步行动）都必须用 ==红色重点== 标出（控制窗会渲染为红色醒目字体），不要遗漏重点；只讲重点结果，忽略冗余过程性描述。",
         `高速手机操控规范（必须遵守以提速）：优先使用内置脚本 python3 "${FAST_PHONE_HELPER}"（自动选最快 USB 设备，输入中文后自动切回微信输入法/原输入法）：`,
         `- 单次批量执行：用 do 把连续动作合并在一次命令里完成，例如：python3 "${FAST_PHONE_HELPER}" do "tap 480 2160" "sleep 0.3" "type 好的" "tap 960 2160" "sleep 0.6" "ui"（支持 tap/swipe/key/sleep/open/type/find-tap/ui/shot），严禁每点一下就单独跑一轮思考。`,
         `- 快速看屏：优先用 ui 查看坐标和文字；仅在必须看图片/商品/非文字界面时用 shot /tmp/s.jpg（已自动压缩 540px 小图，禁止直接用全尺寸 screencap -p PNG 拖慢速度）。`,
@@ -2723,7 +2760,8 @@ const geminiPool = createGeminiWorkerPool({
   bin: config.geminiBin,
   cwd: config.codexWorkdir,
   httpsProxy: config.geminiHttpsProxy,
-  model: config.geminiModel,
+  model: config.geminiTierModels.low,
+  prewarmModels: [config.geminiTierModels.low, config.geminiTierModels.mid],
   effort: config.geminiEffort,
   prewarmStandby: config.geminiWarmPool
 });
@@ -2752,7 +2790,7 @@ const consoleHub = createConsoleHub({
   onSessionReset: (sessionId) => {
     geminiPool.resetSession(`console:${sessionId}`);
   },
-  runTask: async ({ sessionId, engine, tier = "low", text, images = [], history, onProgress }) => {
+  runTask: async ({ sessionId, engine, tier = "auto", previousTier = "", text, images = [], history, onProgress }) => {
     if (readAutoBlackScreenPref() && !blackScreenState.active) {
       await ensurePhoneBlackScreen().catch(() => {});
     }
@@ -2766,6 +2804,7 @@ const consoleHub = createConsoleHub({
       chatId: `console:${sessionId}`,
       messageId: `console_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`,
       tier,
+      previousTier,
       text,
       history,
       images: Array.isArray(images) ? images : []

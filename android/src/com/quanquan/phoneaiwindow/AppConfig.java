@@ -14,9 +14,13 @@ public final class AppConfig {
     private static final String KEY_WAKE_WORD = "wake_word_enabled";
     private static final String KEY_AUTO_SPEAK = "voice_auto_speak";
     private static final String KEY_SPOKEN_IDS = "spoken_reply_ids_v1";
+    private static final String KEY_CHIMED_STARTED_ATS = "chimed_started_ats_v1";
+    private static final String KEY_CHIMED_FINISHED_ATS = "chimed_finished_ats_v1";
     private static final String KEY_EXPECTED_WAKE_WORD = "expected_wake_word";
     private static final String KEY_ACTIVE_WAKE_WORD = "active_wake_word";
     private static final int MAX_SPOKEN_IDS = 32;
+    private static final int MAX_CHIMED_STARTED_ATS = 16;
+    private static final int MAX_CHIMED_FINISHED_ATS = 16;
 
     private AppConfig() {}
 
@@ -118,6 +122,82 @@ public final class AppConfig {
             sb.append(list.get(i));
         }
         sp.edit().putString(KEY_SPOKEN_IDS, sb.toString()).apply();
+    }
+
+    public static synchronized boolean hasChimedStartedAt(Context ctx, String startedAt) {
+        if (ctx == null || startedAt == null || startedAt.trim().isEmpty()) return false;
+        String id = startedAt.trim();
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String raw = sp.getString(KEY_CHIMED_STARTED_ATS, "");
+        if (raw == null || raw.isEmpty()) return false;
+        for (String item : raw.split(",")) {
+            if (id.equals(item)) return true;
+        }
+        return false;
+    }
+
+    public static synchronized void markChimedStartedAt(Context ctx, String startedAt) {
+        if (ctx == null || startedAt == null || startedAt.trim().isEmpty()) return;
+        String id = startedAt.trim().replace(",", "");
+        if (id.isEmpty()) return;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String raw = sp.getString(KEY_CHIMED_STARTED_ATS, "");
+        List<String> list = new ArrayList<>();
+        if (raw != null && !raw.isEmpty()) {
+            for (String item : raw.split(",")) {
+                if (!item.isEmpty() && !id.equals(item)) {
+                    list.add(item);
+                }
+            }
+        }
+        list.add(id);
+        while (list.size() > MAX_CHIMED_STARTED_ATS) {
+            list.remove(0);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(list.get(i));
+        }
+        sp.edit().putString(KEY_CHIMED_STARTED_ATS, sb.toString()).apply();
+    }
+
+    public static synchronized boolean hasChimedFinishedAt(Context ctx, String finishedAt) {
+        if (ctx == null || finishedAt == null || finishedAt.trim().isEmpty()) return false;
+        String id = finishedAt.trim();
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String raw = sp.getString(KEY_CHIMED_FINISHED_ATS, "");
+        if (raw == null || raw.isEmpty()) return false;
+        for (String item : raw.split(",")) {
+            if (id.equals(item)) return true;
+        }
+        return false;
+    }
+
+    public static synchronized void markChimedFinishedAt(Context ctx, String finishedAt) {
+        if (ctx == null || finishedAt == null || finishedAt.trim().isEmpty()) return;
+        String id = finishedAt.trim().replace(",", "");
+        if (id.isEmpty()) return;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        String raw = sp.getString(KEY_CHIMED_FINISHED_ATS, "");
+        List<String> list = new ArrayList<>();
+        if (raw != null && !raw.isEmpty()) {
+            for (String item : raw.split(",")) {
+                if (!item.isEmpty() && !id.equals(item)) {
+                    list.add(item);
+                }
+            }
+        }
+        list.add(id);
+        while (list.size() > MAX_CHIMED_FINISHED_ATS) {
+            list.remove(0);
+        }
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < list.size(); i++) {
+            if (i > 0) sb.append(',');
+            sb.append(list.get(i));
+        }
+        sp.edit().putString(KEY_CHIMED_FINISHED_ATS, sb.toString()).apply();
     }
 
     public static boolean isWakeWordEnabled(Context ctx) {

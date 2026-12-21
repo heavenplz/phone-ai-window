@@ -27,6 +27,7 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
   const seenPrompts = [];
   const seenImages = [];
   const seenTiers = [];
+  const seenPrevTiers = [];
   let activeAbort = null;
   let blackScreen = { active: false, auto: false, serial: "" };
 
@@ -35,9 +36,10 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     htmlFile: path.resolve(__dirname, "..", "console-web.html"),
     consoleToken: "secret-tok-123",
     coalesceMs: 80,
-    runTask: async ({ text, tier, images, onProgress }) => {
+    runTask: async ({ text, tier, previousTier, images, onProgress }) => {
       seenPrompts.push(text);
       seenTiers.push(tier);
+      seenPrevTiers.push(previousTier || "");
       seenImages.push(images || []);
       onProgress({ kind: "tool", summary: "正在打开微信" });
       onProgress({ kind: "delta", textDelta: "收到：", summary: "正在生成回复…" });
@@ -51,7 +53,15 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
         });
       }
       await new Promise((r) => setTimeout(r, 40));
-      return { ok: true, output: `已处理：${text}` };
+      const resolvedTier = tier === "auto" ? (images?.length ? "mid" : "low") : tier;
+      return {
+        ok: true,
+        output: `已处理：${text}`,
+        resolvedTier,
+        resolvedModel: resolvedTier === "high" ? "gemini-4-carbon-high" : resolvedTier === "mid" ? "gemini-4-neon-high" : "gemini-helium-high",
+        modelLabel: resolvedTier === "high" ? "Carbon 高" : resolvedTier === "mid" ? "Neon 高" : "Helium 高",
+        routeReason: tier === "auto" ? "自动路由" : "手动指定"
+      };
     },
     abortActiveTask: ({ mode }) => {
       if (!activeAbort) return { aborted: false, displayName: "" };
@@ -160,8 +170,9 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     assert.equal(seenImages[seenImages.length - 1].length, 1);
     assert.ok(fsSync.existsSync(seenImages[seenImages.length - 1][0].path));
 
-    // 6. Tier switching (low -> mid -> high) persists and forwards tier to runTask
-    assert.equal(seenTiers[0], "low");
+    // 6. Default tier is "auto", resolvedTier/modelLabel persist, previousTier propagates, and switching works
+    assert.equal(seenTiers[0], "auto");
+    assert.equal(seenPrevTiers[seenPrevTiers.length - 1], "low");
     const tierRes = await (await fetch(`${baseUrl}/api/console/tier`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
@@ -175,6 +186,19 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     });
     await new Promise((r) => setTimeout(r, 200));
     assert.equal(seenTiers[seenTiers.length - 1], "high");
+    assert.equal(seenPrevTiers[seenPrevTiers.length - 1], "mid");
+    const msgCheck = await (await fetch(`${baseUrl}/api/console/state?sessionId=main`, {
+      headers: { "X-Console-Token": "secret-tok-123" }
+    })).json();
+    const lastAssistant = [...msgCheck.messages].reverse().find((m) => m.role === "assistant");
+    assert.equal(lastAssistant.resolvedTier, "high");
+    assert.equal(lastAssistant.modelLabel, "Carbon 高");
+    const backAuto = await (await fetch(`${baseUrl}/api/console/tier`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
+      body: JSON.stringify({ sessionId: "main", tier: "auto" })
+    })).json();
+    assert.equal(backAuto.session.tier, "auto");
 
     // 7. Sending a normal message while a task is actively running immediately intervenes (aborts old task & runs new message)
     await fetch(`${baseUrl}/api/console/send`, {

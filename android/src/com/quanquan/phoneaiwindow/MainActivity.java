@@ -43,6 +43,7 @@ public class MainActivity extends Activity {
     public static final String EXTRA_OPEN_SETTINGS = "open_settings";
     public static final String EXTRA_SERVER_URL = "server_url";
     public static final String EXTRA_EXPECTED_WAKE_WORD = "expected_wake_word";
+    public static final String EXTRA_TEST_CHIME = "test_chime";
     private boolean configUpdatedFromIntent = false;
 
     private TextView overlayStatusText;
@@ -68,6 +69,26 @@ public class MainActivity extends Activity {
         Intent in = getIntent();
         openSettingsOnly = in != null && in.getBooleanExtra(EXTRA_OPEN_SETTINGS, false);
         if (in != null) {
+            String testChime = in.getStringExtra(EXTRA_TEST_CHIME);
+            if ("wake".equalsIgnoreCase(testChime) || "start".equalsIgnoreCase(testChime) || "done".equalsIgnoreCase(testChime)) {
+                if (Settings.canDrawOverlays(this)) {
+                    Intent svc = new Intent(this, FloatingWindowService.class);
+                    if ("wake".equalsIgnoreCase(testChime)) {
+                        svc.setAction(FloatingWindowService.ACTION_TEST_WAKE_CHIME);
+                    } else if ("start".equalsIgnoreCase(testChime)) {
+                        svc.setAction(FloatingWindowService.ACTION_TEST_START_CHIME);
+                    } else {
+                        svc.setAction(FloatingWindowService.ACTION_TEST_DONE_CHIME);
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svc);
+                    } else {
+                        startService(svc);
+                    }
+                }
+                finish();
+                return;
+            }
             String extraUrl = in.getStringExtra(EXTRA_SERVER_URL);
             if (extraUrl != null && !extraUrl.trim().isEmpty()) {
                 AppConfig.setServerUrl(this, extraUrl.trim());

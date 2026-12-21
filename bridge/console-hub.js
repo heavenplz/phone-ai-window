@@ -9,11 +9,12 @@ const ENGINE_LABELS = {
   claude: "Claude Code"
 };
 
-const VALID_TIERS = new Set(["low", "mid", "high"]);
+const VALID_TIERS = new Set(["auto", "low", "mid", "high"]);
+const DEFAULT_TIER = "auto";
 
 function normalizeTier(value) {
   const v = String(value || "").trim().toLowerCase();
-  return VALID_TIERS.has(v) ? v : "low";
+  return VALID_TIERS.has(v) ? v : DEFAULT_TIER;
 }
 
 function safeSessionId(value) {
@@ -90,6 +91,7 @@ function createConsoleHub(deps) {
   let paused = false;
   let pausedSessionId = "";
   let runningConsole = false;
+  let lastStartedAt = "";
   let lastFinishedAt = "";
   let lastVoiceReply = null;
   let coalesceTimer = null;
@@ -129,14 +131,14 @@ function createConsoleHub(deps) {
         id: "main",
         title: "主控制窗",
         engine: "gemini",
-        tier: "low",
+        tier: DEFAULT_TIER,
         createdAt: now,
         updatedAt: now
       });
       await saveSessions();
     }
     for (const s of sessions) {
-      if (!VALID_TIERS.has(s.tier)) s.tier = "low";
+      if (!VALID_TIERS.has(s.tier)) s.tier = DEFAULT_TIER;
     }
   }
 
@@ -182,6 +184,10 @@ function createConsoleHub(deps) {
       text: String(entry.text || ""),
       engine: entry.engine || "",
       tier: entry.tier || "",
+      resolvedTier: entry.resolvedTier || undefined,
+      resolvedModel: entry.resolvedModel || undefined,
+      modelLabel: entry.modelLabel || undefined,
+      routeReason: entry.routeReason || undefined,
       status: entry.status || "ok",
       images: Array.isArray(entry.images) && entry.images.length > 0 ? entry.images : undefined,
       steps: Array.isArray(entry.steps) ? entry.steps : undefined,
@@ -262,6 +268,11 @@ function createConsoleHub(deps) {
       ? Math.max(0, Math.floor((Date.now() - liveProgress.startedAt) / 1000))
       : active.elapsedSeconds || 0;
 
+    const activeStartedIso = active.active && active.startedAt ? String(active.startedAt) : "";
+    if (activeStartedIso && (!lastStartedAt || activeStartedIso > lastStartedAt)) {
+      lastStartedAt = activeStartedIso;
+    }
+
     const autoYield = getAutoYieldStatus();
     const idleStep = autoYield.waitingForLock
       ? `避让暂停（锁屏 ${Math.round((autoYield.resumeDelayMs || 3000) / 1000)} 秒后自动继续）`
@@ -273,6 +284,7 @@ function createConsoleHub(deps) {
       status: isRunning ? "running" : paused ? "paused" : "idle",
       paused,
       pausedSessionId,
+      lastStartedAt,
       lastFinishedAt,
       bridge: resolvedBridge,
       voiceAvailable: Boolean(voiceRuntime && voiceRuntime.isAvailable()),
@@ -284,6 +296,9 @@ function createConsoleHub(deps) {
             sessionId: liveProgress.running ? liveProgress.sessionId : (active.chatKey || ""),
             engine: liveProgress.running ? liveProgress.engine : (active.engine || ""),
             displayName: liveProgress.running ? liveProgress.displayName : (active.displayName || ""),
+            startedAt: liveProgress.running && liveProgress.startedAt
+              ? new Date(liveProgress.startedAt).toISOString()
+              : activeStartedIso,
             elapsedSeconds,
             currentStep: liveProgress.running ? liveProgress.currentStep : `正在运行 ${active.displayName || "AI"}…`,
             liveSteps: liveProgress.running ? liveProgress.liveSteps.slice(-30) : [],
@@ -421,6 +436,17 @@ function createConsoleHub(deps) {
     const history = existingMessages
       .filter((m) => !batchIds.has(m.id) && (m.role === "user" || m.role === "assistant") && m.status !== "error")
       .map((m) => ({ role: m.role, text: m.text, images: m.images }));
+    let previousTier = "";
+    for (let i = existingMessages.length - 1; i >= 0; i -= 1) {
+      const m = existingMessages[i];
+      if (!batchIds.has(m.id) && m.role === "assistant" && m.status !== "error") {
+        const candidate = String(m.resolvedTier || m.tier || "").trim().toLowerCase();
+        if (candidate === "low" || candidate === "mid" || candidate === "high") {
+          previousTier = candidate;
+          break;
+        }
+      }
+    }
     const prevInterrupted = interruptedNotes.get(sid);
     if (prevInterrupted) {
       interruptedNotes.delete(sid);
@@ -430,14 +456,16 @@ function createConsoleHub(deps) {
     // 开始新一轮任务时立即清空上一轮的 lastVoiceReply，防止断线重连/轮询误重播旧语音
     lastVoiceReply = null;
     runningConsole = true;
+    const startedAtMs = Date.now();
+    lastStartedAt = new Date(startedAtMs).toISOString();
     liveProgress = {
       running: true,
       sessionId: sid,
       engine,
       displayName,
-      startedAt: Date.now(),
+      startedAt: startedAtMs,
       currentStep: `正在启动 ${displayName}…`,
-      liveSteps: [{ ts: new Date().toISOString(), kind: "status", text: `正在启动 ${displayName}…` }],
+      liveSteps: [{ ts: lastStartedAt, kind: "status", text: `正在启动 ${displayName}…` }],
       streamingText: ""
     };
     broadcastState(sid);
@@ -448,6 +476,7 @@ function createConsoleHub(deps) {
         sessionId: sid,
         engine,
         tier,
+        previousTier,
         text: combinedText,
         images: combinedImages,
         history,
@@ -528,6 +557,10 @@ function createConsoleHub(deps) {
           role: "assistant",
           engine,
           tier,
+          resolvedTier: result?.resolvedTier || "",
+          resolvedModel: result?.resolvedModel || "",
+          modelLabel: result?.modelLabel || "",
+          routeReason: result?.routeReason || "",
           status: result?.ok ? "ok" : "error",
           steps: finishedSteps,
           text: finalText
@@ -818,7 +851,7 @@ function createConsoleHub(deps) {
     await ensureInit();
     const norm = String(tier || "").trim().toLowerCase();
     if (!VALID_TIERS.has(norm)) {
-      const err = new Error("tier 必须是 low / mid / high");
+      const err = new Error("tier 必须是 auto / low / mid / high");
       err.status = 400;
       throw err;
     }
@@ -830,7 +863,7 @@ function createConsoleHub(deps) {
     return sess;
   }
 
-  async function createSession({ title = "", engine = "gemini", tier = "low" } = {}) {
+  async function createSession({ title = "", engine = "gemini", tier = DEFAULT_TIER } = {}) {
     await ensureInit();
     const normEngine = ["gemini", "codex", "claude"].includes(String(engine).toLowerCase())
       ? String(engine).toLowerCase()
@@ -1326,6 +1359,7 @@ function createConsoleHub(deps) {
       }
       const sid = safeSessionId(url.searchParams.get("sessionId") || "main");
       const isBargeIn = url.searchParams.get("bargeIn") === "1";
+      const deferCommand = url.searchParams.get("deferCommand") === "1";
       const audioBuf = await readRawBody(req, 8 * 1024 * 1024);
       // 唤醒复核阶段只跑 STT，绝不对电视/旁人背景音白跑声纹模型（速度提 3 倍，CPU 降 80%）
       const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ".wav", { withEmbedding: false });
@@ -1377,7 +1411,6 @@ function createConsoleHub(deps) {
         return true;
       }
 
-      // 一句话直达带具体指令：仅在此时按需提取声纹并校验
       const cmdText = parsed.command;
       let emb = null;
       if (vpEnabled) {
@@ -1415,6 +1448,22 @@ function createConsoleHub(deps) {
       const interruptCmd = parseInterruptCommand(cmdText);
       const screenCmd = parseInstantPhoneScreenCommand(cmdText);
       const isResume = /^(?:继续|恢复|\/resume)[!！。.\s]*$/i.test(cmdText);
+      const isInstantControl = Boolean((interruptCmd && !interruptCmd.nextText) || screenCmd || isResume);
+      if (deferCommand && !isInstantControl) {
+        console.log(`[VoiceWakeCheck] deferred partial command for full capture: ${JSON.stringify(cmdText)}`);
+        sendJson(res, 200, {
+          ok: true,
+          wake: true,
+          command: "",
+          deferredCommand: cmdText,
+          rawText,
+          sttMs: sttRes.elapsedMs || 0,
+          voiceprint: vpCheck,
+          bridge: resolvedBridge
+        });
+        return true;
+      }
+
       const ackText = buildInstantAck(cmdText, {
         isStop: Boolean(interruptCmd && !interruptCmd.nextText && interruptCmd.mode !== "pause"),
         isPause: Boolean(interruptCmd && !interruptCmd.nextText && interruptCmd.mode === "pause"),
@@ -1464,6 +1513,7 @@ function createConsoleHub(deps) {
 
       const source = String(url.searchParams.get("source") || "").toLowerCase();
       const isFollowUp = url.searchParams.get("followUp") === "1";
+      const prefixText = String(url.searchParams.get("prefix") || "").trim();
       const skipVoiceprint = source === "hold";
       const vpEnabled = !skipVoiceprint && Boolean(voiceRuntime.getVoiceprintStatus().enabled);
       const sttRes = await voiceRuntime.transcribeAudioBuffer(audioBuf, ext, { withEmbedding: vpEnabled });
@@ -1471,7 +1521,17 @@ function createConsoleHub(deps) {
         sendJson(res, 500, { ok: false, error: sttRes?.error || "stt_failed", bridge: resolvedBridge });
         return true;
       }
-      const text = String(sttRes.text || "").trim();
+      const sttText = String(sttRes.text || "").trim();
+      let text = sttText;
+      if (prefixText) {
+        if (!sttText) {
+          text = prefixText;
+        } else if (sttText.startsWith(prefixText)) {
+          text = sttText;
+        } else {
+          text = `${prefixText}${sttText}`;
+        }
+      }
       if (!text) {
         sendJson(res, 200, { ok: true, empty: true, text: "", sttMs: sttRes.elapsedMs || 0, bridge: resolvedBridge });
         return true;
@@ -1484,8 +1544,9 @@ function createConsoleHub(deps) {
         return true;
       }
 
-      // 模式 A 指令级声纹锁：免提唤醒走声纹校验，手机屏幕按住输入栏（source=hold）直接放行避免误拒
-      const vpCheck = skipVoiceprint
+      // 模式 A 指令级声纹锁：免提唤醒走声纹校验，手机屏幕按住输入栏（source=hold）或已校验过的纯前缀续听无新语音时放行
+      const skipVpBecauseVerifiedPrefixOnly = Boolean(prefixText && !sttText);
+      const vpCheck = (skipVoiceprint || skipVpBecauseVerifiedPrefixOnly)
         ? { checked: false, allowed: true, score: 1, threshold: 0 }
         : voiceRuntime.verifyEmbedding(sttRes.embedding, { text, durationSec: sttRes.durationSec || 0 });
       if (vpCheck.checked) {

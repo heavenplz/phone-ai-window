@@ -102,6 +102,7 @@
   .btn.purple { background: #7c3aed; }
   .btn.purple.lit { background: #0284c7; }
   .btn.blue { background: #2563eb; }
+  .btn.tier-auto { background: linear-gradient(135deg, #0d9488, #2563eb); color: #f0fdfa; border: 1px solid rgba(94,234,212,0.55); }
   .btn.tier-low { background: #1e293b; color: #cbd5e1; border: 1px solid rgba(148,163,184,0.28); }
   .btn.tier-mid { background: #1d4ed8; color: #eff6ff; border: 1px solid rgba(96,165,250,0.45); }
   .btn.tier-high { background: #b45309; color: #fef3c7; border: 1px solid rgba(251,191,36,0.5); }
@@ -371,6 +372,16 @@
     position: relative; flex-shrink: 0; background: var(--surface); border-top: 1px solid var(--border);
     padding: 7px 9px calc(8px + env(safe-area-inset-bottom));
   }
+  .scroll-bottom-btn {
+    display: none; position: absolute; right: 10px; bottom: calc(100% + 8px); z-index: 45;
+    padding: 5px 11px; border-radius: 999px; font-size: 11.5px; font-weight: 600;
+    background: rgba(15, 23, 42, 0.92); color: #93c5fd;
+    border: 1px solid rgba(96, 165, 250, 0.45);
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.42);
+    cursor: pointer; touch-action: manipulation;
+  }
+  .scroll-bottom-btn.show { display: inline-flex; align-items: center; gap: 4px; }
+  .scroll-bottom-btn.unread { color: #fef08a; border-color: rgba(250, 204, 21, 0.65); }
   .voice-hud {
     display: none; position: absolute; left: 12px; right: 12px; bottom: calc(100% + 8px); z-index: 50;
     align-items: center; justify-content: center; gap: 10px;
@@ -439,7 +450,7 @@
       <button class="btn green" id="btnRunToggle" onclick="toggleStartStop()">开始</button>
       <button class="btn purple" id="btnScreen" onclick="toggleBlackScreen()">黑屏</button>
       <button class="btn yield-on" id="btnAutoYield" onclick="toggleAutoYield()" title="开：操作手机自动暂停；关：操作手机时继续运行">避让:开</button>
-      <button class="btn tier-low" id="btnTier" onclick="cycleTier()" title="切换模型档位：低(Hydrogen M) / 中(Neon M) / 高(Neon XHigh)">低档</button>
+      <button class="btn tier-auto" id="btnTier" onclick="cycleTier()" title="切换模型档位：自动(智能调度) / 低(Helium 高) / 中(Neon 高) / 高(Carbon 高)">自动</button>
     </div>
 
     <div class="ticker hidden" id="tickerBar" onclick="toggleStepsDrawer()">
@@ -466,6 +477,7 @@
   </div>
 
   <div class="footer">
+    <button type="button" class="scroll-bottom-btn" id="scrollBottomBtn" onclick="jumpToBottom()">↓ 到底部</button>
     <div class="sel-bar" id="selBar">
       <span class="sel-bar-info" id="selBarInfo">已选 0 字</span>
       <button type="button" class="sel-bar-btn primary" onmousedown="event.preventDefault()" ontouchstart="event.preventDefault(); copyCurrentSelection();" onclick="copyCurrentSelection()">复制所选</button>
@@ -536,6 +548,11 @@ let renderedIds = new Set();
 let messageTextMap = new Map();
 let voiceReplyMode = localStorage.getItem("console_voice_reply_mode") || "voice"; // "voice" | "all" | "off"
 if (!["voice", "all", "off"].includes(voiceReplyMode)) voiceReplyMode = "voice";
+let startedBaselineReady = false;
+let lastObservedStartedAt = "";
+let prevObservedStatus = "idle";
+let finishedBaselineReady = false;
+let lastObservedFinishedAt = "";
 let activeSpeakMsgId = "";
 let browserSpeakAudio = null;
 let pendingImages = []; // [{ name, dataUrl }]
@@ -603,7 +620,7 @@ function renderMarkdown(text) {
     return `\u0000IC${idx}\u0000`;
   });
   s = s.replace(/\*\*([^*\n]+)\*\*/g, "<b>$1</b>");
-  s = s.replace(/==([^\s=](?:[^\n]*?[^\s=])?)==/g, '<span class="hl-red">$1</span>');
+  s = s.replace(/==\s*((?:(?!==)[^\n])+?)\s*==/g, '<span class="hl-red">$1</span>');
   s = s.replace(/&lt;red&gt;([^<\n]+)&lt;\/red&gt;/gi, '<span class="hl-red">$1</span>');
   s = s.replace(/(¥\d+(?:,\d{3})*(?:\.\d+)?|\d+(?:\.\d+)?元)/g, '<span class="hl-price">$1</span>');
   s = s.replace(/(已完成|已发送|已回复|已改价|已恢复|成功)/g, '<span class="hl-ok">$1</span>');
@@ -680,24 +697,104 @@ window.__onWindowRestored = function() {
   if (state.blackScreen && state.blackScreen.active) {
     syncLitIfNeeded(state.blackScreen);
   }
-  loadState(false).then((snap) => {
+  loadState(false, { preserveScroll: true }).then((snap) => {
     if (snap && snap.blackScreen && snap.blackScreen.active) {
       syncLitIfNeeded(snap.blackScreen);
     }
     syncNativeFloat(state.activeTask?.currentStep || "待机");
-    scrollBottom();
+    if (autoScrollPinned) scrollBottom(false);
   });
   if (!sse || sse.readyState === EventSource.CLOSED || sseSessionId !== currentSessionId) {
     connectSSE();
   }
 };
 
-function scrollBottom() {
-  const el = document.getElementById("chatList");
-  requestAnimationFrame(() => { el.scrollTop = el.scrollHeight; });
+let autoScrollPinned = true;
+let chatProgrammaticScrollAt = 0;
+let lastChatScrollTop = 0;
+let chatHasNewBelow = false;
+let isReplacingMessages = false;
+let chatScrollListenerBound = false;
+
+function isNearBottom(el, threshold = 72) {
+  if (!el) return true;
+  return (el.scrollHeight - el.scrollTop - el.clientHeight) <= threshold;
 }
 
-function appendMessageEl(msg) {
+function updateScrollBottomBtn() {
+  const btn = document.getElementById("scrollBottomBtn");
+  const el = document.getElementById("chatList");
+  if (!btn || !el) return;
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  const show = !autoScrollPinned && dist > 120;
+  btn.classList.toggle("show", show);
+  btn.classList.toggle("unread", show && chatHasNewBelow);
+  btn.textContent = chatHasNewBelow ? "↓ 有新消息" : "↓ 到底部";
+}
+
+function bindChatScrollListener() {
+  if (chatScrollListenerBound) return;
+  const el = document.getElementById("chatList");
+  if (!el) return;
+  chatScrollListenerBound = true;
+  const releaseProgrammatic = () => {
+    chatProgrammaticScrollAt = 0;
+  };
+  el.addEventListener("touchstart", releaseProgrammatic, { passive: true });
+  el.addEventListener("pointerdown", releaseProgrammatic, { passive: true });
+  el.addEventListener("wheel", releaseProgrammatic, { passive: true });
+  el.addEventListener("scroll", () => {
+    if (isReplacingMessages) return;
+    const cur = el.scrollTop;
+    const now = Date.now();
+    const inProgrammatic = now - chatProgrammaticScrollAt < 220;
+    if (inProgrammatic && cur >= lastChatScrollTop - 2) {
+      lastChatScrollTop = cur;
+      updateScrollBottomBtn();
+      return;
+    }
+    if (cur < lastChatScrollTop - 2) {
+      autoScrollPinned = false;
+    } else if (isNearBottom(el, 60)) {
+      autoScrollPinned = true;
+      chatHasNewBelow = false;
+    }
+    lastChatScrollTop = cur;
+    updateScrollBottomBtn();
+  }, { passive: true });
+}
+
+function scrollBottom(force = false) {
+  const el = document.getElementById("chatList");
+  if (!el) return;
+  bindChatScrollListener();
+  if (!force && !autoScrollPinned) {
+    updateScrollBottomBtn();
+    return;
+  }
+  if (force) {
+    autoScrollPinned = true;
+    chatHasNewBelow = false;
+  }
+  requestAnimationFrame(() => {
+    if (!force && !autoScrollPinned) {
+      updateScrollBottomBtn();
+      return;
+    }
+    chatProgrammaticScrollAt = Date.now();
+    el.scrollTop = el.scrollHeight;
+    lastChatScrollTop = el.scrollTop;
+    updateScrollBottomBtn();
+  });
+}
+
+function jumpToBottom() {
+  scrollBottom(true);
+}
+
+bindChatScrollListener();
+
+function appendMessageEl(msg, opts = {}) {
   if (!msg || !msg.id) return;
   if (msg.sessionId && msg.sessionId !== currentSessionId) return;
   if (renderedIds.has(msg.id)) return;
@@ -728,8 +825,14 @@ function appendMessageEl(msg) {
     }</details>`;
   }
   if (msg.role !== "system") {
-    const tierNames = { low: "低档", mid: "中档", high: "高档" };
-    const tierTag = msg.tier && tierNames[msg.tier] ? `<span>${tierNames[msg.tier]}</span>` : "";
+    const tierNames = { auto: "自动", low: "低档", mid: "中档", high: "高档" };
+    let tierTag = "";
+    if (msg.modelLabel) {
+      const prefix = msg.tier === "auto" ? "自动·" : (tierNames[msg.tier] ? `${tierNames[msg.tier]}·` : "");
+      tierTag = `<span title="${esc(msg.routeReason || "")}">${esc(prefix + msg.modelLabel)}</span>`;
+    } else if (msg.tier && tierNames[msg.tier]) {
+      tierTag = `<span>${tierNames[msg.tier]}</span>`;
+    }
     const tag = msg.engine ? `<span>${esc(msg.engine)}</span>` : "";
     let actions = "";
     if (msg.text) {
@@ -749,7 +852,16 @@ function appendMessageEl(msg) {
   const list = document.getElementById("chatList");
   const working = document.getElementById("workingCard");
   list.insertBefore(div, working);
-  scrollBottom();
+  if (!opts.skipScroll) {
+    if (opts.forceScroll) {
+      scrollBottom(true);
+    } else if (autoScrollPinned) {
+      scrollBottom(false);
+    } else if (msg.role === "assistant" || msg.role === "user") {
+      chatHasNewBelow = true;
+      updateScrollBottomBtn();
+    }
+  }
 }
 
 function clearRenderedMessages() {
@@ -763,6 +875,35 @@ function clearRenderedMessages() {
 
 function renderState(snap) {
   if (!snap) return;
+  const incomingStartedAt = typeof snap.lastStartedAt === "string"
+    ? snap.lastStartedAt.trim()
+    : (snap.activeTask && typeof snap.activeTask.startedAt === "string" ? snap.activeTask.startedAt.trim() : "");
+  const nextStatus = typeof snap.status === "string" ? snap.status : state.status;
+  if (startedBaselineReady) {
+    if (incomingStartedAt && incomingStartedAt !== lastObservedStartedAt) {
+      lastObservedStartedAt = incomingStartedAt;
+      if (window.AndroidFloat && typeof window.AndroidFloat.onTaskStarted === "function") {
+        try { window.AndroidFloat.onTaskStarted(incomingStartedAt); } catch {}
+      }
+    } else if (!incomingStartedAt && prevObservedStatus !== "running" && nextStatus === "running") {
+      const fallbackKey = `run_${Math.floor(Date.now() / 4000)}`;
+      if (fallbackKey !== lastObservedStartedAt) {
+        lastObservedStartedAt = fallbackKey;
+        if (window.AndroidFloat && typeof window.AndroidFloat.onTaskStarted === "function") {
+          try { window.AndroidFloat.onTaskStarted(fallbackKey); } catch {}
+        }
+      }
+    }
+  }
+  prevObservedStatus = nextStatus || prevObservedStatus;
+
+  const incomingFinAt = typeof snap.lastFinishedAt === "string" ? snap.lastFinishedAt.trim() : "";
+  if (finishedBaselineReady && incomingFinAt && incomingFinAt !== lastObservedFinishedAt) {
+    lastObservedFinishedAt = incomingFinAt;
+    if (window.AndroidFloat && typeof window.AndroidFloat.onTaskFinished === "function") {
+      try { window.AndroidFloat.onTaskFinished(incomingFinAt); } catch {}
+    }
+  }
   state = { ...state, ...snap };
 
   const pill = document.getElementById("statusPill");
@@ -802,9 +943,9 @@ function renderState(snap) {
     renderQuota(state.quota);
   }
 
-  // Tier button (低 / 中 / 高) — 始终以当前选中的会话为准，不被其他会话的广播覆盖
+  // Tier button (自动 / 低 / 中 / 高) — 始终以当前选中的会话为准，不被其他会话的广播覆盖
   const curSess = (Array.isArray(state.sessions) ? state.sessions.find(s => s.id === currentSessionId) : null) || state.session;
-  const tier = (curSess && curSess.tier) || "low";
+  const tier = (curSess && curSess.tier) || "auto";
   renderTierButton(tier);
 
   // Black screen button
@@ -849,9 +990,14 @@ function renderState(snap) {
     const wsEl = document.getElementById("workingStream");
     wsEl.style.display = stream ? "block" : "none";
     wsEl.textContent = stream;
-    scrollBottom();
+    if (autoScrollPinned) {
+      scrollBottom(false);
+    } else {
+      updateScrollBottomBtn();
+    }
   } else {
     wc.classList.remove("show");
+    updateScrollBottomBtn();
   }
 
   // 若当前会话已在别处被删除，自动回退主控制窗
@@ -872,8 +1018,9 @@ function renderSteps(steps) {
     drawer.innerHTML = `<div class="step-line">暂无执行步骤</div>`;
     return;
   }
+  const stick = isNearBottom(drawer, 40);
   drawer.innerHTML = steps.map(s => `<div class="step-line">${esc(fmtTime(s.ts))} · ${esc(s.text)}</div>`).join("");
-  drawer.scrollTop = drawer.scrollHeight;
+  if (stick) drawer.scrollTop = drawer.scrollHeight;
 }
 
 function toggleStepsDrawer() {
@@ -971,9 +1118,10 @@ function renderPhone(phone) {
   }
 }
 
-async function loadState(includePhone = false) {
+async function loadState(includePhone = false, opts = {}) {
   const seq = ++loadSeq;
   const targetSid = currentSessionId;
+  const preserveScroll = Boolean(opts.preserveScroll);
   if (loadAbortController) {
     try { loadAbortController.abort(); } catch {}
   }
@@ -990,9 +1138,42 @@ async function loadState(includePhone = false) {
       snap = await api(url, null, "GET", { timeoutMs: 6000, signal: ctrl.signal });
     }
     if (seq !== loadSeq || targetSid !== currentSessionId) return null;
-    clearRenderedMessages();
-    (snap.messages || []).forEach(appendMessageEl);
+    const chatEl = document.getElementById("chatList");
+    const wasPinned = autoScrollPinned;
+    const prevTop = chatEl ? chatEl.scrollTop : 0;
+    isReplacingMessages = true;
+    try {
+      clearRenderedMessages();
+      (snap.messages || []).forEach(m => appendMessageEl(m, { skipScroll: true }));
+    } finally {
+      isReplacingMessages = false;
+    }
+    if (preserveScroll && !wasPinned && chatEl) {
+      chatProgrammaticScrollAt = Date.now();
+      chatEl.scrollTop = prevTop;
+      lastChatScrollTop = chatEl.scrollTop;
+      updateScrollBottomBtn();
+    } else {
+      scrollBottom(true);
+    }
     stopAutoReconnect();
+    if (!startedBaselineReady) {
+      startedBaselineReady = true;
+      lastObservedStartedAt = typeof snap.lastStartedAt === "string"
+        ? snap.lastStartedAt.trim()
+        : (snap.activeTask && typeof snap.activeTask.startedAt === "string" ? snap.activeTask.startedAt.trim() : "");
+      prevObservedStatus = String(snap.status || "idle");
+      if (window.AndroidFloat && typeof window.AndroidFloat.syncStartedBaseline === "function") {
+        try { window.AndroidFloat.syncStartedBaseline(lastObservedStartedAt); } catch {}
+      }
+    }
+    if (!finishedBaselineReady) {
+      finishedBaselineReady = true;
+      lastObservedFinishedAt = typeof snap.lastFinishedAt === "string" ? snap.lastFinishedAt.trim() : "";
+      if (window.AndroidFloat && typeof window.AndroidFloat.syncFinishedBaseline === "function") {
+        try { window.AndroidFloat.syncFinishedBaseline(lastObservedFinishedAt); } catch {}
+      }
+    }
     renderState(snap);
     if (snap.phone) renderPhone(snap.phone);
     return snap;
@@ -1032,7 +1213,7 @@ async function tryAutoRecover() {
   if (autoReconnectInFlight) return;
   autoReconnectInFlight = true;
   try {
-    const snap = await loadState(true);
+    const snap = await loadState(true, { preserveScroll: true });
     if (snap) {
       stopAutoReconnect();
       connectSSE();
@@ -1229,7 +1410,7 @@ async function sendChat(interrupt = false) {
       interrupt,
       voiceReply: voiceReplyMode === "all"
     });
-    if (res.userMessage) appendMessageEl(res.userMessage);
+    if (res.userMessage) appendMessageEl(res.userMessage, { forceScroll: true });
     if (res.state) renderState(res.state);
   } catch (err) {
     // 断线发送失败时保留输入内容不丢失，并自动触发重连
@@ -1259,17 +1440,21 @@ async function doStart() {
 async function doStop() {
   try { renderState(await api("/api/console/stop", { sessionId: currentSessionId })); } catch (e) { alert(e.message); }
 }
-function fmtResetTime(iso) {
+let lastQuotaData = null;
+
+function fmtResetCountdown(iso, label = "") {
   if (!iso) return "";
   try {
     const d = new Date(iso);
     if (Number.isNaN(d.getTime())) return "";
-    const pad = (n) => String(n).padStart(2, "0");
-    const now = new Date();
-    const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
-    return sameDay
-      ? `${pad(d.getHours())}:${pad(d.getMinutes())}`
-      : `${pad(d.getMonth() + 1)}/${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
+    const diffMs = d.getTime() - Date.now();
+    if (diffMs <= 0) return `即将${label}重置`;
+    if (diffMs < 3600000) {
+      const mins = Math.max(1, Math.ceil(diffMs / 60000));
+      return `${mins}分钟后${label}重置`;
+    }
+    const hours = Math.max(1, Math.round(diffMs / 3600000));
+    return `${hours}小时后${label}重置`;
   } catch { return ""; }
 }
 
@@ -1278,24 +1463,23 @@ function renderQuota(q) {
   const detail = document.getElementById("quotaDetail");
   if (!pill) return;
   if (!q || !q.ok) {
+    lastQuotaData = null;
     pill.className = "quota-pill";
     pill.textContent = "✦ Gemini 余量(点刷新)";
     if (detail) detail.textContent = q && q.error ? `获取用量失败：${q.error}` : "点击上方胶囊刷新 Gemini 剩余额度";
     return;
   }
+  lastQuotaData = q;
   const h5 = q.fiveHourRemaining;
   const wk = q.weeklyRemaining;
-  const h5Reset = fmtResetTime(q.fiveHourResetAt);
-  const wkReset = fmtResetTime(q.weeklyResetAt);
+  const wkResetHeader = fmtResetCountdown(q.weeklyResetAt, "周");
+  const wkResetDetail = fmtResetCountdown(q.weeklyResetAt);
   const parts = [];
   if (h5 !== null && h5 !== undefined) parts.push(`5h ${h5}%`);
   if (wk !== null && wk !== undefined) parts.push(`周 ${wk}%`);
   const minPct = Math.min(h5 ?? 100, wk ?? 100);
   const shortText = parts.join(" · ");
-  const resetParts = [];
-  if (h5Reset) resetParts.push(`5h ${h5Reset}`);
-  if (wkReset) resetParts.push(`周 ${wkReset}`);
-  const resetShort = resetParts.length > 0 ? `重置 ${resetParts.join(" · ")}` : "";
+  const resetShort = wkResetHeader;
   pill.className = `quota-pill ${minPct < 15 ? "low" : minPct < 40 ? "warn" : "ok"}`;
   pill.textContent = `✦ ${shortText || "余量正常"}`;
   if (window.AndroidFloat) {
@@ -1311,10 +1495,10 @@ function renderQuota(q) {
   if (detail) {
     const dParts = [];
     if (h5 !== null && h5 !== undefined) {
-      dParts.push(`5h剩余 ${h5}%${h5Reset ? `（${h5Reset}重置）` : ""}`);
+      dParts.push(`5h剩余 ${h5}%`);
     }
     if (wk !== null && wk !== undefined) {
-      dParts.push(`周剩余 ${wk}%${wkReset ? `（${wkReset}重置）` : ""}`);
+      dParts.push(`周剩余 ${wk}%${wkResetDetail ? `（${wkResetDetail}）` : ""}`);
     }
     detail.textContent = dParts.join(" · ") || "Gemini 额度正常";
     if (dParts.length > 0) detail.classList.add("open");
@@ -1351,8 +1535,9 @@ async function toggleBlackScreen() {
 function renderTierButton(tier) {
   const btn = document.getElementById("btnTier");
   if (!btn) return;
-  const t = (tier === "mid" || tier === "high") ? tier : "low";
+  const t = (tier === "low" || tier === "mid" || tier === "high") ? tier : "auto";
   const cfg = {
+    auto: { cls: "btn tier-auto", label: "自动" },
     low:  { cls: "btn tier-low",  label: "低档" },
     mid:  { cls: "btn tier-mid",  label: "中档" },
     high: { cls: "btn tier-high", label: "高档" }
@@ -1361,12 +1546,22 @@ function renderTierButton(tier) {
   btn.textContent = cfg.label;
 }
 async function cycleTier() {
-  const cur = (state.session && state.session.tier) || "low";
-  const next = cur === "low" ? "mid" : cur === "mid" ? "high" : "low";
+  const cur = (state.session && state.session.tier) || "auto";
+  const order = ["auto", "low", "mid", "high"];
+  const next = order[(order.indexOf(cur) + 1) % order.length];
+  const hints = {
+    auto: ["智能调度：已开启", "按任务复杂度自动切换 Helium / Neon / Carbon"],
+    low:  ["低档：Helium 高", "极速省额度，适合日常操机与快查"],
+    mid:  ["中档：Neon 高", "全能均衡，适合对比规划与写代码"],
+    high: ["高档：Carbon 高", "深度长程推理，适合复杂重构与排错"]
+  };
   renderTierButton(next);
   try {
     const res = await api("/api/console/tier", { sessionId: currentSessionId, tier: next });
     if (res.state) renderState(res.state);
+    if (typeof showVoiceHud === "function" && hints[next]) {
+      showVoiceHud(next === "auto" ? "ok" : "info", hints[next][0], hints[next][1], 1800);
+    }
   } catch (e) {
     renderTierButton(cur);
     alert("切换档位失败: " + e.message);
@@ -1491,7 +1686,7 @@ async function switchSession(id) {
   // 立即更新选中态与档位按钮，无需等网络返回
   renderSessions();
   const picked = (state.sessions || []).find(s => s.id === id);
-  if (picked) renderTierButton(picked.tier || "low");
+  if (picked) renderTierButton(picked.tier || "auto");
   await loadState(false);
   if (!sse || sse.readyState === EventSource.CLOSED || sseSessionId !== currentSessionId) {
     connectSSE();
@@ -1580,7 +1775,7 @@ function notifyNativeSelectionActive(active) {
 
 function cleanTextForCopy(raw) {
   return String(raw || "")
-    .replace(/==([^\s=](?:[^\n]*?[^\s=])?)==/g, "$1")
+    .replace(/==\s*((?:(?!==)[^\n])+?)\s*==/g, "$1")
     .replace(/<red>([^<\n]+)<\/red>/gi, "$1")
     .trim();
 }
@@ -1795,7 +1990,7 @@ composer.addEventListener("focus", () => {
   if (window.AndroidFloat && typeof window.AndroidFloat.onInputFocus === "function") {
     try { window.AndroidFloat.onInputFocus(); } catch {}
   }
-  setTimeout(scrollBottom, 240);
+  if (autoScrollPinned) setTimeout(() => scrollBottom(false), 240);
 });
 composer.addEventListener("input", () => {
   composer.style.height = "auto";
@@ -1819,6 +2014,7 @@ syncActiveSessionToNative();
 loadState(true).then(() => { connectSSE(); refreshQuota(false); });
 setInterval(refreshPhone, 30000);
 setInterval(() => refreshQuota(false), 300000);
+setInterval(() => { if (lastQuotaData && lastQuotaData.ok) renderQuota(lastQuotaData); }, 60000);
 </script>
 </body>
 </html>

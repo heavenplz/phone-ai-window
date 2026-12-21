@@ -25,17 +25,21 @@ import android.os.Build;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.ActionMode;
 import android.view.ContextThemeWrapper;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.Menu;
 import android.view.MenuInflater;
 import android.view.MenuItem;
 import android.view.MotionEvent;
+import android.view.Surface;
+import android.view.VelocityTracker;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
@@ -60,6 +64,7 @@ import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -72,6 +77,9 @@ public class FloatingWindowService extends Service {
     public static final String ACTION_VOICE_TALK = "com.quanquan.phoneaiwindow.VOICE_TALK";
     public static final String ACTION_ENABLE_WAKE = "com.quanquan.phoneaiwindow.ENABLE_WAKE";
     public static final String ACTION_DISABLE_WAKE = "com.quanquan.phoneaiwindow.DISABLE_WAKE";
+    public static final String ACTION_TEST_WAKE_CHIME = "com.quanquan.phoneaiwindow.TEST_WAKE_CHIME";
+    public static final String ACTION_TEST_START_CHIME = "com.quanquan.phoneaiwindow.TEST_START_CHIME";
+    public static final String ACTION_TEST_DONE_CHIME = "com.quanquan.phoneaiwindow.TEST_DONE_CHIME";
 
     private static final String CHANNEL_ID = "phone_ai_window_channel";
     private static final int NOTIF_ID = 4370;
@@ -100,6 +108,7 @@ public class FloatingWindowService extends Service {
 
     private boolean isMinimized = false;
     private boolean isWindowFocusable = true;
+    private volatile long lastRestoreAtMs = 0L;
     private volatile boolean isImeOpen = false;
     private volatile long imeLastClosedAtMs = 0L;
     private volatile boolean isWebSelectionActive = false;
@@ -125,7 +134,12 @@ public class FloatingWindowService extends Service {
     private String seenFinishedAt = "";
     private String lastNotifText = "";
     private String lastSpokenReplyId = "";
+    private String lastChimedStartedAt = "";
+    private String lastChimedFinishedAt = "";
+    private String lastPolledStatus = "";
     private boolean voiceReplyBaselineReady = false;
+    private boolean startChimeBaselineReady = false;
+    private boolean doneChimeBaselineReady = false;
     private volatile boolean pendingVoiceReply = false;
     private volatile VoiceController.State voiceState = VoiceController.State.IDLE;
     private volatile String voiceHint = "";
@@ -144,6 +158,7 @@ public class FloatingWindowService extends Service {
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
+        lastRestoreAtMs = System.currentTimeMillis();
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         mainHandler = new Handler(Looper.getMainLooper());
         refreshScreenSize();
@@ -194,6 +209,18 @@ public class FloatingWindowService extends Service {
             setWakeWordMode(false);
             return START_STICKY;
         }
+        if (ACTION_TEST_WAKE_CHIME.equals(action)) {
+            if (voiceController != null) voiceController.playTestChime(VoiceController.ChimeType.WAKE);
+            return START_STICKY;
+        }
+        if (ACTION_TEST_START_CHIME.equals(action)) {
+            if (voiceController != null) voiceController.playTestChime(VoiceController.ChimeType.START);
+            return START_STICKY;
+        }
+        if (ACTION_TEST_DONE_CHIME.equals(action)) {
+            if (voiceController != null) voiceController.playTestChime(VoiceController.ChimeType.DONE);
+            return START_STICKY;
+        }
         if (reload) {
             if (webView != null) {
                 activeBaseUrl = "";
@@ -216,6 +243,7 @@ public class FloatingWindowService extends Service {
     public void onDestroy() {
         super.onDestroy();
         if (activeInstance == this) activeInstance = null;
+        HomeCollapseAccessibilityService.syncExpandedState(false);
         if (closeConfirmDialog != null) {
             try { closeConfirmDialog.dismiss(); } catch (Throwable ignored) {}
             closeConfirmDialog = null;
@@ -253,20 +281,41 @@ public class FloatingWindowService extends Service {
     }
 
     private void refreshScreenSize() {
+        int bw = 0;
+        int bh = 0;
         if (Build.VERSION.SDK_INT >= 30 && windowManager != null) {
             try {
                 WindowMetrics wm = windowManager.getCurrentWindowMetrics();
                 Rect b = wm.getBounds();
                 if (b.width() > 0 && b.height() > 0) {
-                    screenW = Math.max(720, b.width());
-                    screenH = Math.max(1280, b.height());
-                    return;
+                    bw = b.width();
+                    bh = b.height();
                 }
             } catch (Throwable ignored) {}
         }
-        DisplayMetrics dm = getResources().getDisplayMetrics();
-        screenW = Math.max(720, dm.widthPixels);
-        screenH = Math.max(1280, dm.heightPixels);
+        if (bw <= 0 || bh <= 0) {
+            DisplayMetrics dm = getResources().getDisplayMetrics();
+            bw = dm.widthPixels;
+            bh = dm.heightPixels;
+        }
+        // Guard against transient landscape WindowMetrics when the screen is actually portrait (0/180)
+        int shortSide = Math.min(bw, bh);
+        int longSide = Math.max(bw, bh);
+        boolean portraitDisplay = true;
+        try {
+            Display d = windowManager != null ? windowManager.getDefaultDisplay() : null;
+            if (d != null) {
+                int rot = d.getRotation();
+                portraitDisplay = (rot == Surface.ROTATION_0 || rot == Surface.ROTATION_180);
+            }
+        } catch (Throwable ignored) {}
+        if (portraitDisplay) {
+            screenW = Math.max(720, shortSide);
+            screenH = Math.max(1280, longSide);
+        } else {
+            screenW = Math.max(1280, longSide);
+            screenH = Math.max(720, shortSide);
+        }
     }
 
     private int dp(int v) {
@@ -533,6 +582,90 @@ public class FloatingWindowService extends Service {
         voiceController.speakRemoteReply(audioUrl, spokenText, expectFollowUp);
     }
 
+    private boolean isScreenInteractive() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm == null || pm.isInteractive();
+        } catch (Throwable ignored) {
+            return true;
+        }
+    }
+
+    private long parseIsoTimeMs(String iso) {
+        if (iso == null || iso.trim().isEmpty()) return 0L;
+        try {
+            return Instant.parse(iso.trim()).toEpochMilli();
+        } catch (Throwable ignored) {
+            return 0L;
+        }
+    }
+
+    private void syncTaskStartedBaseline(String startAt) {
+        startChimeBaselineReady = true;
+        if (startAt != null && !startAt.trim().isEmpty()) {
+            String clean = startAt.trim();
+            lastChimedStartedAt = clean;
+            AppConfig.markChimedStartedAt(this, clean);
+        }
+    }
+
+    private void handleTaskStarted(String startAt, boolean allowChime) {
+        if (startAt == null || startAt.trim().isEmpty()) return;
+        String clean = startAt.trim();
+        if (!startChimeBaselineReady) {
+            startChimeBaselineReady = true;
+            lastChimedStartedAt = clean;
+            AppConfig.markChimedStartedAt(this, clean);
+            return;
+        }
+        if (clean.equals(lastChimedStartedAt) || AppConfig.hasChimedStartedAt(this, clean)) {
+            lastChimedStartedAt = clean;
+            return;
+        }
+        lastChimedStartedAt = clean;
+        AppConfig.markChimedStartedAt(this, clean);
+        if (!allowChime || voiceController == null) return;
+        // 若刚通过语音指令提交已响过「开始执行音」，跳过重复提示
+        if (voiceController.wasStartChimePlayedRecently(6500L)) return;
+        long startMs = parseIsoTimeMs(clean);
+        if (startMs > 0L && Math.abs(System.currentTimeMillis() - startMs) > 90_000L) {
+            return;
+        }
+        voiceController.playTaskStartChime();
+    }
+
+    private void syncTaskFinishedBaseline(String finAt) {
+        doneChimeBaselineReady = true;
+        if (finAt != null && !finAt.trim().isEmpty()) {
+            String clean = finAt.trim();
+            lastChimedFinishedAt = clean;
+            AppConfig.markChimedFinishedAt(this, clean);
+        }
+    }
+
+    private void handleTaskFinished(String finAt, boolean allowChime) {
+        if (finAt == null || finAt.trim().isEmpty()) return;
+        String clean = finAt.trim();
+        if (!doneChimeBaselineReady) {
+            doneChimeBaselineReady = true;
+            lastChimedFinishedAt = clean;
+            AppConfig.markChimedFinishedAt(this, clean);
+            return;
+        }
+        if (clean.equals(lastChimedFinishedAt) || AppConfig.hasChimedFinishedAt(this, clean)) {
+            lastChimedFinishedAt = clean;
+            return;
+        }
+        lastChimedFinishedAt = clean;
+        AppConfig.markChimedFinishedAt(this, clean);
+        if (!allowChime || voiceController == null) return;
+        long finMs = parseIsoTimeMs(clean);
+        if (finMs > 0L && Math.abs(System.currentTimeMillis() - finMs) > 90_000L) {
+            return;
+        }
+        voiceController.playTaskDoneChime();
+    }
+
     private void updateNotification(String text) {
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         if (nm != null) {
@@ -666,24 +799,47 @@ public class FloatingWindowService extends Service {
         btnClose.setOnClickListener(v -> confirmStopService());
         titleBar.addView(btnClose, barBtnLp());
 
-        // Dragging on title bar moves the floating window smoothly; tapping refreshes quota
+        // Dragging on title bar moves the floating window smoothly; swiping up minimizes; tapping refreshes quota
         titleBar.setOnTouchListener(new View.OnTouchListener() {
-            int initX, initY;
+            int initX, initY, initSavedY;
             float downX, downY;
             boolean moved;
+            boolean startedNearTop;
+            VelocityTracker velocityTracker;
+
+            private void addRawMovement(MotionEvent e) {
+                if (velocityTracker == null) return;
+                MotionEvent rawEv = MotionEvent.obtain(e);
+                rawEv.setLocation(e.getRawX(), e.getRawY());
+                velocityTracker.addMovement(rawEv);
+                rawEv.recycle();
+            }
+
+            private void recycleTracker() {
+                if (velocityTracker != null) {
+                    velocityTracker.recycle();
+                    velocityTracker = null;
+                }
+            }
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
                 if (expandedParams == null) return false;
-                switch (e.getAction()) {
+                switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
+                        recycleTracker();
+                        velocityTracker = VelocityTracker.obtain();
+                        addRawMovement(e);
                         initX = expandedParams.x;
                         initY = expandedParams.y;
+                        initSavedY = savedWindowY;
                         downX = e.getRawX();
                         downY = e.getRawY();
                         moved = false;
+                        startedNearTop = isImeOpen || initY <= dp(72);
                         return true;
-                    case MotionEvent.ACTION_MOVE:
+                    case MotionEvent.ACTION_MOVE: {
+                        addRawMovement(e);
                         float dx = e.getRawX() - downX;
                         float dy = e.getRawY() - downY;
                         if (Math.hypot(dx, dy) > dp(6)) {
@@ -692,13 +848,34 @@ public class FloatingWindowService extends Service {
                         if (moved) {
                             int nx = initX + (int) dx;
                             int ny = initY + (int) dy;
+                            int minY = isImeOpen ? dp(4) : dp(24);
                             expandedParams.x = Math.max(0, Math.min(screenW - expandedParams.width, nx));
-                            expandedParams.y = Math.max(dp(24), Math.min(screenH - dp(120), ny));
+                            expandedParams.y = Math.max(minY, Math.min(screenH - dp(120), ny));
                             if (!isImeOpen) savedWindowY = expandedParams.y;
                             windowManager.updateViewLayout(expandedContainer, expandedParams);
                         }
                         return true;
-                    case MotionEvent.ACTION_UP:
+                    }
+                    case MotionEvent.ACTION_UP: {
+                        float vy = 0f;
+                        if (velocityTracker != null) {
+                            addRawMovement(e);
+                            velocityTracker.computeCurrentVelocity(1000);
+                            vy = velocityTracker.getYVelocity();
+                            recycleTracker();
+                        }
+                        float dx = e.getRawX() - downX;
+                        float dy = e.getRawY() - downY;
+                        boolean upwardDominant = dy < -dp(36) && Math.abs(dy) > Math.abs(dx) * 1.15f;
+                        boolean flickUp = upwardDominant && vy < -dp(600);
+                        boolean swipeUpFromTop = startedNearTop && dy < -dp(42) && Math.abs(dy) > Math.abs(dx) * 1.15f;
+                        boolean pulledOffTop = upwardDominant && (initY + dy) < -dp(40);
+                        if (moved && (flickUp || swipeUpFromTop || pulledOffTop)) {
+                            if (initSavedY >= 0) savedWindowY = initSavedY;
+                            if (voiceController != null) voiceController.vibrateTick();
+                            minimizeWindow();
+                            return true;
+                        }
                         if (!moved && webView != null && !webViewOnErrorPage) {
                             webView.evaluateJavascript("window.refreshQuota && window.refreshQuota(true)", null);
                             String info = currentQuotaShort;
@@ -709,6 +886,10 @@ public class FloatingWindowService extends Service {
                                 Toast.makeText(FloatingWindowService.this, "刷新算力中…\n" + info, Toast.LENGTH_SHORT).show();
                             }
                         }
+                        return true;
+                    }
+                    case MotionEvent.ACTION_CANCEL:
+                        recycleTracker();
                         return true;
                 }
                 return false;
@@ -1054,6 +1235,9 @@ public class FloatingWindowService extends Service {
         boolean open = viewInsets != null && (viewInsets.isVisible(WindowInsets.Type.ime()) || viewImeBottom > 0);
         boolean wasOpen = isImeOpen;
         isImeOpen = open;
+        if (open && !wasOpen && !isMinimized) {
+            HomeCollapseAccessibilityService.syncExpandedState(true);
+        }
         if (open) {
             int wmImeBottom = 0;
             try {
@@ -1146,6 +1330,7 @@ public class FloatingWindowService extends Service {
             if (webView != null) {
                 webView.evaluateJavascript("window.__onWindowMinimized && window.__onWindowMinimized()", null);
             }
+            HomeCollapseAccessibilityService.syncExpandedState(false);
             refreshVisualBadges();
         });
     }
@@ -1154,6 +1339,7 @@ public class FloatingWindowService extends Service {
         mainHandler.post(() -> {
             if (expandedContainer == null || bubbleContainer == null) return;
             isMinimized = false;
+            lastRestoreAtMs = System.currentTimeMillis();
             isImeOpen = false;
             effectiveImeBottomPx = 0;
             currentUnread = 0;
@@ -1175,6 +1361,7 @@ public class FloatingWindowService extends Service {
             if (webView != null) {
                 webView.evaluateJavascript("window.__onWindowRestored && window.__onWindowRestored()", null);
             }
+            HomeCollapseAccessibilityService.syncExpandedState(true);
             refreshVisualBadges();
         });
     }
@@ -1363,8 +1550,18 @@ public class FloatingWindowService extends Service {
         if (statusPoller != null) return;
         statusPoller = Executors.newSingleThreadScheduledExecutor();
         statusPoller.scheduleWithFixedDelay(() -> {
-            // 首次尚未同步基线、最小化、等待语音播报、或展开但断线/错误页时探测
-            if (voiceReplyBaselineReady && !isMinimized && !pendingVoiceReply && !webViewOnErrorPage && currentPhoneConnected && serverReachable) return;
+            // 首次尚未同步基线、最小化、息屏、任务运行中、等待语音播报、或展开但断线/错误页时探测
+            boolean needPoll = !voiceReplyBaselineReady
+                || !startChimeBaselineReady
+                || !doneChimeBaselineReady
+                || isMinimized
+                || !isScreenInteractive()
+                || "running".equals(currentStatus)
+                || pendingVoiceReply
+                || webViewOnErrorPage
+                || !currentPhoneConnected
+                || !serverReachable;
+            if (!needPoll) return;
             try {
                 String primary = AppConfig.getServerUrl(FloatingWindowService.this);
                 String fallback = getFallbackBaseUrl(primary);
@@ -1387,8 +1584,12 @@ public class FloatingWindowService extends Service {
                     chosenBase = fallback;
                 }
                 String st = json.optString("status", "idle");
+                String startAt = json.optString("lastStartedAt", "");
                 String finAt = json.optString("lastFinishedAt", "");
                 JSONObject activeTask = json.optJSONObject("activeTask");
+                if (startAt.isEmpty() && activeTask != null) {
+                    startAt = activeTask.optString("startedAt", "");
+                }
                 String step = activeTask != null ? activeTask.optString("currentStep", "") : "";
                 JSONObject bs = json.optJSONObject("blackScreen");
                 boolean bsActive = bs != null && bs.optBoolean("active", false);
@@ -1402,12 +1603,26 @@ public class FloatingWindowService extends Service {
                 JSONObject bridgeObj = json.optJSONObject("bridge");
                 final String remoteWakeWord = bridgeObj != null ? bridgeObj.optString("wakeWord", "").trim() : "";
 
+                final String resolvedStartAt = startAt;
                 mainHandler.post(() -> {
                     if (!remoteWakeWord.isEmpty() && AppConfig.setDetectedWakeWord(FloatingWindowService.this, remoteWakeWord)) {
                         refreshVoiceButtons();
                         if (voiceController != null) {
                             voiceController.reloadWakeWordIfChanged();
                         }
+                    }
+                    if (!startChimeBaselineReady) {
+                        syncTaskStartedBaseline(resolvedStartAt);
+                    } else if (!resolvedStartAt.isEmpty()) {
+                        handleTaskStarted(resolvedStartAt, true);
+                    } else if (("idle".equals(lastPolledStatus) || "paused".equals(lastPolledStatus)) && "running".equals(st)) {
+                        handleTaskStarted("poll_" + (System.currentTimeMillis() / 4000L), true);
+                    }
+                    lastPolledStatus = st;
+                    if (!doneChimeBaselineReady) {
+                        syncTaskFinishedBaseline(finAt);
+                    } else if (!finAt.isEmpty()) {
+                        handleTaskFinished(finAt, true);
                     }
                     if (!voiceReplyBaselineReady) {
                         voiceReplyBaselineReady = true;
@@ -1569,6 +1784,40 @@ public class FloatingWindowService extends Service {
         }
 
         @JavascriptInterface
+        public void syncStartedBaseline(String startedAt) {
+            mainHandler.post(() -> {
+                if (!startChimeBaselineReady) {
+                    syncTaskStartedBaseline(startedAt);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void onTaskStarted(String startedAt) {
+            mainHandler.post(() -> {
+                startChimeBaselineReady = true;
+                handleTaskStarted(startedAt, true);
+            });
+        }
+
+        @JavascriptInterface
+        public void syncFinishedBaseline(String finishedAt) {
+            mainHandler.post(() -> {
+                if (!doneChimeBaselineReady) {
+                    syncTaskFinishedBaseline(finishedAt);
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void onTaskFinished(String finishedAt) {
+            mainHandler.post(() -> {
+                doneChimeBaselineReady = true;
+                handleTaskFinished(finishedAt, true);
+            });
+        }
+
+        @JavascriptInterface
         public void onVoiceReply(String replyId, String audioUrl, String spokenText, boolean expectFollowUp) {
             onVoiceReplyV2(replyId, audioUrl, spokenText, expectFollowUp, 0L);
         }
@@ -1713,6 +1962,29 @@ public class FloatingWindowService extends Service {
         if (svc != null && svc.voiceController != null) {
             svc.voiceController.setPausedForEnroll(paused);
         }
+    }
+
+    public static boolean isCurrentlyExpanded() {
+        FloatingWindowService svc = activeInstance;
+        return svc != null && !svc.isMinimized;
+    }
+
+    public static boolean minimizeIfExpandedFromHome(String reason) {
+        FloatingWindowService svc = activeInstance;
+        if (svc == null) return false;
+        if (svc.isMinimized) return false;
+        long now = System.currentTimeMillis();
+        // 防误关：刚展开 AI 窗 600ms 内忽略 Launcher 自身的过渡事件
+        if (now - svc.lastRestoreAtMs < 600L) return false;
+        svc.minimizeWindow();
+        return true;
+    }
+
+    public static boolean minimizeIfExpandedFromBottomBar(String reason) {
+        FloatingWindowService svc = activeInstance;
+        if (svc == null || svc.isMinimized) return false;
+        svc.minimizeWindow();
+        return true;
     }
 
     public static void deliverPickedImages(List<String> dataUrls) {

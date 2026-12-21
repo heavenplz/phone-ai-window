@@ -3,7 +3,15 @@ const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
-const { runGeminiPrompt, createGeminiWorkerPool, parseGeminiUsageOutput } = require("../gemini-runner");
+const {
+  DEFAULT_GEMINI_TIER_MODELS,
+  formatGeminiModelLabel,
+  classifyGeminiTaskTier,
+  resolveGeminiRouting,
+  runGeminiPrompt,
+  createGeminiWorkerPool,
+  parseGeminiUsageOutput
+} = require("../gemini-runner");
 
 async function fakeCli(t, body) {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "feishu-agy-test-"));
@@ -144,4 +152,121 @@ test("createGeminiWorkerPool prewarms, reuses one agy process across turns, and 
   assert.equal(r4.ok, true);
   assert.equal(r4.output, "T1:FULL_HIGH");
   assert.equal(r4.reusedSession, false);
+});
+
+test("classifyGeminiTaskTier & resolveGeminiRouting route by complexity, images, overrides, and continuation", () => {
+  assert.equal(formatGeminiModelLabel("gemini-helium-high"), "Helium 高");
+  assert.equal(formatGeminiModelLabel("gemini-4-neon-high"), "Neon 高");
+  assert.equal(formatGeminiModelLabel("gemini-4-carbon-high"), "Carbon 高");
+  assert.equal(formatGeminiModelLabel("gemini-pro-orchestrator-neon"), "协同(Neon)");
+
+  // Lightweight everyday commands -> low (Helium High)
+  for (const text of ["查一下明天厦门的天气", "回复闲鱼", "海海高速是从哪里到哪", "开始播放一点二五速度", "把地址发给老婆"]) {
+    const r = resolveGeminiRouting({ tier: "auto", text });
+    assert.equal(r.resolvedTier, "low", `expected low for: ${text}`);
+    assert.equal(r.model, DEFAULT_GEMINI_TIER_MODELS.low);
+    assert.equal(r.modelLabel, "Helium 高");
+  }
+
+  // Medium analytical / comparison / coding / images -> mid (Neon High)
+  for (const text of [
+    "对比一下 Neon 和 Carbon 还有新出的 Helium",
+    "把厦门前三十景点排个序",
+    "帮我找淘宝和拼多多好评多的沙茶酱",
+    "帮我改代码加上智能调度",
+    "对比一下高档和低档的区别"
+  ]) {
+    const r = resolveGeminiRouting({ tier: "auto", text });
+    assert.equal(r.resolvedTier, "mid", `expected mid for: ${text}`);
+    assert.equal(r.model, DEFAULT_GEMINI_TIER_MODELS.mid);
+    assert.equal(r.modelLabel, "Neon 高");
+  }
+
+  // Images -> at least mid
+  const imgRoute = resolveGeminiRouting({ tier: "auto", text: "", images: [{ path: "/tmp/a.png" }] });
+  assert.equal(imgRoute.resolvedTier, "mid");
+  assert.equal(imgRoute.reason, "图文分析");
+
+  // Heavy deep reasoning -> high (Carbon High)
+  for (const text of [
+    "深度分析一下我的期权策略和资产配置底层风险结构",
+    "彻底重构一下系统架构并排查死锁根因",
+    "请帮我做一次完整的安全审计和代码审查"
+  ]) {
+    const r = resolveGeminiRouting({ tier: "auto", text });
+    assert.equal(r.resolvedTier, "high", `expected high for: ${text}`);
+    assert.equal(r.model, DEFAULT_GEMINI_TIER_MODELS.high);
+    assert.equal(r.modelLabel, "Carbon 高");
+  }
+
+  // Short continuation inherits previousTier
+  const contMid = resolveGeminiRouting({ tier: "auto", text: "1", previousTier: "mid" });
+  assert.equal(contMid.resolvedTier, "mid");
+  assert.equal(contMid.reason, "承接上轮");
+  const contHigh = resolveGeminiRouting({ tier: "auto", text: "继续吧", previousTier: "high" });
+  assert.equal(contHigh.resolvedTier, "high");
+
+  // Explicit overrides
+  assert.equal(classifyGeminiTaskTier({ text: "用高档帮我查一下" }).tier, "high");
+  assert.equal(classifyGeminiTaskTier({ text: "用低档帮我总结一下" }).tier, "low");
+  assert.equal(classifyGeminiTaskTier({ text: "切中档处理" }).tier, "mid");
+
+  // Manual tier bypasses classifier
+  const manual = resolveGeminiRouting({ tier: "low", text: "彻底重构一下系统架构" });
+  assert.equal(manual.isAuto, false);
+  assert.equal(manual.resolvedTier, "low");
+  assert.equal(manual.model, DEFAULT_GEMINI_TIER_MODELS.low);
+});
+
+test("createGeminiWorkerPool keeps multi-model hot standbys for zero-cold-start switching", async (t) => {
+  const options = await fakeCli(t, `
+    const fs = require("node:fs");
+    const rl = require("node:readline").createInterface({ input: process.stdin });
+    const mIdx = process.argv.indexOf("--model");
+    const mdl = mIdx !== -1 ? process.argv[mIdx + 1] : "default";
+    fs.appendFileSync("spawns.log", mdl + "\\n");
+    let turn = 0;
+    rl.on("line", (line) => {
+      if (!line.trim()) return;
+      const msg = JSON.parse(line);
+      turn += 1;
+      console.log(JSON.stringify({ event: "result", result: { status: "SUCCESS", response: mdl + "#" + turn + ":" + msg.message.content } }));
+    });
+  `);
+  const pool = createGeminiWorkerPool({
+    bin: options.bin,
+    cwd: options.cwd,
+    model: "gemini-helium-high",
+    prewarmModels: ["gemini-helium-high", "gemini-4-neon-high"],
+    idleTtlMs: 30000,
+    prewarmStandby: true
+  });
+  t.after(() => pool.disposeAll());
+
+  assert.equal(pool.prewarm(), true);
+  await new Promise((r) => setTimeout(r, 100));
+  assert.deepEqual(pool.getStats().standbyModels.sort(), ["gemini-4-neon-high", "gemini-helium-high"]);
+
+  // Turn 1: Helium grabs prewarmed standby
+  const r1 = await pool.runTurn({ sessionKey: "console:main", model: "gemini-helium-high", prompt: "FULL_1", warmPrompt: "WARM_1", timeoutMs: 5000 });
+  assert.equal(r1.ok, true);
+  assert.equal(r1.reusedStandby, true);
+  assert.equal(r1.output, "gemini-helium-high#1:FULL_1");
+
+  // Turn 2: Switch to Neon grabs prewarmed Neon standby (0 cold start) and receives full history prompt
+  const r2 = await pool.runTurn({ sessionKey: "console:main", model: "gemini-4-neon-high", prompt: "FULL_2", warmPrompt: "WARM_2", timeoutMs: 5000 });
+  assert.equal(r2.ok, true);
+  assert.equal(r2.reusedStandby, true);
+  assert.equal(r2.reusedSession, false);
+  assert.equal(r2.output, "gemini-4-neon-high#1:FULL_2");
+
+  // Wait for background replenishment of Helium standby
+  await new Promise((r) => setTimeout(r, 800));
+  assert.ok(pool.getStats().standbyModels.includes("gemini-helium-high"));
+
+  // Turn 3: Switch back to Helium grabs replenished standby (0 cold start) and receives full prompt (no stale context)
+  const r3 = await pool.runTurn({ sessionKey: "console:main", model: "gemini-helium-high", prompt: "FULL_3", warmPrompt: "WARM_3", timeoutMs: 5000 });
+  assert.equal(r3.ok, true);
+  assert.equal(r3.reusedStandby, true);
+  assert.equal(r3.output, "gemini-helium-high#1:FULL_3");
 });

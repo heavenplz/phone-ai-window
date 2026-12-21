@@ -22,7 +22,7 @@ function cleanSpeechFragment(text) {
   s = s.replace(/(?:https?|file):\/\/\S+/g, "");
   s = s.replace(/\/(?:Users|data|tmp|var|opt|etc)\/[^\s，。！？,)]+/g, "");
   // 去掉红字标记，保留内部重点文字
-  s = s.replace(/==([^\s=](?:[^=\n]*[^\s=])?)==/g, "$1");
+  s = s.replace(/==\s*((?:(?!==)[^\n])+?)\s*==/g, "$1");
   s = s.replace(/<\/?red>/gi, "");
   // 价格符号转口语（¥1,582 -> 1582元，¥198 -> 198元）
   s = s.replace(/[¥￥]\s*(\d{1,3}(?:,\d{3})*(?:\.\d+)?)/g, (_, num) => `${num.replace(/,/g, "")}元`);
@@ -55,7 +55,7 @@ function isIntermediateProgressLine(line) {
   if (!t) return true;
   if (/^[-_*=]{3,}$/.test(t)) return true;
   const plain = t
-    .replace(/==([^\s=](?:[^=\n]*[^\s=])?)==/g, "$1")
+    .replace(/==\s*((?:(?!==)[^\n])+?)\s*==/g, "$1")
     .replace(/<\/?red>/gi, "")
     .replace(/[`*_#>~]+/g, "")
     .trim();
@@ -122,7 +122,7 @@ function formatForSpeech(rawText, { maxChars = 420 } = {}) {
     const line = lines[i];
     const isHeading = /^#{1,4}\s+/.test(line);
     const isBullet = /^\s*(?:[-*•]|\d+[.、])\s+/.test(line);
-    const hasRed = /==[^\s=][^=\n]*==|<red>[^<\n]+<\/red>/i.test(line);
+    const hasRed = /==\s*(?:(?!==)[^\n])+?\s*==|<red>[^<\n]+<\/red>/i.test(line);
     const hasBold = /\*\*[^*\n]+\*\*/.test(line);
     const cleaned = cleanSpeechFragment(line);
     if (!cleaned || cleaned.length < 2) continue;
@@ -339,7 +339,7 @@ function parseWakeTranscript(rawText, { bargeIn = false, wakeWord = "大白大�
   }
 
   // 2. 主唤醒词「大白大白」（ABAB 近音容错 + 首字轻吞音及高噪环境常见转写；经全量 2342 条真实语料验证 0 误触）
-  const dabaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:[白来摆百]大[白来]|大白蛋白|大概大白|大白大概|大概大饼|大俾大饼|打俾得饼|打啤得饼|[大打搭达答哒嗒][白百摆拜败伯柏别来牌拍派买饼啤俾彼][，,\s]*[大打搭达答哒嗒得德了][白百摆拜败伯柏别来牌拍派买饼啤俾彼])(?:[，,、。.\s:：!！?？]*)(.*)$/;
+  const dabaiRe = /(?:^|[\s，,。！？!?.嗯啊哦呃])(?:[白来摆百]大[白来]|大白蛋白|大概大白|大白大概|大概大饼|大俾大饼|打俾得饼|打啤得饼|[大打搭达答哒嗒][白百摆拜败伯柏别来牌拍派买饼啤俾彼杯贝背][，,\s]*[大打搭达答哒嗒得德了][白百摆拜败伯柏别来牌拍派买饼啤俾彼杯贝背])(?:[，,、。.\s:：!！?？]*)(.*)$/;
   const dm = txt.match(dabaiRe);
   if (dm) {
     return { matched: true, command: String(dm[1] || "").trim(), raw: txt };

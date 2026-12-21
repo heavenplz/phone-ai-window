@@ -1042,9 +1042,18 @@ async function restorePhoneIme({
     }
   }
 
-  // 当前不是 ADB 输入法时不需要强行改动
+  const adbImes = available.filter((ime) => isAdbIme(ime));
+
+  // 当前不是 ADB 输入法时不需要切回，但顺手隐藏残留启用的 ADB 输入法
   if (!isAdbIme(currentIme)) {
-    return { ok: true, changed: false, serial: targetSerial, ime: currentIme };
+    let disabledAny = false;
+    if (available.some((ime) => !isAdbIme(ime))) {
+      for (const adbIme of adbImes) {
+        const dis = await execAdb(adbBin, ["-s", targetSerial, "shell", "ime", "disable", adbIme], 3000);
+        if (dis.ok) disabledAny = true;
+      }
+    }
+    return { ok: true, changed: disabledAny, serial: targetSerial, ime: currentIme };
   }
 
   const targetIme = pickPreferredUserIme(available, { preferredIme, previousIme });
@@ -1053,6 +1062,11 @@ async function restorePhoneIme({
   }
 
   const setRes = await execAdb(adbBin, ["-s", targetSerial, "shell", "ime", "set", targetIme], 3000);
+  if (setRes.ok) {
+    for (const adbIme of adbImes) {
+      await execAdb(adbBin, ["-s", targetSerial, "shell", "ime", "disable", adbIme], 3000);
+    }
+  }
   return { ok: setRes.ok, changed: setRes.ok, serial: targetSerial, ime: targetIme };
 }
 

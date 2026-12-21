@@ -9,8 +9,10 @@ import android.media.AudioFocusRequest;
 import android.media.AudioFormat;
 import android.media.AudioManager;
 import android.media.AudioRecord;
+import android.media.AudioTrack;
 import android.media.MediaPlayer;
 import android.media.MediaRecorder;
+import android.media.ToneGenerator;
 import android.media.audiofx.AcousticEchoCanceler;
 import android.os.Build;
 import android.os.Handler;
@@ -43,8 +45,10 @@ import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -65,6 +69,12 @@ public class VoiceController {
         SPEAKING
     }
 
+    public enum ChimeType {
+        WAKE,
+        START,
+        DONE
+    }
+
     public interface Callback {
         void onVoiceStateChanged(State state, String hint);
         void onCommandSubmitted(String transcript, String ackText);
@@ -77,13 +87,21 @@ public class VoiceController {
 
     private static final String TAG = "HiGeminiVoice";
     private static final int SAMPLE_RATE = 16000;
+    private static final int CHIME_SAMPLE_RATE = 48000; // 精确匹配硬件 PRIMARY|FAST 混音器采样率，零重采样、低延迟直出
     private static final int CHUNK_SAMPLES = 1600; // 100ms
     private static final int HOLD_CHUNK_SAMPLES = 800; // 50ms，按住说话松手零延迟
+    private static final short[] WAKE_CHIME_SPK_PCM = buildWakeChimeStereoPcm(50);
+    private static final short[] WAKE_CHIME_BT_PCM = buildWakeChimeStereoPcm(120);
+    private static final short[] START_CHIME_SPK_PCM = buildStartChimeStereoPcm(50);
+    private static final short[] START_CHIME_BT_PCM = buildStartChimeStereoPcm(120);
+    private static final short[] DONE_CHIME_SPK_PCM = buildDoneChimeStereoPcm(50);
+    private static final short[] DONE_CHIME_BT_PCM = buildDoneChimeStereoPcm(120);
 
     private final Context ctx;
     private final Callback callback;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService netExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService chimeExecutor = Executors.newSingleThreadExecutor();
     private final AudioManager audioManager;
     private final PowerManager.WakeLock cpuWakeLock;
 
@@ -91,8 +109,12 @@ public class VoiceController {
     private volatile boolean wakeDesired = false;
     private volatile boolean isSpeaking = false;
     private volatile boolean allowBargeIn = false;
+    private volatile boolean chimeActive = false;
+    private volatile long lastStartChimeAtMs = 0L;
+    private volatile long muteKwsUntilMs = 0L;
     private volatile String currentSpokenText = "";
     private final AtomicLong speakSeq = new AtomicLong(0L);
+    private final AtomicBoolean wakeTransitioning = new AtomicBoolean(false);
     private final Object playerLock = new Object();
     private volatile boolean recordingCancelled = false;
     private volatile long holdSeq = 0L;
@@ -140,7 +162,7 @@ public class VoiceController {
 
     private void syncWakeLock() {
         if (cpuWakeLock == null) return;
-        boolean needCpu = !destroyed && (wakeDesired || captureRunning.get() || isSpeaking || state == State.PROCESSING);
+        boolean needCpu = !destroyed && (wakeDesired || captureRunning.get() || isSpeaking || chimeActive || wakeTransitioning.get() || state == State.PROCESSING);
         try {
             if (needCpu) {
                 if (!cpuWakeLock.isHeld()) {
@@ -198,14 +220,100 @@ public class VoiceController {
 
     /** 主动触发一次语音指令（长按小圆点触发） */
     public void triggerPushToTalk() {
-        if (!hasMicPermission()) return;
+        if (!hasMicPermission() || destroyed) return;
+        wakeTransitioning.set(true);
+        isSpeaking = true;
         allowBargeIn = false;
         currentSpokenText = "";
         speakSeq.incrementAndGet();
-        stopPlayback();
+        stopPlaybackInternal(false);
         stopWakeLoop();
-        vibrateBrief(30);
-        playWakeAckThenRecord(false);
+        playWakeChimeThenRecordLocked(false);
+    }
+
+    /** 是否在最近 windowMs 毫秒内已响过「开始执行提示音」（用于语音提交与状态推送去重） */
+    public boolean wasStartChimePlayedRecently(long windowMs) {
+        long ts = lastStartChimeAtMs;
+        return ts > 0L && (System.currentTimeMillis() - ts) < windowMs;
+    }
+
+    /** 声音 #2：AI 任务开始执行提示音（中低音干脆双拍锁扣「嗒-哒」+ 轻脆短震，与唤醒/完成音完全区分） */
+    public void playTaskStartChime() {
+        playTaskStartChimeThen(null);
+    }
+
+    private void playTaskStartChimeThen(Runnable onDone) {
+        if (destroyed) return;
+        lastStartChimeAtMs = System.currentTimeMillis();
+        if (captureRunning.get() || wakeTransitioning.get() || isCallOrCommsActive()) {
+            Log.i(TAG, "Task start chime -> vibrate only (mic/call active)");
+            vibrateStartPattern();
+            if (onDone != null) mainHandler.post(onDone);
+            return;
+        }
+        chimeActive = true;
+        muteKwsUntilMs = System.currentTimeMillis() + 3000L;
+        syncWakeLock();
+        chimeExecutor.execute(() -> {
+            try {
+                vibrateStartPattern();
+                playTonePcmBlocking(0L, false, ChimeType.START);
+            } finally {
+                muteKwsUntilMs = System.currentTimeMillis() + 260L;
+                chimeActive = false;
+                syncWakeLock();
+                if (onDone != null && !destroyed) {
+                    mainHandler.post(onDone);
+                }
+            }
+        });
+    }
+
+    /** 声音 #3：AI 任务执行完毕提示音（与唤醒/开始音明显区分：浑厚三音下落和弦「叮-咚-当↓」+ 双短震） */
+    public void playTaskDoneChime() {
+        if (destroyed) return;
+        if (captureRunning.get() || wakeTransitioning.get() || isCallOrCommsActive()) {
+            Log.i(TAG, "Task done chime -> vibrate only (mic/call active)");
+            vibrateDonePattern();
+            return;
+        }
+        chimeActive = true;
+        muteKwsUntilMs = System.currentTimeMillis() + 3500L;
+        syncWakeLock();
+        chimeExecutor.execute(() -> {
+            try {
+                vibrateDonePattern();
+                playTonePcmBlocking(0L, false, ChimeType.DONE);
+            } finally {
+                muteKwsUntilMs = System.currentTimeMillis() + 260L;
+                chimeActive = false;
+                syncWakeLock();
+            }
+        });
+    }
+
+    /** 调试/验收触发单个提示音（不启动录音），用于真机实测发声链路 */
+    public void playTestChime(ChimeType type) {
+        if (destroyed || type == null) return;
+        chimeActive = true;
+        muteKwsUntilMs = System.currentTimeMillis() + 3500L;
+        syncWakeLock();
+        chimeExecutor.execute(() -> {
+            try {
+                if (type == ChimeType.WAKE) {
+                    vibrateBrief(45);
+                } else if (type == ChimeType.START) {
+                    vibrateStartPattern();
+                } else {
+                    vibrateDonePattern();
+                }
+                playTonePcmBlocking(0L, false, type);
+            } finally {
+                muteKwsUntilMs = System.currentTimeMillis() + 260L;
+                chimeActive = false;
+                syncWakeLock();
+            }
+        });
     }
 
     private void emitHoldEvent(String event, String msg) {
@@ -361,6 +469,7 @@ public class VoiceController {
         recordingCancelled = true;
         holdCancelled = true;
         holdActive = false;
+        wakeTransitioning.set(false);
         allowBargeIn = false;
         currentSpokenText = "";
         speakSeq.incrementAndGet();
@@ -401,6 +510,17 @@ public class VoiceController {
         }
         netExecutor.execute(() -> {
             File mp3 = downloadVoiceAudio(audioUrlPath);
+            // 若提示音（开始执行/执行完毕）正在播，先等它完整响完再留 150ms 停顿，避免重叠或截断
+            boolean waitedChime = false;
+            long waitDeadline = System.currentTimeMillis() + 3200L;
+            while (chimeActive && !destroyed && speakSeq.get() == mySeq && !captureRunning.get()
+                && System.currentTimeMillis() < waitDeadline) {
+                waitedChime = true;
+                try { Thread.sleep(30); } catch (InterruptedException ignored) { break; }
+            }
+            if (waitedChime && !destroyed && speakSeq.get() == mySeq && !captureRunning.get()) {
+                try { Thread.sleep(150); } catch (InterruptedException ignored) {}
+            }
             if (destroyed || speakSeq.get() != mySeq || captureRunning.get()) {
                 if (mp3 != null) {
                     try { mp3.delete(); } catch (Throwable ignored) {}
@@ -413,10 +533,12 @@ public class VoiceController {
                 currentSpokenText = "";
                 if (expectFollowUp && wakeDesired && hasMicPermission()) {
                     mainHandler.postDelayed(() -> {
-                        if (!destroyed && speakSeq.get() == mySeq) {
-                            startCommandRecording(true);
+                        if (!destroyed && speakSeq.get() == mySeq && !captureRunning.get() && wakeTransitioning.compareAndSet(false, true)) {
+                            isSpeaking = true;
+                            stopWakeLoop();
+                            playWakeChimeThenRecordLocked(true);
                         }
-                    }, 360);
+                    }, 300);
                 } else {
                     mainHandler.postDelayed(() -> {
                         if (destroyed || speakSeq.get() != mySeq || captureRunning.get() || isSpeaking) return;
@@ -657,7 +779,11 @@ public class VoiceController {
                         continue;
                     }
 
-                    if ((isSpeaking && !allowBargeIn) || captureRunning.get()) continue;
+                    if ((isSpeaking && !allowBargeIn) || captureRunning.get() || wakeTransitioning.get()) continue;
+                    if (chimeActive || System.currentTimeMillis() < muteKwsUntilMs) {
+                        kwsQuietFrames = 0;
+                        continue;
+                    }
                     boolean speakingBargeIn = isSpeaking && allowBargeIn;
 
                     byte[] frameBytes = new byte[read * 2];
@@ -710,11 +836,15 @@ public class VoiceController {
                                 && currentSpokenText != null
                                 && currentSpokenText.contains(AppConfig.getWakeShortName(ctx));
                             if (!replyMentionsWake) {
+                                if (!wakeTransitioning.compareAndSet(false, true)) {
+                                    continue;
+                                }
                                 Log.i(TAG, "Local KWS wake hit (bargeIn=" + speakingBargeIn + "): " + detected + " rms=" + (int) rms + " gain=" + String.format(Locale.US, "%.1f", kwsSmoothGain));
+                                isSpeaking = true;
                                 allowBargeIn = false;
                                 currentSpokenText = "";
                                 speakSeq.incrementAndGet();
-                                stopPlayback();
+                                stopPlaybackInternal(false);
                                 pendingWakeWav.set(null);
                                 if (aec != null) {
                                     try { aec.release(); } catch (Throwable ignored) {}
@@ -723,8 +853,7 @@ public class VoiceController {
                                 safeReleaseRecord(rec);
                                 rec = null;
                                 kwsLoopRunning.set(false);
-                                vibrateBrief(40);
-                                playWakeAckThenRecord(false);
+                                playWakeChimeThenRecordLocked(false);
                                 return;
                             } else {
                                 // AI 播报文本自身包含「大白」：交由远程 SenseVoice + 主人声纹核验后再决定是否打断，0 自触发
@@ -794,7 +923,7 @@ public class VoiceController {
                         }
                     }
 
-                    int maxUttFrames = speakingBargeIn ? 20 : 36;
+                    int maxUttFrames = speakingBargeIn ? 26 : 36;
                     if (quietFrames >= 5 || uttTotalFrames >= maxUttFrames) {
                         byte[] wavToCheck = (speechFrames >= 3)
                             ? wrapPcmAsWav(normalizePcm16(utterancePcm.toByteArray()), SAMPLE_RATE)
@@ -951,6 +1080,7 @@ public class VoiceController {
             String fallback = callback != null ? callback.getFallbackBaseUrl() : "";
             String tok = callback != null ? callback.getToken() : "";
             String path = "/api/console/voice/wake-check?sessionId=" + android.net.Uri.encode(sessionId)
+                + "&deferCommand=1"
                 + (bargeIn ? "&bargeIn=1" : "");
 
             JSONObject json = null;
@@ -974,7 +1104,7 @@ public class VoiceController {
                     }
                 }
             }
-            if (json == null || destroyed || !wakeDesired || captureRunning.get() || (isSpeaking && !allowBargeIn)) return false;
+            if (json == null || destroyed || !wakeDesired || captureRunning.get() || wakeTransitioning.get() || (isSpeaking && !allowBargeIn)) return false;
 
             boolean wake = json.optBoolean("wake", false);
             String rawText = json.optString("rawText", "");
@@ -983,24 +1113,32 @@ public class VoiceController {
             }
             if (!wake) return false;
 
+            if (!wakeTransitioning.compareAndSet(false, true)) {
+                Log.i(TAG, "Remote wake-check deduplicated (local KWS already waking)");
+                return true;
+            }
+
             String command = json.optString("command", "").trim();
+            String deferredCommand = json.optString("deferredCommand", "").trim();
             String ackText = json.optString("ackText", "").trim();
             String ackAudioUrl = json.optString("ackAudioUrl", "").trim();
 
-            // 命中唤醒：若是播报期间打断，立刻静音并停止原播报，再回「在呢」或执行一句直达指令
+            // 命中唤醒：同步锁住状态防重入，立刻静音原播报、停麦并响唤醒提示音
+            isSpeaking = true;
             allowBargeIn = false;
             currentSpokenText = "";
             final long mySeq = speakSeq.incrementAndGet();
-            stopPlayback();
+            stopPlaybackInternal(false);
             stopWakeLoop();
-            vibrateBrief(40);
 
             if (command.isEmpty()) {
-                // 纯喊了 "大白大白" -> 立即回复「在呢」并开麦听完整指令
-                playWakeAckThenRecord(false);
+                // 纯喊了 "大白大白"（或一口气带了半句未说完的前缀）-> 立即响清脆唤醒音并继续听完整指令，绝不抢跑开工
+                playWakeChimeThenRecordLocked(false, deferredCommand);
             } else {
-                // 一口气说了 "大白大白，帮我..." -> 若通过声纹锁，后端已开始执行；若被拒，只播报拒绝语音
+                // 急停/暂停等即时控制指令（或旧版服务端直发指令）
                 boolean rejected = json.optBoolean("rejected", false);
+                boolean isInstant = json.optBoolean("instant", false);
+                boolean taskStarted = json.optBoolean("taskStarted", !isInstant);
                 if (!rejected) {
                     mainHandler.post(() -> {
                         if (!destroyed && callback != null) {
@@ -1008,8 +1146,33 @@ public class VoiceController {
                         }
                     });
                 }
+                if (!rejected && taskStarted && !isInstant) {
+                    // 直接开始执行任务 -> 播放声音 #2（开始执行提示音），不啰嗦播报「收到，我这就开始处理」
+                    lastStartChimeAtMs = System.currentTimeMillis();
+                    setState(State.PROCESSING, "开始执行…");
+                    try {
+                        vibrateStartPattern();
+                        playTonePcmBlocking(mySeq, true, ChimeType.START);
+                    } finally {
+                        isSpeaking = false;
+                        wakeTransitioning.set(false);
+                        syncWakeLock();
+                    }
+                    mainHandler.postDelayed(this::resumeWakeIfNeeded, 240);
+                    return true;
+                }
+                setState(State.SPEAKING, ackText.isEmpty() ? "已唤醒" : ackText);
+                try {
+                    vibrateBrief(45);
+                    playTonePcmBlocking(mySeq, true, ChimeType.WAKE);
+                } finally {
+                    wakeTransitioning.set(false);
+                }
+                if (destroyed || speakSeq.get() != mySeq) {
+                    isSpeaking = false;
+                    return true;
+                }
                 if (!ackAudioUrl.isEmpty()) {
-                    setState(State.SPEAKING, ackText.isEmpty() ? "收到" : ackText);
                     File mp3 = downloadVoiceAudio(ackAudioUrl);
                     if (mp3 != null && speakSeq.get() == mySeq) {
                         playFileMp3(mp3, mySeq, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
@@ -1019,7 +1182,8 @@ public class VoiceController {
                 if (!ackText.isEmpty()) {
                     speakLocalFallbackTts(ackText, mySeq, () -> mainHandler.postDelayed(this::resumeWakeIfNeeded, 320));
                 } else {
-                    mainHandler.postDelayed(this::resumeWakeIfNeeded, 320);
+                    isSpeaking = false;
+                    mainHandler.postDelayed(this::resumeWakeIfNeeded, 240);
                 }
             }
             return true;
@@ -1040,25 +1204,50 @@ public class VoiceController {
         kwsThread = null;
     }
 
-    private void playWakeAckThenRecord(boolean isFollowUp) {
-        if (destroyed) return;
+    /** 唤醒成功提示音（清脆上扬双音「滴-叮↑」）：48kHz 立体声 MODE_STATIC + LOW_LATENCY 直出，真等待播完不丢帧 */
+    private void playWakeChimeThenRecordLocked(boolean isFollowUp) {
+        playWakeChimeThenRecordLocked(isFollowUp, "");
+    }
+
+    private void playWakeChimeThenRecordLocked(boolean isFollowUp, String prefixCommand) {
+        if (destroyed) {
+            isSpeaking = false;
+            wakeTransitioning.set(false);
+            return;
+        }
         allowBargeIn = false;
         currentSpokenText = "";
+        isSpeaking = true;
         final long mySeq = speakSeq.incrementAndGet();
-        setState(State.SPEAKING, "在呢");
-        playAssetMp3("wake_ack.mp3", mySeq, () -> {
-            if (destroyed || speakSeq.get() != mySeq) return;
-            mainHandler.postDelayed(() -> {
+        stopPlaybackInternal(false);
+        setState(State.SPEAKING, "已唤醒");
+        syncWakeLock();
+        chimeExecutor.execute(() -> {
+            try {
+                vibrateBrief(45);
+                playTonePcmBlocking(mySeq, true, ChimeType.WAKE);
                 if (!destroyed && speakSeq.get() == mySeq) {
-                    startCommandRecording(isFollowUp);
+                    // 提示音硬件尾部已在 playTonePcmBlocking 内排空，再留 40ms 余音散尽后开麦
+                    try { Thread.sleep(40); } catch (InterruptedException ignored) {}
                 }
-            }, 80);
+            } finally {
+                isSpeaking = false;
+                wakeTransitioning.set(false);
+                syncWakeLock();
+            }
+            if (!destroyed && speakSeq.get() == mySeq) {
+                startCommandRecording(isFollowUp, prefixCommand);
+            } else {
+                resumeWakeIfNeeded();
+            }
         });
     }
 
-    private void startCommandRecording(boolean isFollowUp) {
+    private void startCommandRecording(boolean isFollowUp, String prefixCommand) {
         if (destroyed || !hasMicPermission()) return;
         if (!captureRunning.compareAndSet(false, true)) return;
+        final String cleanPrefix = prefixCommand == null ? "" : prefixCommand.trim();
+        final boolean hasPrefix = !cleanPrefix.isEmpty();
         recordingCancelled = false;
         allowBargeIn = false;
         currentSpokenText = "";
@@ -1081,22 +1270,20 @@ public class VoiceController {
                 }
                 rec.startRecording();
 
-                ByteArrayOutputStream pcmOut = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 6);
+                ByteArrayOutputStream pcmOut = new ByteArrayOutputStream(SAMPLE_RATE * 2 * 10);
                 short[] buf = new short[CHUNK_SAMPLES]; // 100ms per frame
 
-                // 直接复用静音待机阶段测得的真实底噪，绝不在用户刚开口的前 300ms 把人声误算成底噪！
-                double baseNoise = Math.max(100.0, Math.min(450.0, lastAmbientRms));
-                double startThresh = Math.max(260.0, Math.min(800.0, baseNoise * 1.8));
-                double contThresh = Math.max(150.0, Math.min(550.0, baseNoise * 1.3));
+                // 动态底噪基准（只向安静环境平滑下修，防止从嘈杂车内切回静室后阈值虚高把轻声误判成静音）
+                double noiseFloor = Math.max(90.0, Math.min(300.0, lastAmbientRms));
                 boolean speechStarted = false;
                 int speechFrames = 0;
                 int silenceFrames = 0;
                 int totalFrames = 0;
                 double maxRms = 0.0;
 
-                int maxWaitStartFrames = isFollowUp ? 60 : 55; // 5.5~6.0s
-                int silenceStopFrames = 12; // 1.2s pause after speech
-                int maxTotalFrames = 180;   // 18s cap
+                // 耐心收音策略：唤醒后最多等 8.5s 开口；开头短句(<1.5s)容忍 3.0s 停顿，正常句容忍 2.5s 停顿；最长连续说 60s 不截断！
+                int maxWaitStartFrames = hasPrefix ? 26 : (isFollowUp ? 75 : 85);
+                int maxTotalFrames = 600; // 60s cap，彻底消除 18s 硬切半句话问题
 
                 while (!recordingCancelled && !destroyed && totalFrames < maxTotalFrames) {
                     int n = rec.read(buf, 0, buf.length);
@@ -1111,23 +1298,48 @@ public class VoiceController {
                         pcmOut.write((v >> 8) & 0xFF);
                     }
                     double rms = Math.sqrt(sumSq / n);
-                    if (rms > maxRms) maxRms = rms;
+                    if (totalFrames > 1 && rms > maxRms) {
+                        maxRms = rms;
+                    }
 
-                    double activeThresh = speechStarted ? contThresh : startThresh;
-                    if (rms >= activeThresh) {
-                        speechFrames++;
-                        silenceFrames = 0;
-                        if (speechFrames >= 2) {
-                            speechStarted = true;
+                    // 跳过首帧 100ms，避免提示音残余回声被误当成人声开口导致提前结算
+                    if (totalFrames == 1) {
+                        continue;
+                    }
+
+                    double startThresh = Math.max(220.0, Math.min(580.0, noiseFloor * 1.75));
+                    double contThresh = Math.max(120.0, Math.min(320.0, noiseFloor * 1.18));
+
+                    if (!speechStarted) {
+                        if (rms >= startThresh) {
+                            speechFrames++;
+                            silenceFrames = 0;
+                            if (speechFrames >= 3 || (speechFrames >= 2 && rms >= startThresh * 1.4)) {
+                                speechStarted = true;
+                            }
+                        } else {
+                            // 开口前若只是短暂单帧杂音（如咳嗽/按键声），立即清零不误触发
+                            if (rms < contThresh) {
+                                speechFrames = 0;
+                            }
+                            if (rms < noiseFloor * 1.35) {
+                                noiseFloor = Math.max(70.0, Math.min(300.0, noiseFloor * 0.85 + rms * 0.15));
+                            }
+                            if (totalFrames >= maxWaitStartFrames) {
+                                break;
+                            }
                         }
                     } else {
-                        if (speechStarted) {
+                        if (rms >= contThresh) {
+                            speechFrames++;
+                            silenceFrames = 0;
+                        } else {
                             silenceFrames++;
+                            // 刚开口(<1.5s 有效语音，如「呃、帮我…」)给足 3.0s 思考停顿；成句后仍给足 2.5s 停顿
+                            int silenceStopFrames = (speechFrames < 15) ? 30 : 25;
                             if (silenceFrames >= silenceStopFrames) {
                                 break;
                             }
-                        } else if (totalFrames >= maxWaitStartFrames) {
-                            break;
                         }
                     }
                 }
@@ -1135,8 +1347,7 @@ public class VoiceController {
                 safeReleaseRecord(rec);
                 rec = null;
 
-                Log.i(TAG, "Command rec done: frames=" + totalFrames + " speechFrames=" + speechFrames + " maxRms=" + (int) maxRms + " startThresh=" + (int) startThresh);
-                // 只要检测到有效人声（或兜底峰值达标），归一化后送 Mac SenseVoice 识别
+                Log.i(TAG, "Command rec done: frames=" + totalFrames + " speechFrames=" + speechFrames + " silenceFrames=" + silenceFrames + " maxRms=" + (int) maxRms + " noiseFloor=" + (int) noiseFloor + " prefix=" + hasPrefix);
                 if (!recordingCancelled && ((speechStarted && speechFrames >= 2) || (maxRms >= 240.0 && totalFrames >= 6))) {
                     wavBytes = wrapPcmAsWav(normalizePcm16(pcmOut.toByteArray()), SAMPLE_RATE);
                 }
@@ -1148,15 +1359,28 @@ public class VoiceController {
                 syncWakeLock();
             }
 
-            if (wavBytes == null || destroyed) {
+            if (destroyed || recordingCancelled) {
                 resumeWakeIfNeeded();
                 return;
             }
-            submitVoiceWav(wavBytes, null, false, isFollowUp);
+            if (wavBytes == null) {
+                if (hasPrefix) {
+                    // 用户一口气说完了整句话且停顿 2.6s 无续说：直接提交已识别前缀
+                    submitVoiceWav(wrapPcmAsWav(new byte[SAMPLE_RATE], SAMPLE_RATE), null, false, isFollowUp, cleanPrefix);
+                } else {
+                    resumeWakeIfNeeded();
+                }
+                return;
+            }
+            submitVoiceWav(wavBytes, null, false, isFollowUp, cleanPrefix);
         }, "dabai-record").start();
     }
 
     private void submitVoiceWav(byte[] wavBytes, String overrideSessionId, boolean notifyHold, boolean isFollowUp) {
+        submitVoiceWav(wavBytes, overrideSessionId, notifyHold, isFollowUp, "");
+    }
+
+    private void submitVoiceWav(byte[] wavBytes, String overrideSessionId, boolean notifyHold, boolean isFollowUp, String prefixCommand) {
         setState(State.PROCESSING, "识别中…");
         final long mySeq = speakSeq.incrementAndGet();
         netExecutor.execute(() -> {
@@ -1165,7 +1389,7 @@ public class VoiceController {
                     ? overrideSessionId
                     : (callback != null ? callback.getActiveSessionId() : "main");
                 if (sessionId == null || sessionId.isEmpty()) sessionId = "main";
-                String respStr = postVoiceWavWithFallback(wavBytes, sessionId, notifyHold, isFollowUp);
+                String respStr = postVoiceWavWithFallback(wavBytes, sessionId, notifyHold, isFollowUp, prefixCommand);
                 if (respStr == null) {
                     if (notifyHold) emitHoldEvent("error", "连接 Mac 失败，请稍后重试");
                     resumeWakeIfNeeded();
@@ -1181,6 +1405,8 @@ public class VoiceController {
                 String ackText = json.optString("ackText", "").trim();
                 String ackAudioUrl = json.optString("ackAudioUrl", "").trim();
                 boolean rejected = json.optBoolean("rejected", false);
+                boolean isInstant = json.optBoolean("instant", false);
+                boolean taskStarted = json.optBoolean("taskStarted", !isInstant);
 
                 if (rejected) {
                     if (notifyHold) emitHoldEvent("rejected", "未识别为主人声音");
@@ -1191,6 +1417,12 @@ public class VoiceController {
                             callback.onCommandSubmitted(text, ackText);
                         }
                     });
+                    if (taskStarted && !isInstant) {
+                        // 正常指令已受理开干 -> 播放声音 #2（开始执行提示音「嗒-哒」），不播冗长口语「收到，我这就开始处理」
+                        setState(State.PROCESSING, "开始执行…");
+                        playTaskStartChimeThen(this::resumeWakeIfNeeded);
+                        return;
+                    }
                 }
 
                 if (!ackAudioUrl.isEmpty()) {
@@ -1213,13 +1445,14 @@ public class VoiceController {
         });
     }
 
-    private String postVoiceWavWithFallback(byte[] wavBytes, String sessionId, boolean isHold, boolean isFollowUp) {
+    private String postVoiceWavWithFallback(byte[] wavBytes, String sessionId, boolean isHold, boolean isFollowUp, String prefixCommand) {
         String primary = callback != null ? callback.getPrimaryBaseUrl() : "http://127.0.0.1:4372";
         String fallback = callback != null ? callback.getFallbackBaseUrl() : "";
         String tok = callback != null ? callback.getToken() : "";
         String path = "/api/console/voice/command?sessionId=" + android.net.Uri.encode(sessionId)
             + (isHold ? "&source=hold" : "")
-            + (isFollowUp ? "&followUp=1" : "");
+            + (isFollowUp ? "&followUp=1" : "")
+            + (prefixCommand != null && !prefixCommand.isEmpty() ? "&prefix=" + android.net.Uri.encode(prefixCommand) : "");
 
         String out = postBinary(primary + path, wavBytes, tok);
         if (out != null) {
@@ -1446,6 +1679,10 @@ public class VoiceController {
     }
 
     private void stopPlayback() {
+        stopPlaybackInternal(true);
+    }
+
+    private void stopPlaybackInternal(boolean clearSpeakingFlag) {
         MediaPlayer mp;
         synchronized (playerLock) {
             mp = activePlayer;
@@ -1458,7 +1695,9 @@ public class VoiceController {
         if (fallbackTts != null) {
             try { fallbackTts.stop(); } catch (Throwable ignored) {}
         }
-        isSpeaking = false;
+        if (clearSpeakingFlag) {
+            isSpeaking = false;
+        }
         abandonAudioFocus();
         syncWakeLock();
     }
@@ -1468,6 +1707,455 @@ public class VoiceController {
             .setUsage(AudioAttributes.USAGE_ASSISTANT)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build();
+    }
+
+    private AudioAttributes buildChimeAudioAttrs() {
+        // 使用 USAGE_ALARM（系统原生同时路由至手机扬声器 speaker(2) + 蓝牙 bt_a2dp(80)），
+        // 彻底解决连着车载蓝牙（如 Audi_MMI）但车机未切到蓝牙音源时 STREAM_MUSIC 进黑洞导致完全无声的问题！
+        return new AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_ALARM)
+            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            .build();
+    }
+
+    private android.media.AudioDeviceInfo findBuiltinSpeaker() {
+        if (audioManager == null) return null;
+        try {
+            android.media.AudioDeviceInfo[] devs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            for (android.media.AudioDeviceInfo d : devs) {
+                if (d.getType() == android.media.AudioDeviceInfo.TYPE_BUILTIN_SPEAKER) {
+                    return d;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    private boolean isCarBluetoothConnected() {
+        if (audioManager == null) return false;
+        try {
+            android.media.AudioDeviceInfo[] devs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            for (android.media.AudioDeviceInfo d : devs) {
+                int t = d.getType();
+                if (t == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                    || t == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_SCO) {
+                    CharSequence pn = d.getProductName();
+                    String name = pn == null ? "" : pn.toString().toLowerCase(Locale.US);
+                    if (name.contains("audi") || name.contains("mmi") || name.contains("tesla")
+                        || name.contains("car") || name.contains("bmw") || name.contains("benz")
+                        || name.contains("mercedes") || name.contains("vw") || name.contains("volkswagen")
+                        || name.contains("mib") || name.contains("svw") || name.contains("saic")
+                        || name.contains("tiguan") || name.contains("cns") || name.contains("byd")
+                        || name.contains("buick") || name.contains("honda") || name.contains("toyota")
+                        || name.contains("nissan") || name.contains("ford") || name.contains("sync")
+                        || name.contains("geely") || name.contains("changan") || name.contains("nio")
+                        || name.contains("xpeng") || name.contains("zeekr") || name.contains("aito")
+                        || name.contains("handsfree") || name.contains("multimedia")) {
+                        return true;
+                    }
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private boolean isBluetoothAudioConnected() {
+        if (audioManager == null) return false;
+        try {
+            android.media.AudioDeviceInfo[] devs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+            for (android.media.AudioDeviceInfo d : devs) {
+                int t = d.getType();
+                if (t == android.media.AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                    || t == android.media.AudioDeviceInfo.TYPE_BLE_HEADSET
+                    || t == android.media.AudioDeviceInfo.TYPE_BLE_SPEAKER
+                    || t == android.media.AudioDeviceInfo.TYPE_HEARING_AID) {
+                    return true;
+                }
+            }
+        } catch (Throwable ignored) {}
+        return false;
+    }
+
+    private static String chimeLogName(ChimeType type) {
+        if (type == ChimeType.WAKE) return "WakeChime";
+        if (type == ChimeType.START) return "StartChime";
+        return "DoneChime";
+    }
+
+    private static String chimeFilePrefix(ChimeType type) {
+        if (type == ChimeType.WAKE) return "chime_wake_";
+        if (type == ChimeType.START) return "chime_start_";
+        return "chime_done_";
+    }
+
+    private void playTonePcmBlocking(long expectedSeq, boolean cancellableBySeq, ChimeType type) {
+        if (destroyed || type == null) return;
+        if (cancellableBySeq && speakSeq.get() != expectedSeq) return;
+
+        final boolean bt = isBluetoothAudioConnected();
+        final boolean forceSpeaker = isCarBluetoothConnected();
+        final boolean useBtTiming = bt && !forceSpeaker;
+        final short[] pcm;
+        if (type == ChimeType.WAKE) {
+            pcm = useBtTiming ? WAKE_CHIME_BT_PCM : WAKE_CHIME_SPK_PCM;
+        } else if (type == ChimeType.START) {
+            pcm = useBtTiming ? START_CHIME_BT_PCM : START_CHIME_SPK_PCM;
+        } else {
+            pcm = useBtTiming ? DONE_CHIME_BT_PCM : DONE_CHIME_SPK_PCM;
+        }
+        if (pcm == null || pcm.length < 4) return;
+        final String label = chimeLogName(type);
+        final int totalFrames = pcm.length / 2; // 立体声：每帧 2 个 short
+        final int pcmBytes = pcm.length * 2;
+        final long pcmDurationMs = (totalFrames * 1000L) / CHIME_SAMPLE_RATE;
+
+        AudioFocusRequest localFocus = null;
+        if (audioManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            try {
+                localFocus = new AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(buildChimeAudioAttrs())
+                    .build();
+                audioManager.requestAudioFocus(localFocus);
+            } catch (Throwable ignored) {
+                localFocus = null;
+            }
+        }
+
+        AudioTrack track = null;
+        boolean playedOk = false;
+        long startMs = System.currentTimeMillis();
+        try {
+            AudioTrack.Builder tb = new AudioTrack.Builder()
+                .setAudioAttributes(buildChimeAudioAttrs())
+                .setAudioFormat(new AudioFormat.Builder()
+                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                    .setSampleRate(CHIME_SAMPLE_RATE)
+                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                    .build())
+                .setBufferSizeInBytes(pcmBytes)
+                .setTransferMode(AudioTrack.MODE_STATIC);
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                tb.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY);
+            }
+            track = tb.build();
+
+            if (track.getState() == AudioTrack.STATE_UNINITIALIZED) {
+                throw new IllegalStateException("AudioTrack STATIC uninitialized");
+            }
+            int written = track.write(pcm, 0, pcm.length);
+            if (written != pcm.length || track.getState() != AudioTrack.STATE_INITIALIZED) {
+                throw new IllegalStateException("AudioTrack static write=" + written + "/" + pcm.length + " state=" + track.getState());
+            }
+            // 连车载蓝牙时强制优先走手机本机扬声器（21ms 直出，不被未切音源的车机吞音）；
+            // 连耳机（如 Shokz）时保持 USAGE_ALARM 原生双路由（扬声器+耳机同时响）
+            if (forceSpeaker) {
+                android.media.AudioDeviceInfo spk = findBuiltinSpeaker();
+                if (spk != null) {
+                    track.setPreferredDevice(spk);
+                }
+            }
+            track.setVolume(1.0f);
+            track.play();
+
+            long playStartMs = System.currentTimeMillis();
+            long maxWaitMs = pcmDurationMs + (useBtTiming ? 2600L : 1800L);
+            int lastHead = 0;
+            boolean headMoved = false;
+            while (!destroyed && (!cancellableBySeq || speakSeq.get() == expectedSeq)) {
+                int head = 0;
+                try { head = track.getPlaybackHeadPosition(); } catch (Throwable ignored) {}
+                if (head > 0) headMoved = true;
+                lastHead = head;
+                if (head >= totalFrames - 128) break;
+                long elapsed = System.currentTimeMillis() - playStartMs;
+                if (elapsed > maxWaitMs) break;
+                if (!headMoved && elapsed > 1100L) break;
+                try { Thread.sleep(16); } catch (InterruptedException ignored) { break; }
+            }
+
+            if (lastHead >= totalFrames / 2 && !destroyed && (!cancellableBySeq || speakSeq.get() == expectedSeq)) {
+                // 等待硬件 DAC / 蓝牙 A2DP 缓冲区彻底播完尾音，绝不提前 stop() 截断
+                try { Thread.sleep(bt && !forceSpeaker ? 200L : 95L); } catch (InterruptedException ignored) {}
+                playedOk = true;
+            }
+            int perfMode = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ? track.getPerformanceMode() : -1;
+            android.media.AudioDeviceInfo routed = null;
+            try { routed = track.getRoutedDevice(); } catch (Throwable ignored) {}
+            String routedStr = routed == null ? "null" : (routed.getType() + ":" + routed.getProductName());
+            Log.i(TAG, label
+                + " AudioTrack(STATIC) ok=" + playedOk
+                + " bt=" + bt
+                + " forceSpk=" + forceSpeaker
+                + " routed=" + routedStr
+                + " elapsed=" + (System.currentTimeMillis() - startMs) + "ms"
+                + " head=" + lastHead + "/" + totalFrames
+                + " perfMode=" + perfMode);
+        } catch (Throwable err) {
+            Log.w(TAG, label + " AudioTrack(STATIC) error: " + err.getMessage());
+        } finally {
+            if (track != null) {
+                try { track.stop(); } catch (Throwable ignored) {}
+                try { track.release(); } catch (Throwable ignored) {}
+            }
+            if (!playedOk && !destroyed && (!cancellableBySeq || speakSeq.get() == expectedSeq)) {
+                playedOk = playWavViaMediaPlayerBlocking(pcm, expectedSeq, cancellableBySeq, type, bt);
+            }
+            if (!playedOk && !destroyed && (!cancellableBySeq || speakSeq.get() == expectedSeq)) {
+                playToneGeneratorFallback(type);
+            }
+            if (audioManager != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && localFocus != null) {
+                try { audioManager.abandonAudioFocusRequest(localFocus); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /** 二级兜底：用 MediaPlayer 播临时 WAV 并等系统 onCompletion 回调，100% 保证硬件排空 */
+    private boolean playWavViaMediaPlayerBlocking(short[] stereoPcm, long expectedSeq, boolean cancellableBySeq, ChimeType type, boolean bt) {
+        File wavFile = null;
+        MediaPlayer mp = null;
+        final String label = chimeLogName(type);
+        try {
+            byte[] wavBytes = wrapStereoPcm16AsWav(stereoPcm, CHIME_SAMPLE_RATE);
+            wavFile = new File(ctx.getCacheDir(), chimeFilePrefix(type) + System.currentTimeMillis() + ".wav");
+            try (FileOutputStream fos = new FileOutputStream(wavFile)) {
+                fos.write(wavBytes);
+            }
+            final CountDownLatch latch = new CountDownLatch(1);
+            final AtomicBoolean ok = new AtomicBoolean(false);
+            mp = new MediaPlayer();
+            mp.setWakeMode(ctx, PowerManager.PARTIAL_WAKE_LOCK);
+            mp.setAudioAttributes(buildChimeAudioAttrs());
+            mp.setDataSource(wavFile.getAbsolutePath());
+            mp.setOnCompletionListener(p -> {
+                ok.set(true);
+                latch.countDown();
+            });
+            mp.setOnErrorListener((p, what, extra) -> {
+                latch.countDown();
+                return true;
+            });
+            mp.prepare();
+            if (destroyed || (cancellableBySeq && speakSeq.get() != expectedSeq)) {
+                return false;
+            }
+            mp.start();
+            long durationMs = (stereoPcm.length / 2L) * 1000L / CHIME_SAMPLE_RATE;
+            latch.await(durationMs + (bt ? 3000L : 2000L), TimeUnit.MILLISECONDS);
+            Log.i(TAG, label + " played via MediaPlayer WAV fallback ok=" + ok.get());
+            return ok.get();
+        } catch (Throwable err) {
+            Log.w(TAG, label + " MediaPlayer fallback error: " + err.getMessage());
+            return false;
+        } finally {
+            if (mp != null) {
+                try { mp.stop(); } catch (Throwable ignored) {}
+                try { mp.release(); } catch (Throwable ignored) {}
+            }
+            if (wavFile != null) {
+                try { wavFile.delete(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    private void playToneGeneratorFallback(ChimeType type) {
+        ToneGenerator tg = null;
+        final String label = chimeLogName(type);
+        try {
+            tg = new ToneGenerator(AudioManager.STREAM_ALARM, 90);
+            if (type == ChimeType.WAKE) {
+                tg.startTone(ToneGenerator.TONE_PROP_BEEP2, 240);
+                try { Thread.sleep(280); } catch (InterruptedException ignored) {}
+            } else if (type == ChimeType.START) {
+                tg.startTone(ToneGenerator.TONE_PROP_PROMPT, 220);
+                try { Thread.sleep(260); } catch (InterruptedException ignored) {}
+            } else {
+                tg.startTone(ToneGenerator.TONE_PROP_ACK, 360);
+                try { Thread.sleep(400); } catch (InterruptedException ignored) {}
+            }
+            Log.i(TAG, label + " played via ToneGenerator fallback");
+        } catch (Throwable err) {
+            Log.w(TAG, "ToneGenerator fallback error: " + err.getMessage());
+        } finally {
+            if (tg != null) {
+                try { tg.release(); } catch (Throwable ignored) {}
+            }
+        }
+    }
+
+    /** 声音 #1（唤醒提示音，48kHz 立体声）：预热 + 清脆上扬五度双音「滴-叮↑」(A5 880Hz -> E6 1318.5Hz) */
+    private static short[] buildWakeChimeStereoPcm(int primerMs) {
+        int sr = CHIME_SAMPLE_RATE;
+        int primer = (sr * primerMs) / 1000;
+        int note1 = (int) (sr * 0.095);
+        int gap = (int) (sr * 0.018);
+        int note2 = (int) (sr * 0.220);
+        int tail = (int) (sr * 0.060);
+        int totalFrames = primer + note1 + gap + note2 + tail;
+        short[] out = new short[totalFrames * 2];
+
+        fillWakePrimerStereo(out, 0, primer);
+        int pos = primer;
+        mixBellNoteStereo(out, pos, note1, 880.0, 0.78, 0.17, 0.05, 0.0, 0.004, 0.075, 0.88);
+        pos += note1 + gap;
+        mixBellNoteStereo(out, pos, note2, 1318.51, 0.80, 0.16, 0.04, 0.0, 0.004, 0.115, 0.94);
+        return out;
+    }
+
+    /** 声音 #2（开始执行提示音，48kHz 立体声）：预热 + 中低音干脆木琴双拍锁扣「嗒-哒」(A4 440Hz -> A4+E5 稳重五度确认) */
+    private static short[] buildStartChimeStereoPcm(int primerMs) {
+        int sr = CHIME_SAMPLE_RATE;
+        int primer = (sr * primerMs) / 1000;
+        int tap1 = (int) (sr * 0.072);
+        int gap = (int) (sr * 0.078);
+        int tap2 = (int) (sr * 0.135);
+        int tail = (int) (sr * 0.055);
+        int totalFrames = primer + tap1 + gap + tap2 + tail;
+        short[] out = new short[totalFrames * 2];
+
+        fillWakePrimerStereo(out, 0, primer);
+        int pos = primer;
+        // 第一拍：短促有弹性的中低音木琴轻敲 (A4 440Hz + A3 220Hz 厚底)
+        mixBellNoteStereo(out, pos, tap1, 440.0, 0.72, 0.16, 0.0, 0.18, 0.002, 0.038, 0.86);
+        pos += tap1 + gap;
+        // 第二拍：干脆五度落锁确认 (A4 440Hz + E5 659.25Hz，短促利落不拖长尾)
+        mixBellNoteStereo(out, pos, tap2, 440.0, 0.68, 0.14, 0.0, 0.22, 0.002, 0.058, 0.72);
+        mixBellNoteStereo(out, pos, tap2, 659.25, 0.78, 0.12, 0.0, 0.0, 0.002, 0.050, 0.42);
+        return out;
+    }
+
+    /** 声音 #3（执行完毕提示音，48kHz 立体声）：预热 + 浑厚圆润三音下落和弦「叮-咚-当↓」(G5 -> E5 -> C5大三和弦) */
+    private static short[] buildDoneChimeStereoPcm(int primerMs) {
+        int sr = CHIME_SAMPLE_RATE;
+        int primer = (sr * primerMs) / 1000;
+        int n1 = (int) (sr * 0.135);
+        int n2 = (int) (sr * 0.135);
+        int n3 = (int) (sr * 0.380);
+        int tail = (int) (sr * 0.080);
+        int totalFrames = primer + n1 + n2 + n3 + tail;
+        short[] out = new short[totalFrames * 2];
+
+        fillWakePrimerStereo(out, 0, primer);
+        int pos = primer;
+        mixBellNoteStereo(out, pos, n1, 783.99, 0.72, 0.12, 0.0, 0.24, 0.006, 0.110, 0.76);
+        pos += n1;
+        mixBellNoteStereo(out, pos, n2, 659.25, 0.72, 0.12, 0.0, 0.24, 0.006, 0.110, 0.76);
+        pos += n2;
+        // 尾音温暖 C 大三和弦 (C5 + E5 + G5 + C4 低音衬托)
+        mixBellNoteStereo(out, pos, n3, 523.25, 0.75, 0.10, 0.0, 0.22, 0.008, 0.205, 0.60);
+        mixBellNoteStereo(out, pos, n3, 659.25, 0.85, 0.10, 0.0, 0.0, 0.008, 0.190, 0.28);
+        mixBellNoteStereo(out, pos, n3, 783.99, 0.85, 0.10, 0.0, 0.0, 0.008, 0.175, 0.22);
+        return out;
+    }
+
+    /** 极低电平非零预热（约 -66 dBFS，人耳不可闻，用于提前唤醒蓝牙 A2DP 与手机功放防吞首音） */
+    private static void fillWakePrimerStereo(short[] out, int startFrame, int numFrames) {
+        int maxFrames = out.length / 2;
+        for (int i = 0; i < numFrames && (startFrame + i) < maxFrames; i++) {
+            short v = (short) Math.round(Math.sin(2.0 * Math.PI * 24.0 * i / CHIME_SAMPLE_RATE) * 14.0);
+            int idx = (startFrame + i) * 2;
+            out[idx] = v;
+            out[idx + 1] = v;
+        }
+    }
+
+    private static void mixBellNoteStereo(
+        short[] out,
+        int startFrame,
+        int numFrames,
+        double freq,
+        double w1,
+        double w2,
+        double w3,
+        double wSub,
+        double attackSec,
+        double decaySec,
+        double gain
+    ) {
+        int sr = CHIME_SAMPLE_RATE;
+        int maxFrames = out.length / 2;
+        int attackSamples = Math.max(1, (int) (sr * attackSec));
+        int releaseSamples = Math.max(1, (int) (sr * 0.015));
+        for (int i = 0; i < numFrames && (startFrame + i) < maxFrames; i++) {
+            double t = (double) i / sr;
+            double env = Math.exp(-t / decaySec);
+            if (i < attackSamples) {
+                double r = (double) i / attackSamples;
+                env *= 0.5 * (1.0 - Math.cos(Math.PI * r));
+            }
+            int remain = numFrames - 1 - i;
+            if (remain < releaseSamples) {
+                env *= (double) remain / releaseSamples;
+            }
+            double phase = 2.0 * Math.PI * freq * t;
+            double wave = w1 * Math.sin(phase)
+                + (w2 > 0 ? w2 * Math.sin(2.0 * phase) : 0.0)
+                + (w3 > 0 ? w3 * Math.sin(3.0 * phase) : 0.0)
+                + (wSub > 0 ? wSub * Math.sin(0.5 * phase) : 0.0);
+            int idx = (startFrame + i) * 2;
+            int sample = out[idx] + (int) Math.round(wave * env * gain * 32767.0);
+            if (sample > 32767) sample = 32767;
+            else if (sample < -32768) sample = -32768;
+            short s = (short) sample;
+            out[idx] = s;
+            out[idx + 1] = s;
+        }
+    }
+
+    private static byte[] wrapStereoPcm16AsWav(short[] pcm, int sampleRate) {
+        int channels = 2;
+        int bitsPerSample = 16;
+        int dataBytes = pcm.length * 2;
+        int byteRate = sampleRate * channels * bitsPerSample / 8;
+        int totalDataLen = dataBytes + 36;
+        byte[] wav = new byte[44 + dataBytes];
+        wav[0] = 'R'; wav[1] = 'I'; wav[2] = 'F'; wav[3] = 'F';
+        wav[4] = (byte) (totalDataLen & 0xff);
+        wav[5] = (byte) ((totalDataLen >> 8) & 0xff);
+        wav[6] = (byte) ((totalDataLen >> 16) & 0xff);
+        wav[7] = (byte) ((totalDataLen >> 24) & 0xff);
+        wav[8] = 'W'; wav[9] = 'A'; wav[10] = 'V'; wav[11] = 'E';
+        wav[12] = 'f'; wav[13] = 'm'; wav[14] = 't'; wav[15] = ' ';
+        wav[16] = 16; wav[17] = 0; wav[18] = 0; wav[19] = 0;
+        wav[20] = 1; wav[21] = 0;
+        wav[22] = (byte) channels; wav[23] = 0;
+        wav[24] = (byte) (sampleRate & 0xff);
+        wav[25] = (byte) ((sampleRate >> 8) & 0xff);
+        wav[26] = (byte) ((sampleRate >> 16) & 0xff);
+        wav[27] = (byte) ((sampleRate >> 24) & 0xff);
+        wav[28] = (byte) (byteRate & 0xff);
+        wav[29] = (byte) ((byteRate >> 8) & 0xff);
+        wav[30] = (byte) ((byteRate >> 16) & 0xff);
+        wav[31] = (byte) ((byteRate >> 24) & 0xff);
+        wav[32] = (byte) (channels * bitsPerSample / 8); wav[33] = 0;
+        wav[34] = (byte) bitsPerSample; wav[35] = 0;
+        wav[36] = 'd'; wav[37] = 'a'; wav[38] = 't'; wav[39] = 'a';
+        wav[40] = (byte) (dataBytes & 0xff);
+        wav[41] = (byte) ((dataBytes >> 8) & 0xff);
+        wav[42] = (byte) ((dataBytes >> 16) & 0xff);
+        wav[43] = (byte) ((dataBytes >> 24) & 0xff);
+        for (int i = 0; i < pcm.length; i++) {
+            int s = pcm[i];
+            wav[44 + i * 2] = (byte) (s & 0xff);
+            wav[44 + i * 2 + 1] = (byte) ((s >> 8) & 0xff);
+        }
+        return wav;
+    }
+
+    private void vibrateStartPattern() {
+        vibrateBrief(28);
+    }
+
+    private void vibrateDonePattern() {
+        try {
+            Vibrator vib = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
+            if (vib == null || !vib.hasVibrator()) return;
+            long[] timings = new long[] { 0, 35, 70, 55 };
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vib.vibrate(VibrationEffect.createWaveform(timings, -1));
+            } else {
+                vib.vibrate(timings, -1);
+            }
+        } catch (Throwable ignored) {}
     }
 
     private void requestAudioFocus() {
@@ -1590,5 +2278,6 @@ public class VoiceController {
         } catch (Throwable ignored) {}
         netExecutor.shutdownNow();
         wakeNetExecutor.shutdownNow();
+        chimeExecutor.shutdownNow();
     }
 }

@@ -260,9 +260,17 @@ def cmd_shot(out_path="", max_px=540, quality=72):
     return out_path
 
 
+ADB_IME = "com.android.adbkeyboard/.AdbIME"
+
+
 def _is_adb_ime(ime):
     low = (ime or "").lower()
     return "adbkeyboard" in low or "adbime" in low
+
+
+def _enable_and_set_adb_ime():
+    shell(f"ime enable {ADB_IME} >/dev/null 2>&1 && ime set {ADB_IME} >/dev/null 2>&1", timeout=6)
+    time.sleep(0.3)
 
 
 def _capture_ime():
@@ -275,6 +283,9 @@ def _restore_ime(prev_ime=""):
     out = shell("ime list -s", timeout=5, capture=True)
     imes = [line.strip() for line in out.splitlines() if "/" in line]
     non_adb = [i for i in imes if not _is_adb_ime(i)]
+    adb_imes = [i for i in imes if _is_adb_ime(i)]
+    if ADB_IME not in adb_imes:
+        adb_imes.append(ADB_IME)
     target = next((i for i in non_adb if "wetype" in i.lower()), "")
     if not target and prev_ime and not _is_adb_ime(prev_ime):
         target = prev_ime
@@ -286,7 +297,10 @@ def _restore_ime(prev_ime=""):
     if not target and non_adb:
         target = non_adb[0]
     if target:
-        shell(f"ime set {target}", timeout=5)
+        # Ensure target is switched first, then disable/hide ADB IMEs so the user never sees them
+        shell(f"ime set {target} >/dev/null 2>&1", timeout=5)
+        for adb_ime in adb_imes:
+            shell(f"ime disable {adb_ime} >/dev/null 2>&1", timeout=5)
 
 
 def _type_with_adb_ime(text):
@@ -298,8 +312,7 @@ def cmd_type(text):
     _ensure_control_allowed()
     prev = _capture_ime()
     try:
-        shell("ime set com.android.adbkeyboard/.AdbIME >/dev/null 2>&1", timeout=5)
-        time.sleep(0.25)
+        _enable_and_set_adb_ime()
         _type_with_adb_ime(text)
         time.sleep(0.2)
     finally:
@@ -353,8 +366,7 @@ def cmd_do(steps):
             if s.startswith("type "):
                 text = s[5:]
                 if not adb_ime_active:
-                    shell("ime set com.android.adbkeyboard/.AdbIME >/dev/null 2>&1", timeout=5)
-                    time.sleep(0.25)
+                    _enable_and_set_adb_ime()
                     adb_ime_active = True
                 _ensure_control_allowed()
                 _type_with_adb_ime(text)
