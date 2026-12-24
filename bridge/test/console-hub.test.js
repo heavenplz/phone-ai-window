@@ -200,21 +200,185 @@ test("console-hub coalesces rapid follow-ups, streams live progress, and support
     })).json();
     assert.equal(backAuto.session.tier, "auto");
 
-    // 7. Sending a normal message while a task is actively running immediately intervenes (aborts old task & runs new message)
+    // 7. Sending a normal message while a task is actively running preempts (suspends) it, runs the new message immediately, and auto-resumes the suspended task; explicit interrupt=true redirects permanently without resuming old task
     await fetch(`${baseUrl}/api/console/send`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
       body: JSON.stringify({ sessionId: "main", text: "LONG_TASK_INTERVENE" })
     });
-    await new Promise((r) => setTimeout(r, 200));
-    const interveneRes = await (await fetch(`${baseUrl}/api/console/send`, {
+    await new Promise((r) => setTimeout(r, 150));
+    const preemptRes = await (await fetch(`${baseUrl}/api/console/send`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
-      body: JSON.stringify({ sessionId: "main", text: "改发微信给张三" })
+      body: JSON.stringify({ sessionId: "main", text: "插队先做这件事" })
     })).json();
-    assert.equal(interveneRes.intervened, true);
-    await new Promise((r) => setTimeout(r, 260));
+    assert.equal(preemptRes.queued, true);
+    assert.equal(preemptRes.preempted, true);
+    assert.equal(preemptRes.suspendedCount, 1);
+    await new Promise((r) => setTimeout(r, 140));
+    // "插队先做这件事" finished and LONG_TASK_INTERVENE auto-resumed
+    assert.ok(seenPrompts.includes("插队先做这件事"));
+    assert.ok(seenPrompts[seenPrompts.length - 1].includes("自动续跑被插队暂挂的原任务"));
+    assert.ok(seenPrompts[seenPrompts.length - 1].includes("LONG_TASK_INTERVENE"));
+
+    // Explicit interrupt=true redirects immediately and discards suspended tasks
+    const redirectRes = await (await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "secret-tok-123" },
+      body: JSON.stringify({ sessionId: "main", text: "改发微信给张三", interrupt: true })
+    })).json();
+    assert.equal(redirectRes.intervened, true);
+    assert.equal(redirectRes.redirected, true);
+    await new Promise((r) => setTimeout(r, 200));
     assert.equal(seenPrompts[seenPrompts.length - 1], "改发微信给张三");
+    const afterRedirectState = await (await fetch(`${baseUrl}/api/console/state?messages=0`, {
+      headers: { "X-Console-Token": "secret-tok-123" }
+    })).json();
+    assert.equal(afterRedirectState.queue.suspendedCount, 0);
+  } finally {
+    server.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("console-hub preempts running task on new input (A -> B -> C -> resume B -> resume A), fires start chime per input, and chimes finish once at the end", async () => {
+  const dir = fsSync.mkdtempSync(path.join(os.tmpdir(), "console-hub-preempt-"));
+  const events = [];
+  const seenHistoryByEvent = {};
+  const seenPromptByEvent = {};
+  let activeAbort = null;
+  let simulatedActive = { active: false };
+  const attemptCounts = { A: 0, B: 0, C: 0 };
+
+  const hub = createConsoleHub({
+    dataDir: dir,
+    htmlFile: path.resolve(__dirname, "..", "console-web.html"),
+    consoleToken: "tok",
+    coalesceMs: 20,
+    runTask: async ({ text, history, onProgress }) => {
+      const label = text.includes("TASK_C") ? "C" : text.includes("TASK_B") ? "B" : "A";
+      attemptCounts[label] += 1;
+      const runKey = `${label}#${attemptCounts[label]}`;
+      simulatedActive = { active: true, startedAt: new Date(Date.now() + 1000).toISOString(), elapsedSeconds: 0 };
+      events.push(`start:${runKey}`);
+      seenPromptByEvent[runKey] = text;
+      seenHistoryByEvent[runKey] = history.map((h) => h.text);
+      onProgress({ kind: "tool", summary: `执行${runKey}中` });
+
+      // First attempts of A and B run long enough to be preempted; C and resumed runs complete quickly
+      const durationMs = (label === "A" && attemptCounts.A === 1) || (label === "B" && attemptCounts.B === 1) ? 400 : 45;
+      return await new Promise((resolve) => {
+        const timer = setTimeout(() => {
+          activeAbort = null;
+          events.push(`done:${runKey}`);
+          simulatedActive = { active: false };
+          resolve({ ok: true, output: `done ${label}` });
+        }, durationMs);
+        activeAbort = (mode) => {
+          clearTimeout(timer);
+          activeAbort = null;
+          events.push(`preempted:${runKey}:${mode}`);
+          simulatedActive = { active: false };
+          resolve({ ok: false, aborted: true, stopMode: mode, abortReason: "preempted" });
+        };
+      });
+    },
+    abortActiveTask: ({ mode }) => {
+      if (!activeAbort) return { aborted: false, displayName: "" };
+      const fn = activeAbort;
+      fn(mode);
+      return { aborted: true, displayName: "Gemini" };
+    },
+    getActiveTaskStatus: () => simulatedActive,
+    getBlackScreenStatus: () => ({ active: false, auto: false }),
+    ensurePhoneBlackScreen: async () => ({ ok: true }),
+    stopBlackScreenAndWake: async () => ({ ok: true }),
+    setAutoBlackScreen: async () => {},
+    getPhoneStatus: async () => ({ devices: [], activeSerial: "" }),
+    reconnectPhone: async () => ({ devices: [], attempts: [] }),
+    parseInterruptCommand: () => null,
+    parseInstantPhoneScreenCommand: () => null
+  });
+
+  const { server, baseUrl } = await startTestServer(hub);
+  try {
+    const observedFinAt = new Set();
+    const observedStartAt = new Set();
+    const poll = setInterval(async () => {
+      try {
+        const s = await (await fetch(`${baseUrl}/api/console/state?messages=0`, { headers: { "X-Console-Token": "tok" } })).json();
+        if (s.lastFinishedAt) observedFinAt.add(s.lastFinishedAt);
+        if (s.lastStartedAt) observedStartAt.add(s.lastStartedAt);
+      } catch {}
+    }, 25);
+
+    const resA = await (await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ sessionId: "main", text: "TASK_A" })
+    })).json();
+    assert.ok(resA.state.lastStartedAt);
+    observedStartAt.add(resA.state.lastStartedAt);
+
+    // Wait for A#1 to be running, then preempt with B
+    await new Promise((r) => setTimeout(r, 80));
+    const resB = await (await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ sessionId: "main", text: "TASK_B" })
+    })).json();
+    assert.equal(resB.preempted, true);
+    assert.equal(resB.suspendedCount, 1);
+    assert.notEqual(resB.state.lastStartedAt, resA.state.lastStartedAt);
+    observedStartAt.add(resB.state.lastStartedAt);
+
+    // Wait for B#1 to be running, then preempt with C
+    await new Promise((r) => setTimeout(r, 90));
+    const resC = await (await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ sessionId: "main", text: "TASK_C" })
+    })).json();
+    assert.equal(resC.preempted, true);
+    assert.equal(resC.suspendedCount, 2);
+    assert.notEqual(resC.state.lastStartedAt, resB.state.lastStartedAt);
+    observedStartAt.add(resC.state.lastStartedAt);
+
+    // Wait for C -> resume B -> resume A to all complete
+    await new Promise((r) => setTimeout(r, 500));
+    clearInterval(poll);
+
+    assert.deepEqual(events, [
+      "start:A#1",
+      "preempted:A#1:preempt",
+      "start:B#1",
+      "preempted:B#1:preempt",
+      "start:C#1",
+      "done:C#1",
+      "start:B#2",
+      "done:B#2",
+      "start:A#2",
+      "done:A#2"
+    ]);
+    // Preempting turn B#1 sees suspension note telling it not to answer A
+    assert.ok(seenHistoryByEvent["B#1"].some((t) => t.includes("已被暂挂") && t.includes("只专注处理当前最新这条插队指令")));
+    // Resumed B#2 and A#2 carry clean resume prompts with previous step hints
+    assert.ok(seenPromptByEvent["B#2"].includes("自动续跑被插队暂挂的原任务"));
+    assert.ok(seenPromptByEvent["B#2"].includes("执行B#1中"));
+    assert.ok(seenPromptByEvent["B#2"].includes("TASK_B"));
+    assert.ok(seenPromptByEvent["A#2"].includes("自动续跑被插队暂挂的原任务"));
+    assert.ok(seenPromptByEvent["A#2"].includes("执行A#1中"));
+    assert.ok(seenPromptByEvent["A#2"].includes("TASK_A"));
+
+    const st = await (await fetch(`${baseUrl}/api/console/state?messages=0`, { headers: { "X-Console-Token": "tok" } })).json();
+    assert.equal(st.queue.queuedCount, 0);
+    assert.equal(st.queue.suspendedCount, 0);
+    // Start chime (lastStartedAt) fires once per user input (A, B, C) and NEVER refires when B#2 / A#2 auto-resume
+    assert.equal(observedStartAt.size, 3);
+    assert.equal(st.lastStartedAt, resC.state.lastStartedAt);
+    // Completion chime (lastFinishedAt) fires ONLY once after C, B, and A all finish
+    assert.equal(observedFinAt.size, 1);
+    assert.ok(st.lastFinishedAt && observedFinAt.has(st.lastFinishedAt));
   } finally {
     server.close();
     await fs.rm(dir, { recursive: true, force: true });
@@ -339,6 +503,64 @@ test("console-hub exposes bridge identity, clears stale lastVoiceReply on new ta
     await new Promise((r) => setTimeout(r, 150));
     const st2 = await (await fetch(`${baseUrl}/api/console/state?messages=0`, { headers: { "X-Console-Token": "tok" } })).json();
     assert.equal(st2.lastVoiceReply, null);
+  } finally {
+    server.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("extractAssistantImages attaches allowed local images referenced in assistant reply", async () => {
+  const os = require("node:os");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "console-img-"));
+  const hub = createConsoleHub({
+    dataDir: dir,
+    htmlFile: path.resolve(__dirname, "..", "console-web.html"),
+    consoleToken: "tok",
+    coalesceMs: 20,
+    runTask: async ({ text }) => {
+      const target = text.match(/IMG=([^\s]+)/)?.[1] || "";
+      return {
+        ok: true,
+        output: `标注好了：[预览图](file://${target}) 以及非法路径 [x](file:///etc/hosts.png)`
+      };
+    },
+    abortActiveTask: () => ({ aborted: false, displayName: "" }),
+    getActiveTaskStatus: () => ({ active: false }),
+    getBlackScreenStatus: () => ({ active: false, auto: false }),
+    ensurePhoneBlackScreen: async () => ({ ok: true }),
+    stopBlackScreenAndWake: async () => ({ ok: true }),
+    setAutoBlackScreen: async () => {},
+    getPhoneStatus: async () => ({ devices: [], activeSerial: "" }),
+    reconnectPhone: async () => ({ devices: [], attempts: [] }),
+    parseInterruptCommand: () => null,
+    parseInstantPhoneScreenCommand: () => null
+  });
+  const { server, baseUrl } = await startTestServer(hub);
+  try {
+    const imgDir = path.join(dir, "sub dir");
+    await fs.mkdir(imgDir, { recursive: true });
+    const imgPath = path.join(imgDir, "demo.png");
+    const pngBytes = Buffer.from("89504e470d0a1a0a0000000d49484452", "hex");
+    await fs.writeFile(imgPath, pngBytes);
+    const encoded = encodeURI(imgPath);
+
+    await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ sessionId: "main", text: `IMG=${encoded}` })
+    });
+    await new Promise((r) => setTimeout(r, 250));
+
+    const st = await (await fetch(`${baseUrl}/api/console/state?messages=10`, { headers: { "X-Console-Token": "tok" } })).json();
+    const assistantMsg = st.messages.filter((m) => m.role === "assistant").pop();
+    assert.ok(assistantMsg, "expected assistant message");
+    assert.equal(assistantMsg.images.length, 1);
+    assert.equal(assistantMsg.images[0].contentType, "image/png");
+    assert.ok(assistantMsg.images[0].url.startsWith("/api/console/attachments/console_out_"));
+
+    const imgRes = await fetch(`${baseUrl}${assistantMsg.images[0].url}?token=tok`);
+    assert.equal(imgRes.status, 200);
+    assert.equal(imgRes.headers.get("content-type"), "image/png");
   } finally {
     server.close();
     await fs.rm(dir, { recursive: true, force: true });

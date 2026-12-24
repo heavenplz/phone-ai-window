@@ -322,6 +322,25 @@
   .msg-images img {
     max-width: 170px; max-height: 170px; border-radius: 8px;
     border: 1px solid rgba(255,255,255,0.16); object-fit: cover; display: block;
+    cursor: zoom-in;
+  }
+  .msg.assistant .msg-images img {
+    max-width: 100%; max-height: 300px; object-fit: contain;
+    background: rgba(0,0,0,0.32);
+  }
+  .img-lightbox {
+    display: none; position: fixed; inset: 0; z-index: 9999;
+    background: rgba(0,0,0,0.92); align-items: center; justify-content: center;
+    padding: 12px; box-sizing: border-box;
+  }
+  .img-lightbox.show { display: flex; }
+  .img-lightbox img {
+    max-width: 100%; max-height: 100%; object-fit: contain; border-radius: 8px;
+  }
+  .img-lightbox-close {
+    position: fixed; top: 12px; right: 14px; border: none;
+    background: rgba(255,255,255,0.18); color: #fff; font-size: 20px;
+    width: 34px; height: 34px; border-radius: 50%; cursor: pointer;
   }
   .img-preview-bar {
     display: none; gap: 7px; overflow-x: auto; padding-bottom: 6px;
@@ -811,7 +830,7 @@ function appendMessageEl(msg, opts = {}) {
   if (Array.isArray(msg.images) && msg.images.length > 0) {
     const imgsHtml = msg.images.map(im => {
       const src = im.dataUrl || (im.url ? (TOKEN ? `${im.url}?token=${encodeURIComponent(TOKEN)}` : im.url) : "");
-      return src ? `<img src="${esc(src)}" alt="图片" />` : "";
+      return src ? `<img src="${esc(src)}" alt="图片" onclick="openImgLightbox(this.src)" />` : "";
     }).join("");
     if (imgsHtml) html += `<div class="msg-images">${imgsHtml}</div>`;
   }
@@ -911,20 +930,30 @@ function renderState(snap) {
   pill.className = `status-pill ${state.status || "idle"}`;
 
   const isRunning = state.status === "running";
+  const pendingTag = () => {
+    const qn = Number(state.queue?.queuedCount || 0);
+    const sn = Number(state.queue?.suspendedCount || 0);
+    if (sn > 0 && qn > 0) return ` · 插队${qn}/待续跑${sn}`;
+    if (sn > 0) return ` · 待续跑${sn}`;
+    if (qn > 0) return ` · 排队${qn}`;
+    return "";
+  };
   if (isRunning) {
     const sec = Number(state.activeTask?.elapsedSeconds || 0);
     taskStartClientMs = Date.now() - sec * 1000;
-    label.textContent = `AI 运行中 ${sec}s`;
+    label.textContent = `AI 运行中 ${sec}s${pendingTag()}`;
     if (!elapsedTimer) {
       elapsedTimer = setInterval(() => {
         if (state.status !== "running") return;
         const s = Math.max(0, Math.floor((Date.now() - taskStartClientMs) / 1000));
-        document.getElementById("statusLabel").textContent = `AI 运行中 ${s}s`;
+        document.getElementById("statusLabel").textContent = `AI 运行中 ${s}s${pendingTag()}`;
       }, 1000);
     }
   } else {
     if (elapsedTimer) { clearInterval(elapsedTimer); elapsedTimer = null; }
-    label.textContent = state.status === "paused" ? "AI 暂停" : "AI 待机";
+    label.textContent = state.status === "paused"
+      ? `AI 暂停${pendingTag()}`
+      : "AI 待机";
   }
 
   const btnRun = document.getElementById("btnRunToggle");
@@ -1451,10 +1480,10 @@ function fmtResetCountdown(iso, label = "") {
     if (diffMs <= 0) return `即将${label}重置`;
     if (diffMs < 3600000) {
       const mins = Math.max(1, Math.ceil(diffMs / 60000));
-      return `${mins}分钟后${label}重置`;
+      return `差${mins}分钟${label}重置`;
     }
     const hours = Math.max(1, Math.round(diffMs / 3600000));
-    return `${hours}小时后${label}重置`;
+    return `差${hours}小时${label}重置`;
   } catch { return ""; }
 }
 
@@ -2009,6 +2038,20 @@ composer.addEventListener("paste", async (e) => {
   }
 });
 
+function openImgLightbox(src) {
+  const lb = document.getElementById("imgLightbox");
+  const img = document.getElementById("imgLightboxImg");
+  if (!lb || !img || !src) return;
+  img.src = src;
+  lb.classList.add("show");
+}
+function closeImgLightbox() {
+  const lb = document.getElementById("imgLightbox");
+  const img = document.getElementById("imgLightboxImg");
+  if (lb) lb.classList.remove("show");
+  if (img) img.removeAttribute("src");
+}
+
 // 初始化
 syncActiveSessionToNative();
 loadState(true).then(() => { connectSSE(); refreshQuota(false); });
@@ -2016,5 +2059,9 @@ setInterval(refreshPhone, 30000);
 setInterval(() => refreshQuota(false), 300000);
 setInterval(() => { if (lastQuotaData && lastQuotaData.ok) renderQuota(lastQuotaData); }, 60000);
 </script>
+<div class="img-lightbox" id="imgLightbox" onclick="closeImgLightbox()">
+  <button type="button" class="img-lightbox-close" onclick="closeImgLightbox()" aria-label="关闭">×</button>
+  <img id="imgLightboxImg" alt="放大预览" onclick="event.stopPropagation()" />
+</div>
 </body>
 </html>

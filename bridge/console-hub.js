@@ -1,5 +1,6 @@
 const fs = require("node:fs/promises");
 const fsSync = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
@@ -91,13 +92,21 @@ function createConsoleHub(deps) {
   let paused = false;
   let pausedSessionId = "";
   let runningConsole = false;
+  let activeConsoleTurn = null;
   let lastStartedAt = "";
   let lastFinishedAt = "";
+  function bumpLastStartedAt() {
+    const prevMs = lastStartedAt ? Date.parse(lastStartedAt) : 0;
+    const nextMs = Math.max(Date.now(), Number.isFinite(prevMs) && prevMs > 0 ? prevMs + 1 : 0);
+    lastStartedAt = new Date(nextMs).toISOString();
+    return lastStartedAt;
+  }
   let lastVoiceReply = null;
   let coalesceTimer = null;
   let quotaCache = null;
   let quotaInflight = null;
-  const sessionQueues = new Map(); // sessionId -> Array<{ msgId, text, createdAt }>
+  const sessionQueues = new Map(); // sessionId -> Array<{ msgId, text, createdAt, enqueuedAtMs }>
+  const suspendedTasks = new Map(); // sessionId -> Array<{ msgIds, originalText, images, voiceReply, createdAt, enqueuedAtMs, interruptedSteps, preemptedAt }>
   const interruptedNotes = new Map(); // sessionId -> string (recent steps from an interrupted turn)
   const pendingVoiceReplySessions = new Set(); // sessionId paused during a voice-originated turn
 
@@ -210,19 +219,35 @@ function createConsoleHub(deps) {
     return sessionQueues.get(sid);
   }
 
+  function getSuspendedStack(sessionId) {
+    const sid = safeSessionId(sessionId);
+    if (!suspendedTasks.has(sid)) suspendedTasks.set(sid, []);
+    return suspendedTasks.get(sid);
+  }
+
   function totalQueuedCount() {
     let n = 0;
     for (const q of sessionQueues.values()) n += q.length;
     return n;
   }
 
+  function totalSuspendedCount() {
+    let n = 0;
+    for (const s of suspendedTasks.values()) n += s.length;
+    return n;
+  }
+
   function queueSummary(sessionId) {
     const q = getQueue(sessionId);
+    const s = getSuspendedStack(sessionId);
     return {
       sessionId: safeSessionId(sessionId),
       queuedCount: q.length,
+      suspendedCount: s.length,
       totalQueued: totalQueuedCount(),
-      items: q.map((i) => ({ msgId: i.msgId, text: i.text, createdAt: i.createdAt }))
+      totalSuspended: totalSuspendedCount(),
+      items: q.map((i) => ({ msgId: i.msgId, text: i.text, createdAt: i.createdAt })),
+      suspendedItems: s.map((i) => ({ text: i.originalText, preemptedAt: i.preemptedAt }))
     };
   }
 
@@ -269,7 +294,8 @@ function createConsoleHub(deps) {
       : active.elapsedSeconds || 0;
 
     const activeStartedIso = active.active && active.startedAt ? String(active.startedAt) : "";
-    if (activeStartedIso && (!lastStartedAt || activeStartedIso > lastStartedAt)) {
+    // 仅在非控制窗发起的外部任务（如飞书）启动时同步 lastStartedAt，避免排队续跑时误触发开始提示音
+    if (!runningConsole && !liveProgress.running && activeStartedIso && (!lastStartedAt || activeStartedIso > lastStartedAt)) {
       lastStartedAt = activeStartedIso;
     }
 
@@ -369,13 +395,76 @@ function createConsoleHub(deps) {
     coalesceTimer.unref();
   }
 
-  function findNextQueuedSession(preferredSessionId) {
+  function findNextTaskTarget(preferredSessionId) {
     const pref = safeSessionId(preferredSessionId || "main");
-    if (getQueue(pref).length > 0) return pref;
+    if (getQueue(pref).length > 0) return { sid: pref, source: "queue" };
     for (const [sid, q] of sessionQueues.entries()) {
-      if (q.length > 0) return sid;
+      if (q.length > 0) return { sid, source: "queue" };
     }
-    return "";
+    if (getSuspendedStack(pref).length > 0) return { sid: pref, source: "suspended" };
+    for (const [sid, s] of suspendedTasks.entries()) {
+      if (s.length > 0) return { sid, source: "suspended" };
+    }
+    return null;
+  }
+
+  function findNextQueuedSession(preferredSessionId) {
+    const target = findNextTaskTarget(preferredSessionId);
+    return target ? target.sid : "";
+  }
+
+  async function extractAssistantImages(text) {
+    const raw = String(text || "");
+    if (!raw) return [];
+    const candidates = [];
+    const seen = new Set();
+    const re = /!?\[[^\]]*\]\(((?:file:\/\/)?\/[^)\s]+)\)/gi;
+    let m;
+    while ((m = re.exec(raw)) !== null && candidates.length < 6) {
+      let target = m[1].replace(/^file:\/\//i, "");
+      try { target = decodeURIComponent(target); } catch {}
+      const ext = path.extname(target).toLowerCase();
+      if (![".jpg", ".jpeg", ".png", ".webp", ".gif"].includes(ext)) continue;
+      if (seen.has(target)) continue;
+      seen.add(target);
+      candidates.push({ target, ext });
+    }
+    if (candidates.length === 0) return [];
+
+    const allowedRoots = [
+      path.resolve(__dirname, ".."),
+      path.resolve(dataDir),
+      path.join(os.homedir(), ".gemini", "antigravity-cli", "brain"),
+      os.tmpdir(),
+      "/tmp",
+      "/private/tmp"
+    ].map((p) => {
+      try { return fsSync.realpathSync(p); } catch { return path.resolve(p); }
+    });
+
+    await fs.mkdir(attachmentsDir, { recursive: true });
+    const saved = [];
+    for (const item of candidates) {
+      let realPath;
+      try { realPath = fsSync.realpathSync(item.target); } catch { continue; }
+      const allowed = allowedRoots.some((root) => realPath === root || realPath.startsWith(root + path.sep));
+      if (!allowed) continue;
+      let buf;
+      try { buf = await fs.readFile(realPath); } catch { continue; }
+      if (buf.length === 0 || buf.length > 12 * 1024 * 1024) continue;
+      const ext = item.ext === ".jpeg" ? "jpg" : item.ext.slice(1);
+      const contentType = ext === "png" ? "image/png" : ext === "webp" ? "image/webp" : ext === "gif" ? "image/gif" : "image/jpeg";
+      const filename = `console_out_${Date.now()}_${crypto.randomBytes(4).toString("hex")}.${ext}`;
+      const fullPath = path.join(attachmentsDir, filename);
+      await fs.writeFile(fullPath, buf, { mode: 0o600 });
+      saved.push({
+        filename,
+        contentType,
+        bytes: buf.length,
+        url: `/api/console/attachments/${filename}`
+      });
+    }
+    return saved;
   }
 
   async function saveDataUrlImages(rawImages) {
@@ -407,21 +496,65 @@ function createConsoleHub(deps) {
 
   async function drainNext(preferredSessionId) {
     await ensureInit();
-    if (paused || runningConsole) return;
-    const sid = findNextQueuedSession(preferredSessionId);
-    if (!sid) return;
+    if (paused || runningConsole || getActiveTaskStatus().active) return;
+    const target = findNextTaskTarget(preferredSessionId);
+    if (!target) return;
 
+    const sid = target.sid;
+    const isResumed = target.source === "suspended";
     const q = getQueue(sid);
-    if (q.length === 0) return;
+    const suspendedStack = getSuspendedStack(sid);
 
-    // 合并同一会话短时间连续追加的多句话与图片
-    const batch = q.splice(0, q.length);
-    const combinedText = batch.map((b) => b.text).filter(Boolean).join("\n");
-    const wantsVoiceReply = batch.some((b) => Boolean(b.voiceReply)) || pendingVoiceReplySessions.has(sid);
-    pendingVoiceReplySessions.delete(sid);
-    const combinedImages = [];
-    for (const b of batch) {
-      if (Array.isArray(b.images)) combinedImages.push(...b.images);
+    let batchMsgIds = [];
+    let originalText = "";
+    let combinedText = "";
+    let combinedImages = [];
+    let wantsVoiceReply = false;
+    let batchCreatedAt = new Date().toISOString();
+    let batchEnqueuedAtMs = Date.now();
+
+    if (isResumed) {
+      const resumedItem = suspendedStack.shift();
+      if (!resumedItem) return;
+      batchMsgIds = Array.isArray(resumedItem.msgIds) ? resumedItem.msgIds : [];
+      originalText = String(resumedItem.originalText || "");
+      const resumePrefix = resumedItem.interruptedSteps
+        ? `[自动续跑被插队暂挂的原任务] 你刚才执行到「${resumedItem.interruptedSteps}」时因用户插队新指令而暂挂；插队指令现已处理完毕，请接着完成下面这条原任务（不要重复已完成的操作）：`
+        : "[自动续跑被插队暂挂的原任务] 插队指令现已处理完毕，请接着完成下面这条原任务（不要重复已完成的操作）：";
+      combinedText = originalText
+        ? `${resumePrefix}\n${originalText}`
+        : `${resumePrefix}\n请继续处理原任务附带的图片。`;
+      combinedImages = Array.isArray(resumedItem.images) ? resumedItem.images : [];
+      wantsVoiceReply = Boolean(resumedItem.voiceReply) || pendingVoiceReplySessions.has(sid);
+      pendingVoiceReplySessions.delete(sid);
+      batchCreatedAt = resumedItem.createdAt || batchCreatedAt;
+      batchEnqueuedAtMs = resumedItem.enqueuedAtMs || batchEnqueuedAtMs;
+    } else {
+      if (q.length === 0) return;
+      // 合并 coalesceMs 窗口内瞬间连发的多句；运行中收到新消息时会自动抢占插队，完成后再续跑原任务
+      const burstWindowMs = Math.max(coalesceMs, 50);
+      const batch = [q.shift()];
+      while (q.length > 0) {
+        const prev = batch[batch.length - 1];
+        const next = q[0];
+        const prevMs = Number(prev.enqueuedAtMs || 0);
+        const nextMs = Number(next.enqueuedAtMs || 0);
+        if (prevMs > 0 && nextMs > 0 && nextMs - prevMs <= burstWindowMs) {
+          batch.push(q.shift());
+        } else {
+          break;
+        }
+      }
+      batchMsgIds = batch.map((b) => b.msgId);
+      originalText = batch.map((b) => b.text).filter(Boolean).join("\n");
+      combinedText = originalText;
+      wantsVoiceReply = batch.some((b) => Boolean(b.voiceReply)) || pendingVoiceReplySessions.has(sid);
+      pendingVoiceReplySessions.delete(sid);
+      for (const b of batch) {
+        if (Array.isArray(b.images)) combinedImages.push(...b.images);
+      }
+      batchCreatedAt = batch[0].createdAt || batchCreatedAt;
+      batchEnqueuedAtMs = batch[0].enqueuedAtMs || batchEnqueuedAtMs;
     }
     broadcast("queue_updated", queueSummary(sid));
 
@@ -431,15 +564,18 @@ function createConsoleHub(deps) {
     const displayName = ENGINE_LABELS[engine] || engine;
 
     const existingMessages = await loadMessages(sid);
-    // 排除刚刚落库的本批次用户消息作为 history（避免重复出现在 prompt 的历史与当前消息里）
-    const batchIds = new Set(batch.map((b) => b.msgId));
+    // 排除本批次消息（非续跑）以及仍在队列中待执行的后续消息，避免未来待执行任务提前混入当前历史
+    const excludedIds = new Set([
+      ...(!isResumed ? batchMsgIds : []),
+      ...q.map((item) => item.msgId)
+    ]);
     const history = existingMessages
-      .filter((m) => !batchIds.has(m.id) && (m.role === "user" || m.role === "assistant") && m.status !== "error")
+      .filter((m) => !excludedIds.has(m.id) && (m.role === "user" || m.role === "assistant") && m.status !== "error")
       .map((m) => ({ role: m.role, text: m.text, images: m.images }));
     let previousTier = "";
     for (let i = existingMessages.length - 1; i >= 0; i -= 1) {
       const m = existingMessages[i];
-      if (!batchIds.has(m.id) && m.role === "assistant" && m.status !== "error") {
+      if (!excludedIds.has(m.id) && m.role === "assistant" && m.status !== "error") {
         const candidate = String(m.resolvedTier || m.tier || "").trim().toLowerCase();
         if (candidate === "low" || candidate === "mid" || candidate === "high") {
           previousTier = candidate;
@@ -452,20 +588,46 @@ function createConsoleHub(deps) {
       interruptedNotes.delete(sid);
       history.push({ role: "assistant", text: prevInterrupted });
     }
+    if (!isResumed && suspendedStack.length > 0) {
+      const topSuspended = suspendedStack[0];
+      const briefText = String(topSuspended.originalText || "").slice(0, 120);
+      const stepHint = topSuspended.interruptedSteps ? `（已执行到：${topSuspended.interruptedSteps}）` : "";
+      const countHint = suspendedStack.length > 1 ? `（共 ${suspendedStack.length} 条原任务暂挂等待自动续跑）` : "";
+      history.push({
+        role: "assistant",
+        text: `[系统状态：用户的上一条任务「${briefText}」${stepHint}已被暂挂${countHint}，待你完成当前这条插队新指令后系统会自动续跑原任务。请本轮只专注处理当前最新这条插队指令，不要提前替原任务执行或收尾。]`
+      });
+    }
 
     // 开始新一轮任务时立即清空上一轮的 lastVoiceReply，防止断线重连/轮询误重播旧语音
     lastVoiceReply = null;
     runningConsole = true;
+    const currentTurn = {
+      sessionId: sid,
+      msgIds: batchMsgIds,
+      originalText,
+      images: combinedImages,
+      voiceReply: wantsVoiceReply,
+      createdAt: batchCreatedAt,
+      enqueuedAtMs: batchEnqueuedAtMs,
+      preemptRequested: false
+    };
+    activeConsoleTurn = currentTurn;
     const startedAtMs = Date.now();
-    lastStartedAt = new Date(startedAtMs).toISOString();
+    const startedAtIso = new Date(startedAtMs).toISOString();
+    const startStepLabel = isResumed
+      ? `正在自动续跑原任务（${displayName}）…`
+      : `正在启动 ${displayName}…`;
+    // 开始提示音（lastStartedAt）在收到每条用户输入/恢复指令时立即更新，
+    // 插队切换或自动续跑原任务时不再重复更新
     liveProgress = {
       running: true,
       sessionId: sid,
       engine,
       displayName,
       startedAt: startedAtMs,
-      currentStep: `正在启动 ${displayName}…`,
-      liveSteps: [{ ts: lastStartedAt, kind: "status", text: `正在启动 ${displayName}…` }],
+      currentStep: startStepLabel,
+      liveSteps: [{ ts: startedAtIso, kind: "status", text: startStepLabel }],
       streamingText: ""
     };
     broadcastState(sid);
@@ -500,10 +662,26 @@ function createConsoleHub(deps) {
         liveSteps: [],
         streamingText: ""
       };
+      if (activeConsoleTurn === currentTurn) {
+        activeConsoleTurn = null;
+      }
       runningConsole = false;
 
       if (result?.aborted) {
-        const label = result.stopMode === "pause" ? "暂停" : result.stopMode === "redirect" ? "介入切换" : "停止";
+        const label = result.stopMode === "pause"
+          ? "暂停"
+          : result.stopMode === "redirect"
+            ? "介入切换"
+            : result.stopMode === "preempt"
+              ? "插队暂挂"
+              : "停止";
+        const wasPreempted = Boolean(
+          result.stopMode === "preempt" ||
+          (currentTurn.preemptRequested &&
+            result.stopMode !== "stop" &&
+            result.stopMode !== "pause" &&
+            result.stopMode !== "redirect")
+        );
         if (result.interruptedBy === "user_yield") {
           paused = true;
           pausedSessionId = sid;
@@ -531,8 +709,22 @@ function createConsoleHub(deps) {
             status: "aborted",
             text: `🛑 已触发手机物理急停（${result.abortReason || "连按音量键"}），已暂停当前任务。`
           });
+        } else if (wasPreempted) {
+          // 抢占插队模式：暂挂当前任务压入待续跑栈，待插队新指令完成后自动续跑
+          const tailSteps = finishedSteps.slice(-4).map((s) => s.text).filter(Boolean).join(" → ");
+          getSuspendedStack(sid).unshift({
+            msgIds: currentTurn.msgIds,
+            originalText: currentTurn.originalText,
+            images: currentTurn.images,
+            voiceReply: currentTurn.voiceReply,
+            createdAt: currentTurn.createdAt,
+            enqueuedAtMs: currentTurn.enqueuedAtMs,
+            interruptedSteps: tailSteps,
+            preemptedAt: new Date().toISOString()
+          });
+          broadcast("queue_updated", queueSummary(sid));
         } else if (result.stopMode === "redirect") {
-          // 用户发来新消息直接介入：不额外插入乱序系统气泡，仅把已执行到的步骤留作下轮上下文
+          // 用户显式打断切新指令：不续跑旧任务，仅把已执行到的步骤留作下轮上下文
           const tailSteps = finishedSteps.slice(-4).map((s) => s.text).filter(Boolean).join(" → ");
           interruptedNotes.set(
             sid,
@@ -553,6 +745,7 @@ function createConsoleHub(deps) {
         const finalText = result?.ok
           ? String(result.output || "").slice(0, maxOutputChars)
           : `${displayName} 执行失败：\n${String(result?.output || "未知错误").slice(0, maxOutputChars)}`;
+        const replyImages = result?.ok ? await extractAssistantImages(finalText) : [];
         await appendMessage(sid, {
           role: "assistant",
           engine,
@@ -562,10 +755,15 @@ function createConsoleHub(deps) {
           modelLabel: result?.modelLabel || "",
           routeReason: result?.routeReason || "",
           status: result?.ok ? "ok" : "error",
+          images: replyImages,
           steps: finishedSteps,
           text: finalText
         });
-        lastFinishedAt = new Date().toISOString();
+        // 多任务插队/续跑时，仅在全部待执行与待续跑任务都完成后才更新 lastFinishedAt（触发手机完成提示音）
+        const hasMorePending = !paused && Boolean(findNextTaskTarget(sid));
+        if (!hasMorePending) {
+          lastFinishedAt = new Date().toISOString();
+        }
         if (wantsVoiceReply) {
           const replyId = `vr_${Date.now()}_${crypto.randomBytes(3).toString("hex")}`;
           const formatted = formatForSpeech(finalText);
@@ -602,9 +800,10 @@ function createConsoleHub(deps) {
       }
     }
 
-    // 如果有新介入的消息待执行且未暂停，立刻无缝接管执行
-    if (!paused && findNextQueuedSession(sid)) {
-      scheduleDrain(sid, 20);
+    // 当前任务完成或插队暂挂后，优先执行新插队指令，其次自动续跑先前暂挂的旧任务
+    const nextTarget = !paused ? findNextTaskTarget(sid) : null;
+    if (nextTarget) {
+      scheduleDrain(nextTarget.sid, 20);
     }
   }
 
@@ -642,13 +841,15 @@ function createConsoleHub(deps) {
     pausedSessionId = "";
 
     const q = getQueue(sid);
-    if (q.length > 0) {
+    const s = getSuspendedStack(sid);
+    if (q.length > 0 || s.length > 0) {
+      const pendingCount = q.length + s.length;
       await appendMessage(sid, {
         role: "system",
         status: "ok",
         text: autoResume
-          ? `🔒 ${reason || "已锁屏 3 秒"}，自动开始执行队列中的 ${q.length} 条指令…`
-          : `▶ 开始执行队列中的 ${q.length} 条指令…`
+          ? `🔒 ${reason || "已锁屏 3 秒"}，自动开始执行待处理的 ${pendingCount} 条任务…`
+          : `▶ 开始执行待处理的 ${pendingCount} 条任务…`
       });
       broadcastState(sid);
       scheduleDrain(sid, 0);
@@ -667,7 +868,8 @@ function createConsoleHub(deps) {
           msgId: sysMsg.id,
           text: "请根据上面的上下文继续执行刚才因用户操作手机而暂停的任务。",
           voiceReply: carryVoice,
-          createdAt: sysMsg.createdAt
+          createdAt: sysMsg.createdAt,
+          enqueuedAtMs: Date.now()
         });
       } else {
         const msg = await appendMessage(sid, { role: "user", status: "sent", text: "继续" });
@@ -675,9 +877,11 @@ function createConsoleHub(deps) {
           msgId: msg.id,
           text: "请根据上面的上下文继续执行任务。",
           voiceReply: carryVoice,
-          createdAt: msg.createdAt
+          createdAt: msg.createdAt,
+          enqueuedAtMs: Date.now()
         });
       }
+      bumpLastStartedAt();
       broadcastState(sid);
       scheduleDrain(sid, 0);
       return buildStateSnapshot(sid);
@@ -701,7 +905,17 @@ function createConsoleHub(deps) {
     for (const [k, q] of sessionQueues.entries()) {
       cleared += q.length;
       q.length = 0;
+      const s = getSuspendedStack(k);
+      cleared += s.length;
+      s.length = 0;
       broadcast("queue_updated", queueSummary(k));
+    }
+    for (const [k, s] of suspendedTasks.entries()) {
+      if (s.length > 0) {
+        cleared += s.length;
+        s.length = 0;
+        broadcast("queue_updated", queueSummary(k));
+      }
     }
     const aborted = abortActiveTask({ mode: "stop", reason: "用户点击停止", source: "console" });
     interruptedNotes.delete(sid);
@@ -788,7 +1002,7 @@ function createConsoleHub(deps) {
           const st = interruptCmd.mode === "pause" ? await handlePause(sid) : await handleStop(sid);
           return { ok: true, instant: true, state: st };
         }
-        // "停 <新指令>"：立即中止并按新指令执行
+        // "停 <新指令>"：立即中止并按新指令执行（清空原暂挂与队列，不续跑旧任务）
         cancelAutoYield();
         const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed });
         paused = false;
@@ -796,7 +1010,9 @@ function createConsoleHub(deps) {
         abortActiveTask({ mode: "redirect", reason: "用户发来新指令纠偏", source: "console" });
         const q = getQueue(sid);
         q.length = 0;
-        q.push({ msgId: userMsg.id, text: interruptCmd.nextText, images: [], voiceReply, createdAt: userMsg.createdAt });
+        getSuspendedStack(sid).length = 0;
+        q.push({ msgId: userMsg.id, text: interruptCmd.nextText, images: [], voiceReply, createdAt: userMsg.createdAt, enqueuedAtMs: Date.now() });
+        bumpLastStartedAt();
         broadcast("queue_updated", queueSummary(sid));
         broadcastState(sid);
         scheduleDrain(sid, 120);
@@ -804,30 +1020,71 @@ function createConsoleHub(deps) {
       }
     }
 
-    // 普通对话消息（支持图文；若当前有任务运行或处于避让等待，新指令直接接管）
+    // 普通对话消息（支持图文；抢占插队模式：运行中收到新指令时暂挂当前任务、立即执行新指令，完成后自动续跑原任务）
     const hadYield = cancelAutoYield();
     const msgImages = savedImages.map(({ filename, url, contentType, bytes }) => ({ filename, url, contentType, bytes }));
     const userMsg = await appendMessage(sid, { role: "user", status: "sent", text: trimmed, images: msgImages });
     const q = getQueue(sid);
     const hasActiveTask = Boolean(runningConsole || getActiveTaskStatus().active);
 
-    if (interrupt || hasActiveTask || hadYield) {
+    if (interrupt) {
       paused = false;
       pausedSessionId = "";
       if (hasActiveTask) {
-        abortActiveTask({ mode: "redirect", reason: "用户新消息直接介入", source: "console" });
+        abortActiveTask({ mode: "redirect", reason: "用户主动打断并切换指令", source: "console" });
       }
-      q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, voiceReply, createdAt: userMsg.createdAt });
+      q.length = 0;
+      getSuspendedStack(sid).length = 0;
+      q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, voiceReply, createdAt: userMsg.createdAt, enqueuedAtMs: Date.now() });
+      bumpLastStartedAt();
+      broadcast("queue_updated", queueSummary(sid));
       broadcastState(sid);
       scheduleDrain(sid, 30);
-      return { ok: true, intervened: true, redirected: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
+      return {
+        ok: true,
+        intervened: true,
+        redirected: hasActiveTask,
+        userMessage: userMsg,
+        state: buildStateSnapshot(sid)
+      };
     }
 
-    q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, voiceReply, createdAt: userMsg.createdAt });
-    if (!paused && !runningConsole) {
+    if (hadYield && !hasActiveTask) {
+      paused = false;
+      pausedSessionId = "";
+    }
+
+    const canPreemptConsole = Boolean(!paused && runningConsole && activeConsoleTurn);
+    if (canPreemptConsole) {
+      const targetTurn = activeConsoleTurn;
+      targetTurn.preemptRequested = true;
+      q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, voiceReply, createdAt: userMsg.createdAt, enqueuedAtMs: Date.now() });
+      const abortRes = abortActiveTask({ mode: "preempt", reason: "用户发来新指令插队", source: "console" });
+      if (!abortRes?.aborted) {
+        targetTurn.preemptRequested = false;
+      }
+      bumpLastStartedAt();
+      broadcast("queue_updated", queueSummary(sid));
+      broadcastState(sid);
+      return {
+        ok: true,
+        queued: true,
+        preempted: Boolean(abortRes?.aborted),
+        queuedCount: q.length,
+        suspendedCount: getSuspendedStack(sid).length + (abortRes?.aborted ? 1 : 0),
+        userMessage: userMsg,
+        state: buildStateSnapshot(sid)
+      };
+    }
+
+    q.push({ msgId: userMsg.id, text: trimmed, images: savedImages, voiceReply, createdAt: userMsg.createdAt, enqueuedAtMs: Date.now() });
+    bumpLastStartedAt();
+    broadcast("queue_updated", queueSummary(sid));
+    broadcastState(sid);
+    if (!paused && !hasActiveTask) {
       scheduleDrain(sid, coalesceMs);
     }
-    return { ok: true, queued: true, userMessage: userMsg, state: buildStateSnapshot(sid) };
+    return { ok: true, queued: true, queuedCount: q.length, userMessage: userMsg, state: buildStateSnapshot(sid) };
   }
 
   async function switchEngine(sessionId, engine) {
@@ -893,6 +1150,7 @@ function createConsoleHub(deps) {
     }
     sessions = sessions.filter((s) => s.id !== sid);
     sessionQueues.delete(sid);
+    suspendedTasks.delete(sid);
     if (typeof onSessionReset === "function") {
       try { onSessionReset(sid); } catch {}
     }
@@ -906,6 +1164,7 @@ function createConsoleHub(deps) {
     await ensureInit();
     const sid = safeSessionId(sessionId);
     interruptedNotes.delete(sid);
+    suspendedTasks.delete(sid);
     await saveMessages(sid, []);
     if (typeof onSessionReset === "function") {
       try { onSessionReset(sid); } catch {}
@@ -1146,8 +1405,10 @@ function createConsoleHub(deps) {
       const body = await readJsonBody(req);
       const sid = safeSessionId(body.sessionId || "main");
       const q = getQueue(sid);
-      const cleared = q.length;
+      const s = getSuspendedStack(sid);
+      const cleared = q.length + s.length;
       q.length = 0;
+      s.length = 0;
       broadcast("queue_updated", queueSummary(sid));
       sendJson(res, 200, { cleared, queue: queueSummary(sid) });
       return true;
@@ -1623,7 +1884,12 @@ function createConsoleHub(deps) {
   }
 
   function notifyExternalStateChange() {
-    broadcastState(liveProgress.sessionId || "main");
+    const sid = liveProgress.sessionId || "main";
+    broadcastState(sid);
+    if (!paused && !runningConsole && !getActiveTaskStatus().active) {
+      const nextSid = findNextQueuedSession(sid);
+      if (nextSid) scheduleDrain(nextSid, 20);
+    }
   }
 
   return {
