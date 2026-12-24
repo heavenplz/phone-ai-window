@@ -48,7 +48,10 @@ import android.view.inputmethod.InputMethodManager;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
+import android.webkit.WebResourceError;
+import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
@@ -106,7 +109,7 @@ public class FloatingWindowService extends Service {
     private View bubbleCore;
     private ObjectAnimator bubblePulseAnimator;
 
-    private boolean isMinimized = false;
+    private boolean isMinimized = true;
     private boolean isWindowFocusable = true;
     private volatile long lastRestoreAtMs = 0L;
     private volatile boolean isImeOpen = false;
@@ -127,7 +130,11 @@ public class FloatingWindowService extends Service {
     private boolean currentPhoneConnected = true;
     private volatile boolean serverReachable = true;
     private volatile boolean webViewOnErrorPage = false;
+    private volatile boolean webViewPageFinished = false;
     private volatile String activeBaseUrl = "";
+    private volatile String cachedConsoleSnapshotJson = "";
+    private int baseSwitchPendingCount = 0;
+    private String baseSwitchPendingUrl = "";
     private String currentQuotaShort = "";
     private String currentQuotaReset = "";
     private String latestFinishedAt = "";
@@ -170,7 +177,6 @@ public class FloatingWindowService extends Service {
         if (Settings.canDrawOverlays(this)) {
             initExpandedWindow();
             initFloatingBubble();
-            restoreWindow();
         }
         if (restoreWake) {
             voiceController.setWakeWordEnabled(true);
@@ -186,7 +192,10 @@ public class FloatingWindowService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        String action = intent != null ? intent.getAction() : ACTION_RESTORE;
+        // 系统低内存重启 START_STICKY 服务时 intent==null，保持最小化悬浮球，绝不突然弹出挡屏
+        String action = (intent != null && intent.getAction() != null)
+            ? intent.getAction()
+            : (intent == null ? ACTION_MINIMIZE : ACTION_RESTORE);
         boolean reload = intent != null && intent.getBooleanExtra("reload", false);
 
         if (ACTION_STOP.equals(action)) {
@@ -781,7 +790,11 @@ public class FloatingWindowService extends Service {
         TextView btnReload = makeBarBtn("⟳", "#1E293B", "#CBD5E1");
         btnReload.setOnClickListener(v -> {
             if (webView != null) {
-                activeBaseUrl = "";
+                if (webViewOnErrorPage) {
+                    activeBaseUrl = "";
+                }
+                baseSwitchPendingCount = 0;
+                baseSwitchPendingUrl = "";
                 webView.loadUrl(buildEffectiveConsoleUrl());
             }
         });
@@ -903,58 +916,7 @@ public class FloatingWindowService extends Service {
         ));
 
         themedWebContext = new ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault_NoActionBar);
-        webView = new WebView(themedWebContext);
-        webView.setBackgroundColor(Color.parseColor("#0B101B"));
-        WebSettings ws = webView.getSettings();
-        ws.setJavaScriptEnabled(true);
-        ws.setDomStorageEnabled(true);
-        ws.setDatabaseEnabled(true);
-        ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
-        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
-        ws.setUseWideViewPort(true);
-        ws.setLoadWithOverviewMode(true);
-
-        webView.addJavascriptInterface(new FloatJsBridge(), "AndroidFloat");
-        webView.setWebViewClient(new WebViewClient() {
-            @Override
-            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
-                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
-                    webViewOnErrorPage = false;
-                }
-            }
-
-            @Override
-            public void onReceivedError(WebView view, int errorCode, String description, String failingUrl) {
-                String primary = AppConfig.getServerUrl(FloatingWindowService.this);
-                String fallback = getFallbackBaseUrl(primary);
-                boolean isPrimary = failingUrl != null && failingUrl.startsWith(primary);
-                boolean isFallback = !fallback.isEmpty() && failingUrl != null && failingUrl.startsWith(fallback);
-                if (failingUrl != null && !isPrimary && !isFallback) {
-                    return;
-                }
-                // 主地址 (4370 ADB 反向隧道) 失败时，立刻尝试切到 4371 (Termux Tailscale 直连转发)，无感兜底
-                if (isPrimary && !fallback.isEmpty()) {
-                    activeBaseUrl = fallback;
-                    view.loadUrl(buildConsoleUrlFor(fallback));
-                    return;
-                }
-                webViewOnErrorPage = true;
-                serverReachable = false;
-                currentPhoneConnected = false;
-                refreshVisualBadges();
-                String html = "<html><body style='background:#0b101b;color:#f1f5f9;font-family:sans-serif;padding:24px'>"
-                    + "<h3 style='color:#93c5fd'>连接已断开，正在自动重连…</h3>"
-                    + "<p style='color:#94a3b8;font-size:13px'>插上 USB 线或点下方「一键连TS」后，约 3–10 秒会自动恢复，无需手动刷新。</p>"
-                    + "<p style='color:#64748b;font-size:12px'>地址: " + primary + " (" + description + ")</p>"
-                    + "<button onclick=\"AndroidFloat.startTailscale()\" style='margin-top:12px;background:#0284c7;color:#fff;border:none;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600'>无线外出时：一键连TS</button>"
-                    + "</body></html>";
-                view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
-            }
-        });
-        webView.setWebChromeClient(new OverlayWebChromeClient());
-        webWrap.addView(webView, new FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
-        ));
+        attachFreshWebView(false);
 
         // Floating ActionMode toolbar hosted inside webWrap (fixes Copy/Paste menu in Service overlay WebView)
         actionModeBar = new LinearLayout(this);
@@ -985,9 +947,109 @@ public class FloatingWindowService extends Service {
         expandedParams.y = savedWindowY;
         expandedParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
 
+        expandedContainer.setVisibility(View.GONE);
         windowManager.addView(expandedContainer, expandedParams);
         activeBaseUrl = AppConfig.getServerUrl(this);
         webView.loadUrl(buildEffectiveConsoleUrl());
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private void attachFreshWebView(boolean loadImmediately) {
+        if (webWrap == null) return;
+        if (webView != null) {
+            try {
+                webWrap.removeView(webView);
+                webView.destroy();
+            } catch (Throwable ignored) {}
+            webView = null;
+        }
+        webViewPageFinished = false;
+        webView = new WebView(themedWebContext);
+        webView.setBackgroundColor(Color.parseColor("#0B101B"));
+        WebSettings ws = webView.getSettings();
+        ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true);
+        ws.setDatabaseEnabled(true);
+        ws.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        ws.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
+        ws.setUseWideViewPort(true);
+        ws.setLoadWithOverviewMode(true);
+
+        webView.addJavascriptInterface(new FloatJsBridge(), "AndroidFloat");
+        webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                webViewPageFinished = false;
+                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    webViewOnErrorPage = false;
+                }
+            }
+
+            @Override
+            public void onPageFinished(WebView view, String url) {
+                if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
+                    webViewPageFinished = true;
+                }
+            }
+
+            @Override
+            public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (request != null && !request.isForMainFrame()) {
+                    // 子资源（图片、图标、SSE等）偶发失败绝不整页重载或覆盖聊天界面
+                    return;
+                }
+                String failingUrl = request != null && request.getUrl() != null ? request.getUrl().toString() : null;
+                String desc = error != null && error.getDescription() != null ? error.getDescription().toString() : "network_error";
+                handleMainFrameLoadError(view, desc, failingUrl);
+            }
+
+            @Override
+            public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                // 系统低内存回收 WebView 渲染进程时，自动重建并恢复，避免永久白屏/空欢迎页
+                mainHandler.post(() -> {
+                    if (webWrap == null) return;
+                    attachFreshWebView(true);
+                });
+                return true;
+            }
+        });
+        webView.setWebChromeClient(new OverlayWebChromeClient());
+        webWrap.addView(webView, 0, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        ));
+        if (loadImmediately) {
+            webView.loadUrl(buildEffectiveConsoleUrl());
+        }
+    }
+
+    private void handleMainFrameLoadError(WebView view, String description, String failingUrl) {
+        String primary = AppConfig.getServerUrl(FloatingWindowService.this);
+        String fallback = getFallbackBaseUrl(primary);
+        boolean isPrimary = failingUrl != null && failingUrl.startsWith(primary);
+        boolean isFallback = !fallback.isEmpty() && failingUrl != null && failingUrl.startsWith(fallback);
+        if (failingUrl != null && !isPrimary && !isFallback) {
+            return;
+        }
+        // 主地址 (4372/4370 ADB 反向隧道) 主文档加载失败时，立刻切到 4371 (Tailscale 直连)
+        if (isPrimary && !fallback.isEmpty()) {
+            activeBaseUrl = fallback;
+            baseSwitchPendingCount = 0;
+            baseSwitchPendingUrl = "";
+            view.loadUrl(buildConsoleUrlFor(fallback));
+            return;
+        }
+        webViewOnErrorPage = true;
+        webViewPageFinished = false;
+        serverReachable = false;
+        currentPhoneConnected = false;
+        refreshVisualBadges();
+        String html = "<html><body style='background:#0b101b;color:#f1f5f9;font-family:sans-serif;padding:24px'>"
+            + "<h3 style='color:#93c5fd'>连接已断开，正在自动重连…</h3>"
+            + "<p style='color:#94a3b8;font-size:13px'>插上 USB 线或点下方「一键连TS」后，约 3–10 秒会自动恢复，无需手动刷新。</p>"
+            + "<p style='color:#64748b;font-size:12px'>地址: " + primary + " (" + description + ")</p>"
+            + "<button onclick=\"AndroidFloat.startTailscale()\" style='margin-top:12px;background:#0284c7;color:#fff;border:none;border-radius:10px;padding:10px 18px;font-size:14px;font-weight:600'>无线外出时：一键连TS</button>"
+            + "</body></html>";
+        view.loadDataWithBaseURL(null, html, "text/html", "utf-8", null);
     }
 
     private String getFallbackBaseUrl(String primary) {
@@ -1009,11 +1071,17 @@ public class FloatingWindowService extends Service {
 
     private String buildConsoleUrlFor(String base) {
         String tok = AppConfig.getToken(this);
-        String url = base + "/console";
+        String sid = activeSessionId;
+        StringBuilder sb = new StringBuilder(base).append("/console");
+        String sep = "?";
         if (tok != null && !tok.isEmpty()) {
-            url += "?token=" + android.net.Uri.encode(tok);
+            sb.append(sep).append("token=").append(android.net.Uri.encode(tok));
+            sep = "&";
         }
-        return url;
+        if (sid != null && !sid.isEmpty()) {
+            sb.append(sep).append("sessionId=").append(android.net.Uri.encode(sid));
+        }
+        return sb.toString();
     }
 
     private String buildEffectiveConsoleUrl() {
@@ -1358,7 +1426,7 @@ public class FloatingWindowService extends Service {
             expandedContainer.setVisibility(View.VISIBLE);
             try { windowManager.updateViewLayout(expandedContainer, expandedParams); } catch (Throwable ignored) {}
 
-            if (webView != null) {
+            if (webView != null && webViewPageFinished && !webViewOnErrorPage) {
                 webView.evaluateJavascript("window.__onWindowRestored && window.__onWindowRestored()", null);
             }
             HomeCollapseAccessibilityService.syncExpandedState(true);
@@ -1527,8 +1595,8 @@ public class FloatingWindowService extends Service {
             URL url = new URL(baseUrl + "/api/console/state?messages=0");
             conn = (HttpURLConnection) url.openConnection();
             conn.setRequestMethod("GET");
-            conn.setConnectTimeout(1800);
-            conn.setReadTimeout(2200);
+            conn.setConnectTimeout(2000);
+            conn.setReadTimeout(3800);
             if (tok != null && !tok.isEmpty()) {
                 conn.setRequestProperty("X-Console-Token", tok);
             }
@@ -1566,22 +1634,28 @@ public class FloatingWindowService extends Service {
                 String primary = AppConfig.getServerUrl(FloatingWindowService.this);
                 String fallback = getFallbackBaseUrl(primary);
                 String tok = AppConfig.getToken(FloatingWindowService.this);
-                String chosenBase = primary;
+                // 粘性探测：优先沿用当前正在工作的通道（4372 或 4371），避免在 4372 抖动时每 1.5s 来回切换整页重刷
+                String currentBase = (activeBaseUrl != null && !activeBaseUrl.isEmpty()) ? activeBaseUrl : primary;
+                String altBase = "";
+                if (!fallback.isEmpty()) {
+                    altBase = currentBase.equals(primary) ? fallback : primary;
+                }
+                String chosenBase = currentBase;
                 JSONObject json = null;
                 try {
-                    JSONObject cand = new JSONObject(fetchStateJson(primary, tok));
+                    JSONObject cand = new JSONObject(fetchStateJson(currentBase, tok));
                     if (isBridgeIdentityMismatch(cand)) {
                         throw new RuntimeException("bridge_identity_mismatch");
                     }
                     json = cand;
-                } catch (Throwable primaryErr) {
-                    if (fallback.isEmpty()) throw primaryErr;
-                    JSONObject fb = new JSONObject(fetchStateJson(fallback, tok));
+                } catch (Throwable currentErr) {
+                    if (altBase.isEmpty()) throw currentErr;
+                    JSONObject fb = new JSONObject(fetchStateJson(altBase, tok));
                     if (isBridgeIdentityMismatch(fb)) {
                         throw new RuntimeException("fallback_bridge_identity_mismatch");
                     }
                     json = fb;
-                    chosenBase = fallback;
+                    chosenBase = altBase;
                 }
                 String st = json.optString("status", "idle");
                 String startAt = json.optString("lastStartedAt", "");
@@ -1641,16 +1715,32 @@ public class FloatingWindowService extends Service {
                     boolean wasServerDown = !serverReachable || webViewOnErrorPage;
                     boolean baseChanged = !targetBase.equals(activeBaseUrl);
                     serverReachable = true;
+                    if (!baseChanged) {
+                        baseSwitchPendingCount = 0;
+                        baseSwitchPendingUrl = "";
+                    }
                     if (webViewOnErrorPage && webView != null) {
                         webViewOnErrorPage = false;
                         activeBaseUrl = targetBase;
+                        baseSwitchPendingCount = 0;
+                        baseSwitchPendingUrl = "";
                         currentPhoneConnected = true;
                         webView.loadUrl(buildConsoleUrlFor(targetBase));
                     } else if (baseChanged && webView != null && (isMinimized || wasServerDown || !currentPhoneConnected)) {
-                        // 仅在最小化或断线时切换 4370/4371，绝不打断用户正在展开窗口里打字
-                        activeBaseUrl = targetBase;
-                        currentPhoneConnected = true;
-                        webView.loadUrl(buildConsoleUrlFor(targetBase));
+                        // 连续 2 次探测确认当前通道不可用且备用通道可用时再切源重载，防单次抖动误刷屏
+                        if (targetBase.equals(baseSwitchPendingUrl)) {
+                            baseSwitchPendingCount++;
+                        } else {
+                            baseSwitchPendingUrl = targetBase;
+                            baseSwitchPendingCount = 1;
+                        }
+                        if (baseSwitchPendingCount >= 2 || wasServerDown) {
+                            activeBaseUrl = targetBase;
+                            baseSwitchPendingCount = 0;
+                            baseSwitchPendingUrl = "";
+                            currentPhoneConnected = true;
+                            webView.loadUrl(buildConsoleUrlFor(targetBase));
+                        }
                     } else if (wasServerDown && webView != null && !isMinimized) {
                         currentPhoneConnected = true;
                         webView.evaluateJavascript("window.__autoReconnectNow && window.__autoReconnectNow()", null);
@@ -1866,6 +1956,17 @@ public class FloatingWindowService extends Service {
             if (sessionId != null && !sessionId.trim().isEmpty()) {
                 activeSessionId = sessionId.trim();
             }
+        }
+
+        @JavascriptInterface
+        public void saveConsoleCache(String json) {
+            if (json == null || json.length() > 131072) return;
+            cachedConsoleSnapshotJson = json;
+        }
+
+        @JavascriptInterface
+        public String loadConsoleCache() {
+            return cachedConsoleSnapshotJson == null ? "" : cachedConsoleSnapshotJson;
         }
 
         @JavascriptInterface

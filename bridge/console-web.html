@@ -482,7 +482,8 @@
   <div class="session-bar" id="sessionBar"></div>
 
   <div class="chat-scroll" id="chatList">
-    <div class="msg assistant" id="welcomeMsg">
+    <div class="msg system" id="loadingMsg" style="display:none">正在同步对话与状态…</div>
+    <div class="msg assistant" id="welcomeMsg" style="display:none">
       <div>通用手机 AI 控制窗已连接 Mac（Gemini）。</div>
       <div style="margin-top:4px;color:#cbd5e1;font-size:12.5px">
         • 可直接下令操作手机任意 App（微信回复、总结群聊、处理闲鱼、查资料等）<br/>
@@ -560,11 +561,15 @@ if (window.AndroidFloat) {
   }
 }
 
-let currentSessionId = localStorage.getItem("console_session_id") || "main";
+let currentSessionId = urlParams.get("sessionId") || localStorage.getItem("console_session_id") || "main";
+localStorage.setItem("console_session_id", currentSessionId);
 let currentEngine = "gemini";
 let state = { status: "idle", paused: false, blackScreen: { active: false, auto: false }, autoYield: { enabled: true }, sessions: [] };
 let renderedIds = new Set();
 let messageTextMap = new Map();
+let currentSessionMessages = [];
+let hasLoadedLiveState = false;
+let cacheSaveTimer = null;
 let voiceReplyMode = localStorage.getItem("console_voice_reply_mode") || "voice"; // "voice" | "all" | "off"
 if (!["voice", "all", "off"].includes(voiceReplyMode)) voiceReplyMode = "voice";
 let startedBaselineReady = false;
@@ -813,12 +818,154 @@ function jumpToBottom() {
 
 bindChatScrollListener();
 
+function setLoadingNotice(show, text = "正在同步对话与状态…") {
+  const el = document.getElementById("loadingMsg");
+  if (!el) return;
+  if (show) {
+    el.textContent = text;
+    el.style.display = "";
+  } else {
+    el.style.display = "none";
+  }
+}
+
+function compactMessageForCache(m) {
+  if (!m || !m.id) return null;
+  const out = {
+    id: m.id,
+    sessionId: m.sessionId || currentSessionId,
+    role: m.role || "assistant",
+    text: typeof m.text === "string" ? m.text.slice(0, 4000) : "",
+    status: m.status || "",
+    engine: m.engine || "",
+    tier: m.tier || "",
+    modelLabel: m.modelLabel || "",
+    routeReason: m.routeReason || "",
+    createdAt: m.createdAt || ""
+  };
+  if (Array.isArray(m.images) && m.images.length > 0) {
+    const imgs = m.images
+      .filter(im => im && im.url)
+      .slice(0, 4)
+      .map(im => ({ url: im.url, name: im.name || "" }));
+    if (imgs.length > 0) out.images = imgs;
+  }
+  return out;
+}
+
+function buildCachePayload() {
+  const msgs = currentSessionMessages.slice(-25).map(compactMessageForCache).filter(Boolean);
+  return {
+    v: 1,
+    savedAt: Date.now(),
+    sessionId: currentSessionId,
+    status: state.status || "idle",
+    paused: Boolean(state.paused),
+    sessions: Array.isArray(state.sessions) ? state.sessions.slice(0, 20) : [],
+    session: state.session || null,
+    activeTask: state.activeTask ? {
+      active: Boolean(state.activeTask.active),
+      sessionId: state.activeTask.sessionId || "",
+      currentStep: state.activeTask.currentStep || "",
+      elapsedSeconds: Number(state.activeTask.elapsedSeconds || 0),
+      liveSteps: Array.isArray(state.activeTask.liveSteps) ? state.activeTask.liveSteps.slice(-15) : []
+    } : null,
+    queue: state.queue || null,
+    blackScreen: state.blackScreen || null,
+    autoYield: state.autoYield || null,
+    quota: state.quota || null,
+    messages: msgs
+  };
+}
+
+function saveConsoleCacheNow() {
+  if (!hasLoadedLiveState) return;
+  try {
+    const raw = JSON.stringify(buildCachePayload());
+    if (raw.length > 120000) return;
+    try { localStorage.setItem(`console_cache_v1_${currentSessionId}`, raw); } catch {}
+    try { localStorage.setItem("console_cache_v1_last", raw); } catch {}
+    if (window.AndroidFloat && typeof window.AndroidFloat.saveConsoleCache === "function") {
+      try { window.AndroidFloat.saveConsoleCache(raw); } catch {}
+    }
+  } catch {}
+}
+
+function scheduleSaveConsoleCache() {
+  if (!hasLoadedLiveState) return;
+  if (cacheSaveTimer) return;
+  cacheSaveTimer = setTimeout(() => {
+    cacheSaveTimer = null;
+    saveConsoleCacheNow();
+  }, 400);
+}
+
+function readConsoleCache(targetSid) {
+  const candidates = [];
+  if (window.AndroidFloat && typeof window.AndroidFloat.loadConsoleCache === "function") {
+    try {
+      const nativeRaw = window.AndroidFloat.loadConsoleCache();
+      if (nativeRaw && typeof nativeRaw === "string") candidates.push(nativeRaw);
+    } catch {}
+  }
+  try {
+    const perSess = localStorage.getItem(`console_cache_v1_${targetSid}`);
+    if (perSess) candidates.push(perSess);
+  } catch {}
+  try {
+    const last = localStorage.getItem("console_cache_v1_last");
+    if (last) candidates.push(last);
+  } catch {}
+  let best = null;
+  for (const raw of candidates) {
+    try {
+      const obj = JSON.parse(raw);
+      if (!obj || obj.v !== 1) continue;
+      if (obj.sessionId === targetSid) {
+        if (!best || (obj.savedAt || 0) > (best.savedAt || 0)) best = obj;
+      }
+    } catch {}
+  }
+  return best;
+}
+
+function hydrateFromCache(targetSid = currentSessionId) {
+  const cached = readConsoleCache(targetSid);
+  if (!cached) {
+    setLoadingNotice(true, "正在同步对话与状态…");
+    return false;
+  }
+  setLoadingNotice(false);
+  isReplacingMessages = true;
+  try {
+    clearRenderedMessages({ showWelcome: false });
+    const msgs = Array.isArray(cached.messages) ? cached.messages : [];
+    currentSessionMessages = msgs.slice();
+    msgs.forEach(m => appendMessageEl(m, { skipScroll: true, fromCache: true }));
+    if (msgs.length === 0) {
+      setLoadingNotice(true, "正在同步对话与状态…");
+    }
+  } finally {
+    isReplacingMessages = false;
+  }
+  renderState(cached, { fromCache: true });
+  scrollBottom(true);
+  return true;
+}
+
 function appendMessageEl(msg, opts = {}) {
   if (!msg || !msg.id) return;
   if (msg.sessionId && msg.sessionId !== currentSessionId) return;
   if (renderedIds.has(msg.id)) return;
   renderedIds.add(msg.id);
+  if (!opts.fromCache && !currentSessionMessages.some(x => x && x.id === msg.id)) {
+    currentSessionMessages.push(msg);
+    if (currentSessionMessages.length > 120) {
+      currentSessionMessages = currentSessionMessages.slice(-100);
+    }
+  }
 
+  setLoadingNotice(false);
   const welcome = document.getElementById("welcomeMsg");
   if (welcome) welcome.style.display = "none";
 
@@ -883,22 +1030,23 @@ function appendMessageEl(msg, opts = {}) {
   }
 }
 
-function clearRenderedMessages() {
+function clearRenderedMessages(opts = {}) {
   renderedIds.clear();
   messageTextMap.clear();
   const list = document.getElementById("chatList");
   list.querySelectorAll(".msg[data-id]").forEach(el => el.remove());
   const welcome = document.getElementById("welcomeMsg");
-  if (welcome) welcome.style.display = "";
+  if (welcome) welcome.style.display = opts.showWelcome ? "" : "none";
 }
 
-function renderState(snap) {
+function renderState(snap, opts = {}) {
   if (!snap) return;
+  const fromCache = Boolean(opts.fromCache);
   const incomingStartedAt = typeof snap.lastStartedAt === "string"
     ? snap.lastStartedAt.trim()
     : (snap.activeTask && typeof snap.activeTask.startedAt === "string" ? snap.activeTask.startedAt.trim() : "");
   const nextStatus = typeof snap.status === "string" ? snap.status : state.status;
-  if (startedBaselineReady) {
+  if (!fromCache && startedBaselineReady) {
     if (incomingStartedAt && incomingStartedAt !== lastObservedStartedAt) {
       lastObservedStartedAt = incomingStartedAt;
       if (window.AndroidFloat && typeof window.AndroidFloat.onTaskStarted === "function") {
@@ -914,10 +1062,12 @@ function renderState(snap) {
       }
     }
   }
-  prevObservedStatus = nextStatus || prevObservedStatus;
+  if (!fromCache) {
+    prevObservedStatus = nextStatus || prevObservedStatus;
+  }
 
   const incomingFinAt = typeof snap.lastFinishedAt === "string" ? snap.lastFinishedAt.trim() : "";
-  if (finishedBaselineReady && incomingFinAt && incomingFinAt !== lastObservedFinishedAt) {
+  if (!fromCache && finishedBaselineReady && incomingFinAt && incomingFinAt !== lastObservedFinishedAt) {
     lastObservedFinishedAt = incomingFinAt;
     if (window.AndroidFloat && typeof window.AndroidFloat.onTaskFinished === "function") {
       try { window.AndroidFloat.onTaskFinished(incomingFinAt); } catch {}
@@ -1030,7 +1180,7 @@ function renderState(snap) {
   }
 
   // 若当前会话已在别处被删除，自动回退主控制窗
-  if (Array.isArray(state.sessions) && state.sessions.length > 0 && !state.sessions.some(s => s.id === currentSessionId)) {
+  if (!fromCache && Array.isArray(state.sessions) && state.sessions.length > 0 && !state.sessions.some(s => s.id === currentSessionId)) {
     currentSessionId = "main";
     localStorage.setItem("console_session_id", "main");
     syncActiveSessionToNative();
@@ -1038,7 +1188,10 @@ function renderState(snap) {
   }
 
   renderSessions();
-  syncNativeFloat(isRunning ? curStep : waitingForLock ? "避让·锁屏续跑" : state.paused ? "已暂停" : "待机");
+  if (!fromCache) {
+    syncNativeFloat(isRunning ? curStep : waitingForLock ? "避让·锁屏续跑" : state.paused ? "已暂停" : "待机");
+    scheduleSaveConsoleCache();
+  }
 }
 
 function renderSteps(steps) {
@@ -1170,10 +1323,14 @@ async function loadState(includePhone = false, opts = {}) {
     const chatEl = document.getElementById("chatList");
     const wasPinned = autoScrollPinned;
     const prevTop = chatEl ? chatEl.scrollTop : 0;
+    const liveMsgs = Array.isArray(snap.messages) ? snap.messages : [];
+    hasLoadedLiveState = true;
+    setLoadingNotice(false);
     isReplacingMessages = true;
     try {
-      clearRenderedMessages();
-      (snap.messages || []).forEach(m => appendMessageEl(m, { skipScroll: true }));
+      currentSessionMessages = liveMsgs.slice();
+      clearRenderedMessages({ showWelcome: liveMsgs.length === 0 });
+      liveMsgs.forEach(m => appendMessageEl(m, { skipScroll: true }));
     } finally {
       isReplacingMessages = false;
     }
@@ -1204,10 +1361,14 @@ async function loadState(includePhone = false, opts = {}) {
       }
     }
     renderState(snap);
+    saveConsoleCacheNow();
     if (snap.phone) renderPhone(snap.phone);
     return snap;
   } catch (err) {
     if (err?.name === "AbortError" || seq !== loadSeq) return null;
+    if (renderedIds.size === 0) {
+      setLoadingNotice(true, "连接中断，正在自动重连并加载历史消息…");
+    }
     startAutoReconnect(err.message || "连接已断开");
     return null;
   }
@@ -1242,11 +1403,12 @@ async function tryAutoRecover() {
   if (autoReconnectInFlight) return;
   autoReconnectInFlight = true;
   try {
-    const snap = await loadState(true, { preserveScroll: true });
+    const snap = await loadState(false, { preserveScroll: true });
     if (snap) {
       stopAutoReconnect();
       connectSSE();
       refreshQuota(false);
+      setTimeout(() => refreshPhone(), 150);
     }
   } finally {
     autoReconnectInFlight = false;
@@ -1330,13 +1492,18 @@ function connectSSE() {
         renderState(state);
       } else if (msg.type === "chat_message") {
         appendMessageEl(p);
+        scheduleSaveConsoleCache();
         if (p.role === "assistant" && (document.hidden || window.__isMinimized)) {
           unreadWhileMinimized += 1;
         }
       } else if (msg.type === "quota_updated") {
         renderQuota(p);
       } else if (msg.type === "session_cleared") {
-        if (p.sessionId === currentSessionId) clearRenderedMessages();
+        if (p.sessionId === currentSessionId) {
+          currentSessionMessages = [];
+          clearRenderedMessages({ showWelcome: true });
+          saveConsoleCacheNow();
+        }
       }
     } catch {}
   };
@@ -1712,10 +1879,15 @@ async function switchSession(id) {
   currentSessionId = id;
   localStorage.setItem("console_session_id", id);
   syncActiveSessionToNative();
-  // 立即更新选中态与档位按钮，无需等网络返回
+  // 立即更新选中态、档位按钮与本地缓存（无缓存则显示加载中，不闪空欢迎页）
   renderSessions();
   const picked = (state.sessions || []).find(s => s.id === id);
   if (picked) renderTierButton(picked.tier || "auto");
+  if (!hydrateFromCache(id)) {
+    currentSessionMessages = [];
+    clearRenderedMessages({ showWelcome: false });
+    setLoadingNotice(true, "正在加载会话…");
+  }
   await loadState(false);
   if (!sse || sse.readyState === EventSource.CLOSED || sseSessionId !== currentSessionId) {
     connectSSE();
@@ -2052,9 +2224,14 @@ function closeImgLightbox() {
   if (img) img.removeAttribute("src");
 }
 
-// 初始化
+// 初始化：先用本地/原生缓存瞬间垫底，再用极速 state(phone=0) 同步，最后异步探测手机 ADB
+hydrateFromCache(currentSessionId);
 syncActiveSessionToNative();
-loadState(true).then(() => { connectSSE(); refreshQuota(false); });
+loadState(false).then(() => {
+  connectSSE();
+  refreshQuota(false);
+  setTimeout(() => refreshPhone(), 150);
+});
 setInterval(refreshPhone, 30000);
 setInterval(() => refreshQuota(false), 300000);
 setInterval(() => { if (lastQuotaData && lastQuotaData.ok) renderQuota(lastQuotaData); }, 60000);
