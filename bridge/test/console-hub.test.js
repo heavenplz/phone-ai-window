@@ -566,3 +566,134 @@ test("extractAssistantImages attaches allowed local images referenced in assista
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test("POST /api/console/control-lock toggles persistent phone control lock even while idle", async () => {
+  const os = require("node:os");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "console-lock-"));
+  let lockState = { locked: false, reason: "", lockedAt: 0, updatedAt: "" };
+  let abortCalls = 0;
+  const hub = createConsoleHub({
+    dataDir: dir,
+    htmlFile: path.resolve(__dirname, "..", "console-web.html"),
+    consoleToken: "tok",
+    coalesceMs: 20,
+    runTask: async () => ({ ok: true, output: "ok" }),
+    abortActiveTask: () => {
+      abortCalls += 1;
+      return { aborted: false, displayName: "" };
+    },
+    getActiveTaskStatus: () => ({ active: false }),
+    getBlackScreenStatus: () => ({ active: false, auto: false }),
+    ensurePhoneBlackScreen: async () => ({ ok: true }),
+    stopBlackScreenAndWake: async () => ({ ok: true }),
+    setAutoBlackScreen: async () => {},
+    getPhoneControlLockStatus: () => ({ ...lockState }),
+    setPhoneControlLock: async ({ locked, reason }) => {
+      lockState = {
+        locked: Boolean(locked),
+        reason: locked ? String(reason || "手机端已开启「禁止电脑操控」") : "",
+        lockedAt: locked ? Date.now() : 0,
+        updatedAt: new Date().toISOString()
+      };
+      return { ...lockState, killedCount: locked ? 2 : 0 };
+    },
+    getPhoneStatus: async () => ({ devices: [], activeSerial: "" }),
+    reconnectPhone: async () => ({ devices: [], attempts: [] }),
+    parseInterruptCommand: () => null,
+    parseInstantPhoneScreenCommand: () => null
+  });
+  const { server, baseUrl } = await startTestServer(hub);
+  try {
+    const st0 = await (await fetch(`${baseUrl}/api/console/state?messages=0`, { headers: { "X-Console-Token": "tok" } })).json();
+    assert.equal(st0.controlLock.locked, false);
+
+    const resOn = await (await fetch(`${baseUrl}/api/console/control-lock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ locked: true, sessionId: "main" })
+    })).json();
+    assert.equal(resOn.controlLock.locked, true);
+    assert.equal(resOn.killedCount, 2);
+    assert.equal(resOn.state.controlLock.locked, true);
+    assert.equal(abortCalls, 1);
+
+    const resOff = await (await fetch(`${baseUrl}/api/console/control-lock`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ locked: false, sessionId: "main" })
+    })).json();
+    assert.equal(resOff.controlLock.locked, false);
+    assert.equal(resOff.state.controlLock.locked, false);
+  } finally {
+    server.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Console engine defaults to Gemini, switches to Codex via API/text, and renders toggle button", async () => {
+  const os = require("node:os");
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "console-engine-"));
+  const ran = [];
+  const hub = createConsoleHub({
+    dataDir: dir,
+    htmlFile: path.resolve(__dirname, "..", "console-web.html"),
+    consoleToken: "tok",
+    coalesceMs: 15,
+    runTask: async (opts) => {
+      ran.push({ engine: opts.engine, tier: opts.tier, text: opts.text });
+      return { ok: true, output: `ran:${opts.engine}:${opts.text}` };
+    },
+    abortActiveTask: () => ({ aborted: false, displayName: "" }),
+    getActiveTaskStatus: () => ({ active: false }),
+    getBlackScreenStatus: () => ({ active: false, auto: false }),
+    ensurePhoneBlackScreen: async () => ({ ok: true }),
+    stopBlackScreenAndWake: async () => ({ ok: true }),
+    setAutoBlackScreen: async () => {},
+    getPhoneStatus: async () => ({ devices: [], activeSerial: "" }),
+    reconnectPhone: async () => ({ devices: [], attempts: [] }),
+    parseInterruptCommand: () => null,
+    parseInstantPhoneScreenCommand: () => null
+  });
+  const { server, baseUrl } = await startTestServer(hub);
+  try {
+    const html = await (await fetch(`${baseUrl}/console?token=tok`)).text();
+    assert.match(html, /id="btnEngine"/);
+    assert.match(html, /onclick="toggleEngine\(\)"/);
+
+    const st0 = await (await fetch(`${baseUrl}/api/console/state?messages=0`, { headers: { "X-Console-Token": "tok" } })).json();
+    assert.equal(st0.session.engine, "gemini");
+
+    const sw1 = await (await fetch(`${baseUrl}/api/console/engine`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ sessionId: "main", engine: "codex" })
+    })).json();
+    assert.equal(sw1.session.engine, "codex");
+
+    // Normal sentence containing "codex" is executed by Codex, not swallowed as a switch command
+    await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ sessionId: "main", text: "用codex帮我看看项目结构" })
+    });
+    const deadline = Date.now() + 2000;
+    while (ran.length === 0 && Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assert.equal(ran.length, 1);
+    assert.equal(ran[0].engine, "codex");
+    assert.equal(ran[0].text, "用codex帮我看看项目结构");
+
+    // Pure Chinese switch-back command switches cleanly to Gemini
+    const sw2 = await (await fetch(`${baseUrl}/api/console/send`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Console-Token": "tok" },
+      body: JSON.stringify({ sessionId: "main", text: "切回gemini" })
+    })).json();
+    assert.equal(sw2.instant, true);
+    assert.equal(sw2.state.session.engine, "gemini");
+  } finally {
+    server.close();
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

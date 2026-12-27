@@ -17,9 +17,6 @@ rm -rf "$KIT_DIR" "$ZIP_PATH"
 mkdir -p "$KIT_DIR/bridge/scripts" "$KIT_DIR/bridge/launchd" "$KIT_DIR/bridge/test"
 
 cp "$APP_DIR/build/PhoneAIWindow.apk" "$KIT_DIR/PhoneAIWindow.apk"
-if [ -f "$APP_DIR/assets/ADBKeyboard.apk" ]; then
-  cp "$APP_DIR/assets/ADBKeyboard.apk" "$KIT_DIR/ADBKeyboard.apk"
-fi
 
 for f in server.js console-hub.js console-web.html gemini-runner.js phone-estop.js process-tree.js bridge-runtime.js voice-runtime.js package.json package-lock.json .env.example .gitignore README.md; do
   cp "$BRIDGE_DIR/$f" "$KIT_DIR/bridge/$f"
@@ -251,16 +248,7 @@ if ! adb -s "$SERIAL" install --user 0 -r "$KIT_DIR/PhoneAIWindow.apk" 2>/dev/nu
   adb -s "$SERIAL" install -r "$KIT_DIR/PhoneAIWindow.apk"
 fi
 
-# 若手机尚未安装 ADBKeyboard（AI 输入中文所需），顺手安装并启用，但不改动用户当前输入法
-if [ -f "$KIT_DIR/ADBKeyboard.apk" ]; then
-  if ! adb -s "$SERIAL" shell "pm path com.android.adbkeyboard" 2>/dev/null | grep -q "package:"; then
-    echo "正在为手机安装 ADBKeyboard（供 AI 输入中文，用完自动切回微信输入法）..."
-    if ! adb -s "$SERIAL" install --user 0 -r "$KIT_DIR/ADBKeyboard.apk" 2>/dev/null; then
-      adb -s "$SERIAL" install -r "$KIT_DIR/ADBKeyboard.apk" || true
-    fi
-  fi
-  adb -s "$SERIAL" shell "ime enable com.android.adbkeyboard/.AdbIME" >/dev/null 2>&1 || true
-fi
+# 严禁安装或启用 ADBKeyboard；中文/长文本由新版 fast-phone.py 通过原生静默剪贴板分段粘贴，全程保持用户原输入法不变
 
 adb -s "$SERIAL" reverse "tcp:${REMOTE_PORT}" "tcp:${PORT}"
 AM_EXTRAS="--es server_url http://127.0.0.1:${REMOTE_PORT}"

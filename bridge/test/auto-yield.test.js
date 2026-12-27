@@ -448,6 +448,28 @@ test("fast-phone.py aborts immediately when phone-control-state.json is blocked"
 
   assert.equal(proc.code, 130);
   assert.match(proc.stderr, /ABORTED_BY_USER_YIELD/);
+
+  // Persistent manual control lock must remain active even if blockedAt is hours old (>120s TTL)
+  await fs.writeFile(
+    stateFile,
+    JSON.stringify({
+      blocked: true,
+      persistent: true,
+      source: "manual_lock",
+      reason: "手机端已开启「禁止电脑操控」",
+      blockedAt: Date.now() - 3600_000
+    })
+  );
+
+  const procPersistent = await new Promise((resolve) => {
+    const child = spawn("python3", [scriptPath, "do", "sleep 0.2"], { stdio: ["ignore", "pipe", "pipe"] });
+    let stderr = "";
+    child.stderr.on("data", (d) => { stderr += d.toString("utf8"); });
+    child.on("close", (code) => resolve({ code, stderr }));
+  });
+
+  assert.equal(procPersistent.code, 130);
+  assert.match(procPersistent.stderr, /ABORTED_BY_MANUAL_LOCK/);
 });
 
 test("ensurePhoneReverseTunnel & reconnectPhoneAdb enforce allowedDeviceSerial, remotePort, and disableMdns", async (t) => {
@@ -520,6 +542,8 @@ process.exit(0);
   assert.ok(calls.some((c) => c === "-s 100.64.0.10:5555 reverse tcp:4372 tcp:4370"));
   assert.ok(!calls.some((c) => c.includes("100.64.0.20:5555 reverse")));
   assert.ok(!calls.some((c) => c.startsWith("mdns ")));
-  assert.ok(calls.some((c) => c === "disconnect 100.64.0.20:5555"));
+  // 多设备共存保护：绝不主动 disconnect 未纳入本机 knownEndpoints 的其他已在线设备
+  assert.ok(!calls.some((c) => c === "disconnect 100.64.0.20:5555"));
+  // 若 knownEndpoints 中混入了其他序列号设备，connect 后校验不匹配时仍应断开
   assert.ok(calls.some((c) => c === "disconnect 192.168.1.99:5555"));
 });

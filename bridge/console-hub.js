@@ -69,6 +69,14 @@ function createConsoleHub(deps) {
     getAutoYieldStatus = () => ({ enabled: true, resumeDelayMs: 3000, waitingForLock: false }),
     setAutoYield = async ({ enabled = true, resumeDelayMs = 3000 } = {}) => ({ enabled, resumeDelayMs }),
     cancelAutoYield = () => false,
+    getPhoneControlLockStatus = () => ({ locked: false, reason: "", lockedAt: 0, updatedAt: "" }),
+    setPhoneControlLock = async ({ locked = false, reason = "" } = {}) => ({
+      locked: Boolean(locked),
+      reason: locked ? String(reason || "手机端已开启「禁止电脑操控」") : "",
+      lockedAt: locked ? Date.now() : 0,
+      updatedAt: new Date().toISOString(),
+      killedCount: 0
+    }),
     getPhoneStatus,
     reconnectPhone,
     getGeminiQuota,
@@ -300,11 +308,14 @@ function createConsoleHub(deps) {
     }
 
     const autoYield = getAutoYieldStatus();
-    const idleStep = autoYield.waitingForLock
-      ? `避让暂停（锁屏 ${Math.round((autoYield.resumeDelayMs || 3000) / 1000)} 秒后自动继续）`
-      : paused
-        ? "已暂停（保留上下文）"
-        : "待机中";
+    const controlLock = getPhoneControlLockStatus();
+    const idleStep = controlLock.locked
+      ? "已禁止电脑操控（点「已禁控」恢复）"
+      : autoYield.waitingForLock
+        ? `避让暂停（锁屏 ${Math.round((autoYield.resumeDelayMs || 3000) / 1000)} 秒后自动继续）`
+        : paused
+          ? "已暂停（保留上下文）"
+          : "待机中";
 
     return {
       status: isRunning ? "running" : paused ? "paused" : "idle",
@@ -335,7 +346,8 @@ function createConsoleHub(deps) {
       sessions,
       queue: queueSummary(sess.id),
       blackScreen: getBlackScreenStatus(),
-      autoYield
+      autoYield,
+      controlLock
     };
   }
 
@@ -943,10 +955,11 @@ function createConsoleHub(deps) {
     }
 
     if (savedImages.length === 0) {
-      // 快捷引擎切换
-      const engineMatch = trimmed.match(/^\/?(gemini|codex|claude|cc)$/i);
+      // 快捷引擎切换（支持 /codex、codex、切到codex、切回gemini 等纯切换指令）
+      const engineMatch = trimmed.match(/^(?:\/?(gemini|codex|claude|cc)|(?:切换(?:到|回|为)?|切到|切回|切为|改用|换用|换成|用)\s*(gemini|codex))[!！。.\s]*$/i);
       if (engineMatch) {
-        const target = engineMatch[1].toLowerCase() === "cc" ? "claude" : engineMatch[1].toLowerCase();
+        const picked = (engineMatch[1] || engineMatch[2] || "").toLowerCase();
+        const target = picked === "cc" ? "claude" : picked;
         await switchEngine(sid, target);
         return { ok: true, instant: true, state: buildStateSnapshot(sid) };
       }
@@ -1140,6 +1153,28 @@ function createConsoleHub(deps) {
     return sess;
   }
 
+  async function renameSession(sessionId, title) {
+    await ensureInit();
+    const sid = safeSessionId(sessionId);
+    const target = sessions.find((s) => s.id === sid);
+    if (!target) {
+      const err = new Error("会话不存在");
+      err.status = 404;
+      throw err;
+    }
+    const cleanTitle = String(title || "").trim().slice(0, 30);
+    if (!cleanTitle) {
+      const err = new Error("会话名称不能为空");
+      err.status = 400;
+      throw err;
+    }
+    target.title = cleanTitle;
+    target.updatedAt = new Date().toISOString();
+    await saveSessions();
+    broadcastState(sid);
+    return target;
+  }
+
   async function deleteSession(sessionId) {
     await ensureInit();
     const sid = safeSessionId(sessionId);
@@ -1248,6 +1283,63 @@ function createConsoleHub(deps) {
     });
   }
 
+  // 可选免 ADB 备用无障碍长轮询桥（仅在手机端手动打开无障碍服务时激活，平时零占用）
+  let a11yLastPollAtMs = 0;
+  let a11yPollWaiter = null;
+  const a11yCommandQueue = [];
+  const a11yPending = new Map();
+
+  function isA11yFallbackOnline() {
+    return Boolean(a11yPollWaiter) || (a11yLastPollAtMs > 0 && (Date.now() - a11yLastPollAtMs) < 35000);
+  }
+
+  function mergePhoneWithA11yFallback(phone) {
+    const base = phone && typeof phone === "object" ? phone : { connected: false };
+    if (base.connected) {
+      return { ...base, channel: "adb", a11yFallbackOnline: isA11yFallbackOnline() };
+    }
+    if (isA11yFallbackOnline()) {
+      return {
+        ...base,
+        connected: true,
+        channel: "a11y_fallback",
+        serial: base.serial || "a11y-fallback",
+        a11yFallbackOnline: true
+      };
+    }
+    return { ...base, channel: "none", a11yFallbackOnline: false };
+  }
+
+  function flushA11yQueue() {
+    if (!a11yPollWaiter || a11yCommandQueue.length === 0) return;
+    const waiter = a11yPollWaiter;
+    a11yPollWaiter = null;
+    clearTimeout(waiter.timer);
+    const cmd = a11yCommandQueue.shift();
+    try {
+      sendJson(waiter.res, 200, cmd);
+    } catch {}
+  }
+
+  function dispatchA11yCommand(payload, timeoutMs = 22000) {
+    return new Promise((resolve) => {
+      if (!isA11yFallbackOnline()) {
+        resolve({ ok: false, error: "a11y_fallback_offline" });
+        return;
+      }
+      const id = `a11y_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+      const cmd = { ...(payload || {}), id };
+      const timer = setTimeout(() => {
+        a11yPending.delete(id);
+        resolve({ ok: false, error: "a11y_command_timeout" });
+      }, Math.max(3000, Math.min(35000, Number(timeoutMs) || 22000)));
+      timer.unref();
+      a11yPending.set(id, { resolve, timer });
+      a11yCommandQueue.push(cmd);
+      flushA11yQueue();
+    });
+  }
+
   async function handleRoute(req, res, url) {
     const pathname = url.pathname;
     if (pathname !== "/console" && !pathname.startsWith("/api/console/")) {
@@ -1323,15 +1415,77 @@ function createConsoleHub(deps) {
         snap.messages = await loadMessages(sid);
       }
       if (includePhone) {
-        snap.phone = await getPhoneStatus();
+        snap.phone = mergePhoneWithA11yFallback(await getPhoneStatus());
       }
       sendJson(res, 200, snap);
       return true;
     }
 
     if (req.method === "GET" && pathname === "/api/console/phone/status") {
-      const phone = await getPhoneStatus();
+      const phone = mergePhoneWithA11yFallback(await getPhoneStatus());
       sendJson(res, 200, { phone, blackScreen: getBlackScreenStatus() });
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/console/a11y/status") {
+      sendJson(res, 200, {
+        connected: isA11yFallbackOnline(),
+        lastSeenAtMs: a11yLastPollAtMs
+      });
+      return true;
+    }
+
+    if (req.method === "GET" && pathname === "/api/console/a11y/poll") {
+      a11yLastPollAtMs = Date.now();
+      if (a11yCommandQueue.length > 0) {
+        sendJson(res, 200, a11yCommandQueue.shift());
+        return true;
+      }
+      if (a11yPollWaiter) {
+        const old = a11yPollWaiter;
+        a11yPollWaiter = null;
+        clearTimeout(old.timer);
+        try { old.res.writeHead(204); old.res.end(); } catch {}
+      }
+      const timer = setTimeout(() => {
+        if (a11yPollWaiter && a11yPollWaiter.res === res) {
+          a11yPollWaiter = null;
+          try { sendJson(res, 200, { noop: true }); } catch {}
+        }
+      }, 25000);
+      timer.unref();
+      a11yPollWaiter = { res, timer };
+      req.on("close", () => {
+        if (a11yPollWaiter && a11yPollWaiter.res === res) {
+          clearTimeout(a11yPollWaiter.timer);
+          a11yPollWaiter = null;
+        }
+      });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/a11y/result") {
+      a11yLastPollAtMs = Date.now();
+      const body = await readJsonBody(req);
+      const id = String(body.id || "").trim();
+      const entry = id ? a11yPending.get(id) : null;
+      if (entry) {
+        a11yPending.delete(id);
+        clearTimeout(entry.timer);
+        entry.resolve(body);
+      }
+      sendJson(res, 200, { ok: true });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/a11y/exec") {
+      if (!isLocalAddress(req.socket?.remoteAddress)) {
+        sendJson(res, 403, { ok: false, error: "localhost_only" });
+        return true;
+      }
+      const body = await readJsonBody(req);
+      const result = await dispatchA11yCommand(body, body.timeoutMs || 22000);
+      sendJson(res, result.ok ? 200 : 503, result);
       return true;
     }
 
@@ -1345,7 +1499,7 @@ function createConsoleHub(deps) {
     if (req.method === "POST" && pathname === "/api/console/phone/reconnect") {
       const body = await readJsonBody(req);
       const result = await reconnectPhone(body.address || "");
-      const phone = await getPhoneStatus();
+      const phone = mergePhoneWithA11yFallback(await getPhoneStatus());
       sendJson(res, 200, { ...result, phone });
       return true;
     }
@@ -1435,6 +1589,22 @@ function createConsoleHub(deps) {
       return true;
     }
 
+    const renameMatch = pathname.match(/^\/api\/console\/sessions\/([^/]+)\/rename$/);
+    if (req.method === "POST" && renameMatch) {
+      const body = await readJsonBody(req);
+      const sess = await renameSession(decodeURIComponent(renameMatch[1]), body.title);
+      sendJson(res, 200, { session: sess, sessions, state: buildStateSnapshot(sess.id) });
+      return true;
+    }
+
+    const patchMatch = pathname.match(/^\/api\/console\/sessions\/([^/]+)$/);
+    if (req.method === "PATCH" && patchMatch) {
+      const body = await readJsonBody(req);
+      const sess = await renameSession(decodeURIComponent(patchMatch[1]), body.title);
+      sendJson(res, 200, { session: sess, sessions, state: buildStateSnapshot(sess.id) });
+      return true;
+    }
+
     const clearMatch = pathname.match(/^\/api\/console\/sessions\/([^/]+)\/clear$/);
     if (req.method === "POST" && clearMatch) {
       sendJson(res, 200, await clearSessionMessages(decodeURIComponent(clearMatch[1])));
@@ -1483,6 +1653,62 @@ function createConsoleHub(deps) {
       }
       broadcastState(sid);
       sendJson(res, 200, { autoYield: getAutoYieldStatus(), state: buildStateSnapshot(sid) });
+      return true;
+    }
+
+    if (req.method === "POST" && pathname === "/api/console/control-lock") {
+      await ensureInit();
+      const body = await readJsonBody(req);
+      const sid = safeSessionId(body.sessionId || "main");
+      const locked = Boolean(body.locked);
+      const reason = String(body.reason || (locked ? "手机端已开启「禁止电脑操控」" : "")).trim();
+      let abortedDisplay = "";
+      let clearedCount = 0;
+      if (locked) {
+        cancelAutoYield();
+        paused = false;
+        pausedSessionId = "";
+        for (const [k, q] of sessionQueues.entries()) {
+          clearedCount += q.length;
+          q.length = 0;
+          const s = getSuspendedStack(k);
+          clearedCount += s.length;
+          s.length = 0;
+          broadcast("queue_updated", queueSummary(k));
+        }
+        for (const [k, s] of suspendedTasks.entries()) {
+          if (s.length > 0) {
+            clearedCount += s.length;
+            s.length = 0;
+            broadcast("queue_updated", queueSummary(k));
+          }
+        }
+        const ab = abortActiveTask({ mode: "stop", reason: reason || "用户开启禁止电脑操控", source: "console" });
+        if (ab && ab.aborted) abortedDisplay = ab.displayName || "当前任务";
+        interruptedNotes.delete(sid);
+        pendingVoiceReplySessions.delete(sid);
+      }
+      const lockRes = await setPhoneControlLock({ locked, reason });
+      const killedCount = Number(lockRes?.killedCount || 0);
+      const statusParts = [];
+      if (abortedDisplay) statusParts.push(`已停 ${abortedDisplay}`);
+      if (clearedCount > 0) statusParts.push(`已清 ${clearedCount} 条排队`);
+      if (killedCount > 0) statusParts.push(`已终止 ${killedCount} 个电脑操控进程`);
+      const extraNote = statusParts.length > 0 ? `（${statusParts.join("，")}）` : "";
+      await appendMessage(sid, {
+        role: "system",
+        status: "ok",
+        text: locked
+          ? `🛑 已禁止电脑操控手机（持久锁定）${extraNote}，再点「已禁控」可恢复。`
+          : "✅ 已解除禁控，电脑可重新操控手机。"
+      });
+      broadcastState(sid);
+      sendJson(res, 200, {
+        controlLock: getPhoneControlLockStatus(),
+        killedCount,
+        aborted: Boolean(abortedDisplay),
+        state: buildStateSnapshot(sid)
+      });
       return true;
     }
 

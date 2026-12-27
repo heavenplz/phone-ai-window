@@ -2,7 +2,6 @@
 
 仓库已直接包含 **Mac 端 + 手机端全部文件**（无需在另一台 Mac 上安装 Android SDK）：
 - `PhoneAIWindow.apk`：手机原生悬浮控制窗通用版 App（可最小化成贴边悬浮球 0 延迟恢复；支持「大白大白 / 小白小白」离线+远程双引擎唤醒、播报期间硬件 AEC 打断唤醒、32 条持久化语音防重播、气泡自由选字/选词/复制、重点红字渲染、操作避让实时开关）
-- `ADBKeyboard.apk`：手机中文输入法组件（供 AI 稳定输入中文，每次用完自动切回原输入法）
 - `bridge/`：Mac 实时控制后端（支持 `Gemini | Codex` 切换、实时流式步骤、继续/暂停/停止/黑屏防误触、整棵子进程树秒杀、触屏自动避让断线自愈、多机硬件序列号与端口隔离、兼容原有飞书通道）
 - `install_on_mac.sh`：Mac + 手机一键安装 / 升级脚本
 - `android/`：Android 悬浮窗 App 完整源码
@@ -23,7 +22,6 @@ curl -fL https://github.com/heavenplz/phone-ai-window/releases/latest/download/p
 
 ### 手机端 APK 单独直链
 - 悬浮窗 App：https://github.com/heavenplz/phone-ai-window/releases/latest/download/PhoneAIWindow.apk
-- 中文输入法组件：https://github.com/heavenplz/phone-ai-window/releases/latest/download/ADBKeyboard.apk
 
 ## 多机多手机隔离配置（如两台 Mac + 两台手机同局域网/Tailscale）
 

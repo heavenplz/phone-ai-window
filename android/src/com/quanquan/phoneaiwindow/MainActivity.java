@@ -44,10 +44,15 @@ public class MainActivity extends Activity {
     public static final String EXTRA_SERVER_URL = "server_url";
     public static final String EXTRA_EXPECTED_WAKE_WORD = "expected_wake_word";
     public static final String EXTRA_TEST_CHIME = "test_chime";
+    public static final String EXTRA_MINIMIZED = "minimized";
+    public static final String EXTRA_STOP_SPEAK = "stop_speak";
     private boolean configUpdatedFromIntent = false;
+    private boolean launchMinimized = false;
 
     private TextView overlayStatusText;
     private Button btnOverlayPerm;
+    private TextView a11yStatusText;
+    private Button btnOpenA11y;
     private Button btnStart;
     private Button btnWakeToggle;
     private Button btnBatteryOpt;
@@ -59,6 +64,22 @@ public class MainActivity extends Activity {
     private volatile int vpSampleCount = 0;
     private volatile boolean vpRecording = false;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private TextView fontSizeLabel;
+    private TextView fontSizeValueText;
+    private TextView fontSizePreview;
+    private Button btnFontMinus;
+    private Button btnFontPlus;
+    private TextView btnFontReset;
+    private final java.util.Map<String, LinearLayout> themeRowViews = new java.util.HashMap<>();
+    private final java.util.Map<String, TextView> themeCheckViews = new java.util.HashMap<>();
+    private TextView themeStatusLabel;
+    private static final String[][] UI_THEMES = {
+        {"midnight", "深海蓝曜", "经典深蓝高对比，全天通用", "#0B101B", "#131B2E", "#3B82F6"},
+        {"obsidian", "纯黑极简", "OLED 真黑省电，紧凑高密度无干扰", "#000000", "#111217", "#38BDF8"},
+        {"terminal", "暗绿极客", "深松护眼暗绿，微方角高效终端风", "#09130E", "#102018", "#10B981"},
+        {"eyecare",  "护眼豆沙绿", "经典柔和浅绿护眼，久看不累眼", "#E6F2EA", "#F4FBF6", "#2F855A"},
+        {"frosted",  "极简日光白", "清爽高对比浅色，户外强光清晰", "#F3F5F9", "#FFFFFF", "#2563EB"}
+    };
     private EditText inputUrl;
     private EditText inputToken;
     private boolean openSettingsOnly = false;
@@ -68,7 +89,21 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         Intent in = getIntent();
         openSettingsOnly = in != null && in.getBooleanExtra(EXTRA_OPEN_SETTINGS, false);
+        launchMinimized = in != null && in.getBooleanExtra(EXTRA_MINIMIZED, false);
         if (in != null) {
+            if (in.getBooleanExtra(EXTRA_STOP_SPEAK, false)) {
+                if (Settings.canDrawOverlays(this)) {
+                    Intent svc = new Intent(this, FloatingWindowService.class);
+                    svc.setAction(FloatingWindowService.ACTION_STOP_SPEAK);
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        startForegroundService(svc);
+                    } else {
+                        startService(svc);
+                    }
+                }
+                finish();
+                return;
+            }
             String testChime = in.getStringExtra(EXTRA_TEST_CHIME);
             if ("wake".equalsIgnoreCase(testChime) || "start".equalsIgnoreCase(testChime) || "done".equalsIgnoreCase(testChime)) {
                 if (Settings.canDrawOverlays(this)) {
@@ -193,6 +228,277 @@ public class MainActivity extends Activity {
             startActivity(intent);
         });
         permCard.addView(btnOverlayPerm);
+
+        // 外地重启 / 不好用应急指引卡片（置顶可见，拿手机的人一眼看懂怎么救活）
+        LinearLayout rescueCard = new LinearLayout(this);
+        rescueCard.setOrientation(LinearLayout.VERTICAL);
+        rescueCard.setBackground(roundedBg(Color.parseColor("#161F36"), 14, Color.parseColor("#3B82F6")));
+        rescueCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout.LayoutParams rescueLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        rescueLp.topMargin = dp(14);
+        root.addView(rescueCard, rescueLp);
+
+        TextView rescueTitle = new TextView(this);
+        rescueTitle.setText("🆘 外地重启 / 不好用怎么办（点按钮直达）");
+        rescueTitle.setTextColor(Color.parseColor("#F8FAFC"));
+        rescueTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        rescueTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        rescueCard.addView(rescueTitle);
+
+        a11yStatusText = new TextView(this);
+        a11yStatusText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        a11yStatusText.setPadding(0, dp(8), 0, dp(8));
+        rescueCard.addView(a11yStatusText);
+
+        LinearLayout rescueBtnRow = new LinearLayout(this);
+        rescueBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        rescueCard.addView(rescueBtnRow, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        btnOpenA11y = new Button(this);
+        btnOpenA11y.setText("打开「无障碍」救急");
+        btnOpenA11y.setTextColor(Color.WHITE);
+        btnOpenA11y.setAllCaps(false);
+        btnOpenA11y.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btnOpenA11y.setTypeface(Typeface.DEFAULT_BOLD);
+        btnOpenA11y.setBackground(roundedBg(Color.parseColor("#2563EB"), 10, 0));
+        LinearLayout.LayoutParams a11yBtnLp = new LinearLayout.LayoutParams(0, dp(42), 1.15f);
+        a11yBtnLp.rightMargin = dp(8);
+        btnOpenA11y.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+            } catch (Throwable err) {
+                Toast.makeText(this, "请手动进入：设置 → 辅助功能 → 无障碍", Toast.LENGTH_LONG).show();
+            }
+        });
+        rescueBtnRow.addView(btnOpenA11y, a11yBtnLp);
+
+        Button btnOpenVpn = new Button(this);
+        btnOpenVpn.setText("打开「VPN 设置」");
+        btnOpenVpn.setTextColor(Color.parseColor("#7DD3FC"));
+        btnOpenVpn.setAllCaps(false);
+        btnOpenVpn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        btnOpenVpn.setTypeface(Typeface.DEFAULT_BOLD);
+        btnOpenVpn.setBackground(roundedBg(Color.parseColor("#0F2942"), 10, Color.parseColor("#38BDF8")));
+        btnOpenVpn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Settings.ACTION_VPN_SETTINGS));
+            } catch (Throwable err) {
+                try {
+                    startActivity(new Intent(Settings.ACTION_WIRELESS_SETTINGS));
+                } catch (Throwable ignored) {
+                    Toast.makeText(this, "请手动进入：设置 → 更多连接 → VPN", Toast.LENGTH_LONG).show();
+                }
+            }
+        });
+        rescueBtnRow.addView(btnOpenVpn, new LinearLayout.LayoutParams(0, dp(42), 1f));
+
+        TextView rescueGuide = new TextView(this);
+        rescueGuide.setText(
+            "① 窗口显示「未连接」或发不出消息：\n"
+            + "   点下方「一键启动 Tailscale」，确认顶部开关是蓝色 Connected，再回窗口点右上角 ⟳ 刷新。\n\n"
+            + "② 能聊天，但提示「手机未连接 / 不能控屏」（通常是手机重启了）：\n"
+            + "   • 在外地没电脑：点上方「打开『无障碍』救急」→ 已安装的服务 → 开启「AI 控制窗（外地重启备用控屏）」，3 秒即可免线恢复控屏；\n"
+            + "   • 回家插电脑恢复 ADB 后，建议再点同一入口把它关掉（平时关闭 0 风控特征）。\n\n"
+            + "③ 防外地重启失联（只需设一次）：\n"
+            + "   点上方「打开『VPN 设置』」→ 点 Tailscale 右侧齿轮 → 打开「始终开启的 VPN」（注意：下面「阻断不通过 VPN 的连接」保持关闭）。\n\n"
+            + "④ 窗口偶发卡住没反应：\n"
+            + "   点右上角 ⟳ 刷新；华为手机确认「应用启动管理」里 AI 控制窗 与 Tailscale 均为「手动管理（3 项全开）」。"
+        );
+        rescueGuide.setTextColor(Color.parseColor("#CBD5E1"));
+        rescueGuide.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f);
+        rescueGuide.setLineSpacing(dp(2), 1.15f);
+        rescueGuide.setBackground(roundedBg(Color.parseColor("#0B101B"), 10, Color.parseColor("#334155")));
+        rescueGuide.setPadding(dp(12), dp(10), dp(12), dp(10));
+        LinearLayout.LayoutParams guideLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        guideLp.topMargin = dp(10);
+        rescueCard.addView(rescueGuide, guideLp);
+
+        // 界面主题设置卡片（5 套可选）
+        LinearLayout themeCard = new LinearLayout(this);
+        themeCard.setOrientation(LinearLayout.VERTICAL);
+        themeCard.setBackground(roundedBg(Color.parseColor("#131B2E"), 14, Color.parseColor("#263450")));
+        themeCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout.LayoutParams themeCardLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        themeCardLp.topMargin = dp(14);
+        root.addView(themeCard, themeCardLp);
+
+        themeStatusLabel = new TextView(this);
+        themeStatusLabel.setText("控制窗界面主题（5 套可选，点击实时生效）");
+        themeStatusLabel.setTextColor(Color.parseColor("#E2E8F0"));
+        themeStatusLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        themeStatusLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        themeCard.addView(themeStatusLabel);
+
+        themeRowViews.clear();
+        themeCheckViews.clear();
+        for (int i = 0; i < UI_THEMES.length; i++) {
+            final String tid = UI_THEMES[i][0];
+            final String tName = UI_THEMES[i][1];
+            final String tDesc = UI_THEMES[i][2];
+            final String swBg = UI_THEMES[i][3];
+            final String swCard = UI_THEMES[i][4];
+            final String swAccent = UI_THEMES[i][5];
+
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(11), dp(9), dp(11), dp(9));
+            LinearLayout.LayoutParams rLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+            );
+            rLp.topMargin = dp(8);
+
+            // 迷你三色色块预览
+            LinearLayout swatch = new LinearLayout(this);
+            swatch.setOrientation(LinearLayout.HORIZONTAL);
+            swatch.setGravity(Gravity.CENTER_VERTICAL);
+            swatch.setPadding(dp(3), dp(3), dp(3), dp(3));
+            swatch.setBackground(roundedBg(Color.parseColor(swBg), 7, Color.parseColor("#475569")));
+            LinearLayout.LayoutParams swLp = new LinearLayout.LayoutParams(dp(44), dp(28));
+            swLp.rightMargin = dp(10);
+
+            View c1 = new View(this);
+            c1.setBackground(roundedBg(Color.parseColor(swCard), 4, 0));
+            LinearLayout.LayoutParams c1Lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.3f);
+            c1Lp.rightMargin = dp(2);
+            swatch.addView(c1, c1Lp);
+
+            View c2 = new View(this);
+            c2.setBackground(roundedBg(Color.parseColor(swAccent), 4, 0));
+            swatch.addView(c2, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
+            row.addView(swatch, swLp);
+
+            LinearLayout textCol = new LinearLayout(this);
+            textCol.setOrientation(LinearLayout.VERTICAL);
+            TextView tvName = new TextView(this);
+            tvName.setText(tName);
+            tvName.setTextColor(Color.parseColor("#F1F5F9"));
+            tvName.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f);
+            tvName.setTypeface(Typeface.DEFAULT_BOLD);
+            textCol.addView(tvName);
+
+            TextView tvDesc = new TextView(this);
+            tvDesc.setText(tDesc);
+            tvDesc.setTextColor(Color.parseColor("#94A3B8"));
+            tvDesc.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f);
+            textCol.addView(tvDesc);
+            row.addView(textCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            TextView chk = new TextView(this);
+            chk.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            chk.setTypeface(Typeface.DEFAULT_BOLD);
+            chk.setPadding(dp(8), dp(3), dp(8), dp(3));
+            row.addView(chk);
+
+            row.setOnClickListener(v -> applyThemeSelection(tid, true));
+            themeRowViews.put(tid, row);
+            themeCheckViews.put(tid, chk);
+            themeCard.addView(row, rLp);
+        }
+
+        // 字体加减设置卡片
+        LinearLayout fontCard = new LinearLayout(this);
+        fontCard.setOrientation(LinearLayout.VERTICAL);
+        fontCard.setBackground(roundedBg(Color.parseColor("#131B2E"), 14, Color.parseColor("#263450")));
+        fontCard.setPadding(dp(16), dp(14), dp(16), dp(14));
+        LinearLayout.LayoutParams fontCardLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        fontCardLp.topMargin = dp(14);
+        root.addView(fontCard, fontCardLp);
+
+        LinearLayout fontHeaderRow = new LinearLayout(this);
+        fontHeaderRow.setOrientation(LinearLayout.HORIZONTAL);
+        fontHeaderRow.setGravity(Gravity.CENTER_VERTICAL);
+        fontCard.addView(fontHeaderRow, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        ));
+
+        fontSizeLabel = new TextView(this);
+        fontSizeLabel.setText("内容字体");
+        fontSizeLabel.setTextColor(Color.parseColor("#E2E8F0"));
+        fontSizeLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        fontSizeLabel.setTypeface(Typeface.DEFAULT_BOLD);
+        fontHeaderRow.addView(fontSizeLabel, new LinearLayout.LayoutParams(
+            0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f
+        ));
+
+        btnFontReset = new TextView(this);
+        btnFontReset.setText("重置");
+        btnFontReset.setTextColor(Color.parseColor("#93C5FD"));
+        btnFontReset.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        btnFontReset.setPadding(dp(10), dp(4), dp(10), dp(4));
+        btnFontReset.setBackground(roundedBg(Color.parseColor("#1E293B"), 999, Color.parseColor("#334155")));
+        btnFontReset.setOnClickListener(v -> applyFontSizeSelection(AppConfig.DEFAULT_CONTENT_FONT_SIZE, true));
+        fontHeaderRow.addView(btnFontReset);
+
+        LinearLayout stepperRow = new LinearLayout(this);
+        stepperRow.setOrientation(LinearLayout.HORIZONTAL);
+        stepperRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams stepRowLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        stepRowLp.topMargin = dp(10);
+        fontCard.addView(stepperRow, stepRowLp);
+
+        btnFontMinus = new Button(this);
+        btnFontMinus.setText("A−");
+        btnFontMinus.setAllCaps(false);
+        btnFontMinus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        btnFontMinus.setTypeface(Typeface.DEFAULT_BOLD);
+        btnFontMinus.setTextColor(Color.parseColor("#F1F5F9"));
+        btnFontMinus.setBackground(roundedBg(Color.parseColor("#1E293B"), 10, Color.parseColor("#475569")));
+        btnFontMinus.setOnClickListener(v -> {
+            float cur = AppConfig.getContentFontSize(this);
+            applyFontSizeSelection(cur - 1.0f, true);
+        });
+        stepperRow.addView(btnFontMinus, new LinearLayout.LayoutParams(0, dp(42), 1f));
+
+        fontSizeValueText = new TextView(this);
+        fontSizeValueText.setTextColor(Color.parseColor("#F8FAFC"));
+        fontSizeValueText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        fontSizeValueText.setTypeface(Typeface.DEFAULT_BOLD);
+        fontSizeValueText.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams valLp = new LinearLayout.LayoutParams(0, dp(42), 1.1f);
+        valLp.leftMargin = dp(8);
+        valLp.rightMargin = dp(8);
+        stepperRow.addView(fontSizeValueText, valLp);
+
+        btnFontPlus = new Button(this);
+        btnFontPlus.setText("A+");
+        btnFontPlus.setAllCaps(false);
+        btnFontPlus.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16);
+        btnFontPlus.setTypeface(Typeface.DEFAULT_BOLD);
+        btnFontPlus.setTextColor(Color.parseColor("#F1F5F9"));
+        btnFontPlus.setBackground(roundedBg(Color.parseColor("#1E293B"), 10, Color.parseColor("#475569")));
+        btnFontPlus.setOnClickListener(v -> {
+            float cur = AppConfig.getContentFontSize(this);
+            applyFontSizeSelection(cur + 1.0f, true);
+        });
+        stepperRow.addView(btnFontPlus, new LinearLayout.LayoutParams(0, dp(42), 1f));
+
+        fontSizePreview = new TextView(this);
+        fontSizePreview.setText("预览：重点内容会以红字醒目标出，点上方 A− / A+ 实时缩放。");
+        fontSizePreview.setTextColor(Color.parseColor("#CBD5E1"));
+        fontSizePreview.setBackground(roundedBg(Color.parseColor("#0B101B"), 8, Color.parseColor("#334155")));
+        fontSizePreview.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams prevLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT
+        );
+        prevLp.topMargin = dp(10);
+        fontCard.addView(fontSizePreview, prevLp);
+
+        float curFontSize = AppConfig.getContentFontSize(this);
+        applyFontSizeSelection(curFontSize, false);
+        applyThemeSelection(AppConfig.getUiTheme(this), false);
 
         // Connection card
         LinearLayout connCard = new LinearLayout(this);
@@ -433,7 +739,97 @@ public class MainActivity extends Activity {
         }
         refreshWakeButton();
         refreshBatteryButton();
+        refreshA11yFallbackStatus();
         fetchVoiceprintStatus();
+    }
+
+    private void applyFontSizeSelection(float sizePx, boolean pushToService) {
+        float clamped = Math.max(AppConfig.MIN_CONTENT_FONT_SIZE, Math.min(AppConfig.MAX_CONTENT_FONT_SIZE, Math.round(sizePx * 2f) / 2f));
+        String sizeStr = (clamped % 1f == 0f) ? String.valueOf((int) clamped) : String.valueOf(clamped);
+        if (fontSizeValueText != null) {
+            fontSizeValueText.setText(sizeStr + "px");
+        }
+        if (fontSizePreview != null) {
+            fontSizePreview.setTextSize(TypedValue.COMPLEX_UNIT_SP, clamped);
+        }
+        if (btnFontMinus != null) {
+            boolean canMinus = clamped > AppConfig.MIN_CONTENT_FONT_SIZE + 0.01f;
+            btnFontMinus.setEnabled(canMinus);
+            btnFontMinus.setAlpha(canMinus ? 1.0f : 0.42f);
+        }
+        if (btnFontPlus != null) {
+            boolean canPlus = clamped < AppConfig.MAX_CONTENT_FONT_SIZE - 0.01f;
+            btnFontPlus.setEnabled(canPlus);
+            btnFontPlus.setAlpha(canPlus ? 1.0f : 0.42f);
+        }
+        if (btnFontReset != null) {
+            boolean isDefault = Math.abs(clamped - AppConfig.DEFAULT_CONTENT_FONT_SIZE) < 0.01f;
+            btnFontReset.setAlpha(isDefault ? 0.45f : 1.0f);
+            btnFontReset.setEnabled(!isDefault);
+        }
+        AppConfig.setContentFontSize(this, clamped);
+        if (pushToService) {
+            Intent svc = new Intent(this, FloatingWindowService.class);
+            svc.setAction(FloatingWindowService.ACTION_APPLY_FONT_SIZE);
+            try { startService(svc); } catch (Throwable ignored) {}
+        }
+    }
+
+    private void applyThemeSelection(String themeId, boolean pushToService) {
+        String clean = AppConfig.setUiTheme(this, themeId);
+        String activeName = "深海蓝曜";
+        for (String[] item : UI_THEMES) {
+            String tid = item[0];
+            boolean selected = tid.equals(clean);
+            if (selected) activeName = item[1];
+            LinearLayout row = themeRowViews.get(tid);
+            TextView chk = themeCheckViews.get(tid);
+            if (row != null) {
+                row.setBackground(roundedBg(
+                    Color.parseColor(selected ? "#1B2A4A" : "#0E1627"),
+                    10,
+                    Color.parseColor(selected ? item[5] : "#24324A")
+                ));
+            }
+            if (chk != null) {
+                if (selected) {
+                    chk.setText("✓ 当前");
+                    chk.setTextColor(Color.parseColor("#FFFFFF"));
+                    chk.setBackground(roundedBg(Color.parseColor(item[5]), 999, 0));
+                } else {
+                    chk.setText("选用");
+                    chk.setTextColor(Color.parseColor("#94A3B8"));
+                    chk.setBackground(roundedBg(Color.parseColor("#1E293B"), 999, Color.parseColor("#334155")));
+                }
+            }
+        }
+        if (themeStatusLabel != null) {
+            themeStatusLabel.setText("控制窗界面主题 · 当前：" + activeName);
+        }
+        if (fontSizePreview != null) {
+            if ("eyecare".equals(clean)) {
+                fontSizePreview.setBackground(roundedBg(Color.parseColor("#F4FBF6"), 8, Color.parseColor("#2F855A")));
+                fontSizePreview.setTextColor(Color.parseColor("#14261D"));
+            } else if ("frosted".equals(clean)) {
+                fontSizePreview.setBackground(roundedBg(Color.parseColor("#FFFFFF"), 8, Color.parseColor("#94A3B8")));
+                fontSizePreview.setTextColor(Color.parseColor("#0F172A"));
+            } else if ("obsidian".equals(clean)) {
+                fontSizePreview.setBackground(roundedBg(Color.parseColor("#000000"), 8, Color.parseColor("#3F3F46")));
+                fontSizePreview.setTextColor(Color.parseColor("#F4F4F5"));
+            } else if ("terminal".equals(clean)) {
+                fontSizePreview.setBackground(roundedBg(Color.parseColor("#09130E"), 8, Color.parseColor("#10B981")));
+                fontSizePreview.setTextColor(Color.parseColor("#DCFCE7"));
+            } else {
+                fontSizePreview.setBackground(roundedBg(Color.parseColor("#0B101B"), 8, Color.parseColor("#334155")));
+                fontSizePreview.setTextColor(Color.parseColor("#CBD5E1"));
+            }
+        }
+        if (pushToService) {
+            Intent svc = new Intent(this, FloatingWindowService.class);
+            svc.setAction(FloatingWindowService.ACTION_APPLY_THEME);
+            try { startService(svc); } catch (Throwable ignored) {}
+            Toast.makeText(this, "已切换主题：" + activeName, Toast.LENGTH_SHORT).show();
+        }
     }
 
     private String getFallbackBaseUrl(String primary) {
@@ -653,6 +1049,26 @@ public class MainActivity extends Activity {
         }).start();
     }
 
+    private void refreshA11yFallbackStatus() {
+        if (a11yStatusText == null) return;
+        boolean on = FallbackControlAccessibilityService.isRunning();
+        if (on) {
+            a11yStatusText.setText("🟠 备用免线控屏（无障碍）：已开启（外地免 ADB 救急中；恢复 ADB 后建议关闭）");
+            a11yStatusText.setTextColor(Color.parseColor("#FDE68A"));
+            if (btnOpenA11y != null) {
+                btnOpenA11y.setText("管理/关闭「无障碍」");
+                btnOpenA11y.setBackground(roundedBg(Color.parseColor("#B45309"), 10, 0));
+            }
+        } else {
+            a11yStatusText.setText("🟢 备用免线控屏（无障碍）：已关闭（平时推荐，零风控特征）");
+            a11yStatusText.setTextColor(Color.parseColor("#6EE7B7"));
+            if (btnOpenA11y != null) {
+                btnOpenA11y.setText("打开「无障碍」救急");
+                btnOpenA11y.setBackground(roundedBg(Color.parseColor("#2563EB"), 10, 0));
+            }
+        }
+    }
+
     private void refreshBatteryButton() {
         if (btnBatteryOpt == null) return;
         PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
@@ -683,7 +1099,7 @@ public class MainActivity extends Activity {
 
     private void launchFloatingWindow() {
         Intent svc = new Intent(this, FloatingWindowService.class);
-        svc.setAction(FloatingWindowService.ACTION_RESTORE);
+        svc.setAction(launchMinimized ? FloatingWindowService.ACTION_MINIMIZE : FloatingWindowService.ACTION_RESTORE);
         svc.putExtra("reload", openSettingsOnly || configUpdatedFromIntent);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(svc);

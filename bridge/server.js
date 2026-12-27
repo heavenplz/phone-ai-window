@@ -4,7 +4,7 @@ const fsSync = require("fs");
 const path = require("path");
 const os = require("os");
 const crypto = require("crypto");
-const { spawn } = require("child_process");
+const { spawn, spawnSync } = require("child_process");
 const Lark = require("@larksuiteoapi/node-sdk");
 const { trimHistoryForPrompt: boundedHistory, codexExecutionResult } = require("./bridge-runtime");
 const {
@@ -114,17 +114,136 @@ const AUTOYIELD_PREF_FILE = path.join(DATA_DIR, "phone-autoyield.json");
 const PHONE_CONTROL_STATE_FILE = path.join(DATA_DIR, "phone-control-state.json");
 const DEFAULT_AUTOYIELD_RESUME_DELAY_MS = 3000;
 
-function writePhoneControlState({ blocked = false, reason = "" } = {}) {
+function readPhoneControlState() {
   try {
+    const raw = fsSync.readFileSync(PHONE_CONTROL_STATE_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === "object") {
+      return {
+        blocked: Boolean(parsed.blocked),
+        persistent: Boolean(parsed.persistent),
+        source: String(parsed.source || ""),
+        reason: String(parsed.reason || ""),
+        blockedAt: Number(parsed.blockedAt || 0),
+        updatedAt: String(parsed.updatedAt || "")
+      };
+    }
+  } catch {}
+  return {
+    blocked: false,
+    persistent: false,
+    source: "",
+    reason: "",
+    blockedAt: 0,
+    updatedAt: ""
+  };
+}
+
+function isManualPhoneControlLocked() {
+  const st = readPhoneControlState();
+  return Boolean(st.blocked && st.persistent);
+}
+
+function getPhoneControlLockStatus() {
+  const st = readPhoneControlState();
+  const locked = Boolean(st.blocked && st.persistent);
+  return {
+    locked,
+    reason: locked ? (st.reason || "手机端已开启「禁止电脑操控」") : "",
+    lockedAt: locked ? Number(st.blockedAt || 0) : 0,
+    updatedAt: st.updatedAt || ""
+  };
+}
+
+function writePhoneControlState({ blocked = false, reason = "", persistent = false, source = "", force = false } = {}) {
+  try {
+    // 持久手动禁控锁开启期间，普通任务起止不得自动清锁（仅允许 force=true 显式解锁）
+    if (!blocked && !force && isManualPhoneControlLocked()) {
+      return;
+    }
     fsSync.mkdirSync(DATA_DIR, { recursive: true });
+    const nextPersistent = Boolean(blocked && persistent);
     const payload = {
       blocked: Boolean(blocked),
-      reason: String(reason || ""),
+      persistent: nextPersistent,
+      source: blocked ? String(source || (nextPersistent ? "manual_lock" : "task")) : "",
+      reason: blocked ? String(reason || "") : "",
       blockedAt: blocked ? Date.now() : 0,
       updatedAt: new Date().toISOString()
     };
     fsSync.writeFileSync(PHONE_CONTROL_STATE_FILE, `${JSON.stringify(payload)}\n`, { mode: 0o600 });
   } catch {}
+}
+
+function terminateExternalPhoneControllers() {
+  const killedPids = [];
+  try {
+    const res = spawnSync("ps", ["-axo", "pid=,ppid=,command="], {
+      encoding: "utf8",
+      timeout: 3000
+    });
+    if (res.status !== 0 || !res.stdout) {
+      return { killedCount: 0, killedPids };
+    }
+    const selfPid = process.pid;
+    const parentPid = process.ppid;
+    const safeSkipRe = /(?:server\.js|voice-worker\.py|fork-server|\badb\b.*\b(?:reverse|devices|start-server|kill-server|getevent)\b|\bps\s+-axo\b)/i;
+    const targetRe = /(?:fast-phone\.py|phone_base\.py|x40_unlock\.py|phone_ctl\.py|audit_(?:xianyu|ui_only|s50)|(?:\s|^|\/)scrcpy(?:\s|$)|\badb\b.*\bshell\b.*\b(?:input|uiautomator|screencap|monkey|am\s+start)\b)/i;
+    for (const rawLine of res.stdout.split(/\r?\n/)) {
+      const m = rawLine.trim().match(/^(\d+)\s+(\d+)\s+(.+)$/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const ppid = Number(m[2]);
+      const cmd = m[3];
+      if (!Number.isFinite(pid) || pid <= 1 || pid === selfPid || pid === parentPid || ppid === selfPid) continue;
+      if (safeSkipRe.test(cmd)) continue;
+      if (!targetRe.test(cmd)) continue;
+      try {
+        process.kill(pid, "SIGTERM");
+        killedPids.push(pid);
+      } catch {}
+    }
+  } catch {}
+  return { killedCount: killedPids.length, killedPids };
+}
+
+async function setPhoneControlLock({ locked = false, reason = "" } = {}) {
+  const nextLocked = Boolean(locked);
+  if (nextLocked) {
+    const lockReason = String(reason || "手机端已开启「禁止电脑操控」").trim();
+    writePhoneControlState({
+      blocked: true,
+      persistent: true,
+      source: "manual_lock",
+      reason: lockReason,
+      force: true
+    });
+    cancelAutoYield();
+    stopBlackScreenSession();
+    if (activeTask && !activeTask.controller.signal.aborted) {
+      activeTask.interruptedBy = "console";
+      activeTask.stopMode = "stop";
+      activeTask.controller.abort(lockReason);
+    }
+    const termRes = terminateExternalPhoneControllers();
+    return {
+      ...getPhoneControlLockStatus(),
+      killedCount: termRes.killedCount,
+      killedPids: termRes.killedPids
+    };
+  }
+  writePhoneControlState({
+    blocked: false,
+    persistent: false,
+    source: "",
+    reason: "",
+    force: true
+  });
+  return {
+    ...getPhoneControlLockStatus(),
+    killedCount: 0,
+    killedPids: []
+  };
 }
 let tokenCache = { token: "", expiresAt: 0 };
 let botInfoCache = { value: null, expiresAt: 0 };
@@ -1865,10 +1984,16 @@ function extractPrefixedRequest(text, prefix) {
 function summarizeCodexJsonLine(line) {
   const item = parseJsonLoose(line);
   if (!item || typeof item !== "object") return null;
+  if (item.type === "turn.started") {
+    return { kind: "status", summary: "Codex 已开始处理…" };
+  }
   if (item.type === "item.started" && item.item) {
     const it = item.item;
     if (it.type === "command_execution" && it.command) {
       return { kind: "tool", summary: `执行命令：${String(it.command).replace(/\s+/g, " ").slice(0, 80)}` };
+    }
+    if (it.type === "web_search") {
+      return { kind: "tool", summary: "Codex 正在联网检索…" };
     }
     if (it.type === "reasoning") {
       return { kind: "thinking", summary: "Codex 正在思考…" };
@@ -1879,6 +2004,9 @@ function summarizeCodexJsonLine(line) {
     if (it.type === "command_execution" && it.command) {
       return { kind: "tool", summary: `命令完成：${String(it.command).replace(/\s+/g, " ").slice(0, 72)}` };
     }
+    if (it.type === "web_search") {
+      return { kind: "tool", summary: "Codex 联网检索完成" };
+    }
     if (it.type === "agent_message" && it.text) {
       return { kind: "delta", textDelta: String(it.text), summary: "正在输出回复…" };
     }
@@ -1886,10 +2014,19 @@ function summarizeCodexJsonLine(line) {
   return null;
 }
 
+function resolveCodexTierConfig(tier) {
+  const norm = String(tier || "").trim().toLowerCase();
+  if (norm === "low") return { tier: "low", effort: "low", label: "Codex 低思考" };
+  if (norm === "mid") return { tier: "mid", effort: "medium", label: "Codex 中思考" };
+  if (norm === "high") return { tier: "high", effort: "high", label: "Codex 高思考" };
+  return { tier: "", effort: "", label: config.codexModel || "Codex 默认" };
+}
+
 async function runCodex(event, runOptions = {}) {
   await fs.mkdir(DATA_DIR, { recursive: true });
   const outputFile = path.join(DATA_DIR, `codex-last-${Date.now()}-${safeId(event.messageId)}.txt`);
   const prompt = buildAgentPrompt(event, { agentName: "Codex", imagesAreCliAttachments: true });
+  const codexTier = resolveCodexTierConfig(event.tier);
 
   const args = [];
   if (config.codexDangerouslyBypassApprovalsAndSandbox) {
@@ -1914,6 +2051,7 @@ async function runCodex(event, runOptions = {}) {
   }
 
   if (config.codexModel) args.push("--model", config.codexModel);
+  if (codexTier.effort) args.push("--effort", codexTier.effort);
   if (config.codexProfile) args.push("--profile", config.codexProfile);
   for (const image of event.images || []) {
     args.push("--image", image.path);
@@ -1949,6 +2087,11 @@ async function runCodex(event, runOptions = {}) {
   }
 
   const execution = codexExecutionResult(result, finalOutput);
+  if (event.channel === "console") {
+    execution.resolvedTier = codexTier.tier;
+    execution.resolvedModel = config.codexModel || "codex";
+    execution.modelLabel = codexTier.label;
+  }
   if (!execution.ok) {
     const diagnosticFile = outputFile.replace(/\.txt$/, ".diagnostic.json");
     await fs.writeFile(diagnosticFile, `${JSON.stringify({
@@ -2081,9 +2224,9 @@ function buildAgentPrompt(event, options) {
 
   const lines = isConsole
     ? [
-        "你正在通过手机悬浮控制窗收到用户请求。直接、快速完成任务并用中文精简回复：所有重点内容（包括全部核心结论、关键数字/价格/时间、执行结果、待确认事项、风险提醒与下一步行动）都必须用 ==红色重点== 标出（控制窗会渲染为红色醒目字体），不要遗漏重点；只讲重点结果，忽略冗余过程性描述。",
-        `高速手机操控规范（必须遵守以提速）：优先使用内置脚本 python3 "${FAST_PHONE_HELPER}"（自动选最快 USB 设备，输入中文后自动切回微信输入法/原输入法）：`,
-        `- 单次批量执行：用 do 把连续动作合并在一次命令里完成，例如：python3 "${FAST_PHONE_HELPER}" do "tap 480 2160" "sleep 0.3" "type 好的" "tap 960 2160" "sleep 0.6" "ui"（支持 tap/swipe/key/sleep/open/type/find-tap/ui/shot），严禁每点一下就单独跑一轮思考。`,
+        "你正在通过手机悬浮控制窗收到用户请求。直接完成任务并用中文精简回复：所有重点内容（包括全部核心结论、关键数字/价格/时间、执行结果、待确认事项、风险提醒与下一步行动）都必须用 ==红色重点== 标出（控制窗会渲染为红色醒目字体），不要遗漏重点；只讲重点结果，忽略冗余过程性描述。",
+        `手机全链路拟人化操控铁律（全局最高原则·宁慢勿快·覆盖全部 APP）：安全与拟人化永远高于速度，即使慢一点也必须全链路拟人化；严禁安装或使用 ADBKeyboard；统一使用内置脚本 python3 "${FAST_PHONE_HELPER}"（默认开启全链路拟人化：随机坐标偏移、随机滑动耗时 320–620ms、动作间 0.55–1.35s 真人停顿、中文通过静默剪贴板分段原生粘贴且全程保持用户原输入法不变）：`,
+        `- 拟人化节奏执行：用 do 编排动作时保留自然阅读与停顿，例如：python3 "${FAST_PHONE_HELPER}" do "tap 480 2160" "sleep 1.1" "type 好的" "sleep 0.9" "tap 960 2160" "sleep 1.4" "ui"（支持 tap/swipe/key/sleep/open/type/find-tap/ui/shot），严禁为了提速压缩停顿、绕过脚本高频裸跑 adb input、短时批量写操作或报错死循环重试。`,
         `- 快速看屏：优先用 ui 查看坐标和文字；仅在必须看图片/商品/非文字界面时用 shot /tmp/s.jpg（已自动压缩 540px 小图，禁止直接用全尺寸 screencap -p PNG 拖慢速度）。`,
         "- 常规操作跳过 update_steps、不写长脚本、不读无关文档；处理闲鱼多开时再参考 xianyu-phone-reply 技能。",
         imageInstruction,
@@ -2921,6 +3064,8 @@ const consoleHub = createConsoleHub({
   getAutoYieldStatus,
   setAutoYield: writeAutoYieldPref,
   cancelAutoYield,
+  getPhoneControlLockStatus,
+  setPhoneControlLock,
   getPhoneStatus: () => getPhoneAdbStatus({
     adbBin: config.phoneEstopAdbBin,
     preferredSerial: config.phoneEstopSerial,

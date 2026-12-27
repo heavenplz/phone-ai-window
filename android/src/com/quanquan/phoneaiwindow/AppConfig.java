@@ -13,6 +13,12 @@ public final class AppConfig {
     private static final String KEY_TOKEN = "console_token";
     private static final String KEY_WAKE_WORD = "wake_word_enabled";
     private static final String KEY_AUTO_SPEAK = "voice_auto_speak";
+    private static final String KEY_CONTENT_FONT_SIZE = "content_font_size_px";
+    private static final String KEY_UI_THEME = "ui_theme_id";
+    public static final String DEFAULT_UI_THEME = "midnight";
+    public static final float DEFAULT_CONTENT_FONT_SIZE = 13.5f;
+    public static final float MIN_CONTENT_FONT_SIZE = 11.0f;
+    public static final float MAX_CONTENT_FONT_SIZE = 22.0f;
     private static final String KEY_SPOKEN_IDS = "spoken_reply_ids_v1";
     private static final String KEY_CHIMED_STARTED_ATS = "chimed_started_ats_v1";
     private static final String KEY_CHIMED_FINISHED_ATS = "chimed_finished_ats_v1";
@@ -38,7 +44,10 @@ public final class AppConfig {
     public static void setExpectedWakeWord(Context ctx, String wakeWord) {
         if (ctx == null) return;
         String clean = wakeWord == null ? "" : wakeWord.trim();
-        if ("xiaobai".equalsIgnoreCase(clean)) clean = "小白小白";
+        if ("huajuan".equalsIgnoreCase(clean)) clean = "花卷花卷";
+        else if ("nuonuo".equalsIgnoreCase(clean)) clean = "诺诺诺诺";
+        else if ("datou".equalsIgnoreCase(clean)) clean = "大头大头";
+        else if ("xiaobai".equalsIgnoreCase(clean)) clean = "小白小白";
         else if ("dabai".equalsIgnoreCase(clean)) clean = "大白大白";
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         SharedPreferences.Editor ed = sp.edit().putString(KEY_EXPECTED_WAKE_WORD, clean);
@@ -72,11 +81,26 @@ public final class AppConfig {
         return true;
     }
 
+    public static boolean isDatouMode(Context ctx) {
+        return getActiveWakeWord(ctx).contains("大头");
+    }
+
+    public static boolean isHuajuanMode(Context ctx) {
+        return getActiveWakeWord(ctx).contains("花卷");
+    }
+
+    public static boolean isNuonuoMode(Context ctx) {
+        return getActiveWakeWord(ctx).contains("诺诺");
+    }
+
     public static boolean isXiaobaiMode(Context ctx) {
         return getActiveWakeWord(ctx).contains("小白");
     }
 
     public static String getWakeShortName(Context ctx) {
+        if (isHuajuanMode(ctx)) return "花卷";
+        if (isNuonuoMode(ctx)) return "诺诺";
+        if (isDatouMode(ctx)) return "大头";
         return isXiaobaiMode(ctx) ? "小白" : "大白";
     }
 
@@ -218,6 +242,44 @@ public final class AppConfig {
     public static void setAutoSpeakEnabled(Context ctx, boolean enabled) {
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         sp.edit().putBoolean(KEY_AUTO_SPEAK, enabled).apply();
+    }
+
+    public static float getContentFontSize(Context ctx) {
+        if (ctx == null) return DEFAULT_CONTENT_FONT_SIZE;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        float val = sp.getFloat(KEY_CONTENT_FONT_SIZE, DEFAULT_CONTENT_FONT_SIZE);
+        if (Float.isNaN(val) || Float.isInfinite(val)) return DEFAULT_CONTENT_FONT_SIZE;
+        return Math.max(MIN_CONTENT_FONT_SIZE, Math.min(MAX_CONTENT_FONT_SIZE, val));
+    }
+
+    public static void setContentFontSize(Context ctx, float sizePx) {
+        if (ctx == null) return;
+        float clamped = Math.max(MIN_CONTENT_FONT_SIZE, Math.min(MAX_CONTENT_FONT_SIZE, Math.round(sizePx * 2f) / 2f));
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        sp.edit().putFloat(KEY_CONTENT_FONT_SIZE, clamped).apply();
+    }
+
+    public static String normalizeThemeId(String raw) {
+        if (raw == null) return DEFAULT_UI_THEME;
+        String clean = raw.trim().toLowerCase();
+        if ("obsidian".equals(clean) || "terminal".equals(clean) || "eyecare".equals(clean) || "frosted".equals(clean)) {
+            return clean;
+        }
+        return DEFAULT_UI_THEME;
+    }
+
+    public static String getUiTheme(Context ctx) {
+        if (ctx == null) return DEFAULT_UI_THEME;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        return normalizeThemeId(sp.getString(KEY_UI_THEME, DEFAULT_UI_THEME));
+    }
+
+    public static String setUiTheme(Context ctx, String themeId) {
+        String clean = normalizeThemeId(themeId);
+        if (ctx == null) return clean;
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        sp.edit().putString(KEY_UI_THEME, clean).apply();
+        return clean;
     }
 
     public static String getServerUrl(Context ctx) {

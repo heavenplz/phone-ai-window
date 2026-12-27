@@ -20,12 +20,40 @@ public class TailscaleLauncherActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        // 若未装 Termux 但安装了官方独立版 Tailscale（如诺诺/华为手机），直接打开 Tailscale
+        if (!isPackageInstalled("com.termux") && isPackageInstalled("com.tailscale.ipn")) {
+            openOfficialTailscale();
+            finish();
+            return;
+        }
         if (checkSelfPermission(PERM_TERMUX_RUN) == PackageManager.PERMISSION_GRANTED) {
             triggerTermuxTailscale();
             finish();
         } else {
             requestPermissions(new String[]{PERM_TERMUX_RUN}, REQ_CODE);
         }
+    }
+
+    private boolean isPackageInstalled(String pkg) {
+        try {
+            getPackageManager().getPackageInfo(pkg, 0);
+            return true;
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
+    private void openOfficialTailscale() {
+        try {
+            Intent launch = getPackageManager().getLaunchIntentForPackage("com.tailscale.ipn");
+            if (launch != null) {
+                launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                startActivity(launch);
+                Toast.makeText(this, "已打开 Tailscale，点开启开关即可远程连上 Mac", Toast.LENGTH_LONG).show();
+                return;
+            }
+        } catch (Throwable ignored) {}
+        Toast.makeText(this, "未检测到 Tailscale，请先安装", Toast.LENGTH_SHORT).show();
     }
 
     @Override

@@ -544,8 +544,13 @@ async function reconnectPhoneAdb({
     if (!candidates.includes(withPort)) candidates.push(withPort);
   };
 
-  // 先清理处于 offline（或反向隧道失败需要强制重连）的无线 ADB 连接，避免 adb connect 卡死在 already connected；
-  // 若已绑定硬件序列号 (allowedDeviceSerial)，顺手踢掉混入的其他手机无线连接，避免串机。
+  // 多设备共存保护：绝不主动 disconnect 其他硬件序列号的无线 ADB 设备（如诺诺/大头/小白），只维护本机绑定的端点。
+  const knownSet = new Set(
+    Array.from(knownEndpoints || [])
+      .map((k) => String(k || "").trim())
+      .filter(Boolean)
+      .map((k) => (k.includes(":") ? k : `${k}:5555`))
+  );
   const initialRes = await execAdb(adbBin, ["devices"], 3000);
   if (initialRes.ok) {
     for (const rawLine of initialRes.stdout.split(/\r?\n/)) {
@@ -556,15 +561,16 @@ async function reconnectPhoneAdb({
       if (allowed && status === "device") {
         const hw = await getDeviceHardwareSerial(adbBin, addr);
         if (hw && hw !== allowed) {
-          deviceHwSerialCache.delete(addr);
-          await execAdb(adbBin, ["disconnect", addr], 2000);
           continue;
         }
+      }
+      if (allowed && !knownSet.has(addr)) {
+        continue;
       }
       if (forceDisconnectAll || status !== "device") {
         deviceHwSerialCache.delete(addr);
         await execAdb(adbBin, ["disconnect", addr], 2000);
-        if (!allowed || (knownEndpoints || []).some((k) => String(k || "").trim() === addr || `${String(k || "").trim()}:5555` === addr)) {
+        if (!allowed || knownSet.has(addr)) {
           addCandidate(addr);
         }
       }

@@ -1,5 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="home_collapse_service_label">AI 控制窗 · 底部上滑收起</string>
-    <string name="home_collapse_service_desc">仅在底部小白条上滑回到桌面或进入最近任务时，自动将 AI 控制窗收起为悬浮球；不读取屏幕任何文字或内容。</string>
+    <string name="minimize_top">最小化（上）</string>
+    <string name="minimize_bottom">最小化（下）</string>
+    <string name="minimize_left">最小化（左）</string>
+    <string name="minimize_right">最小化（右）</string>
+    <string name="fallback_a11y_desc">外地重启断 ADB 时的备用免线远程控屏通道。平时保持关闭（0 风控特征），断控时手动开启 5 秒即可恢复。</string>
 </resources>

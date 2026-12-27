@@ -12,39 +12,51 @@ import android.app.Service;
 import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.ServiceInfo;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.RippleDrawable;
+import android.media.MediaScannerConnection;
+import android.net.Uri;
 import android.os.Build;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.PowerManager;
+import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.TextUtils;
+import android.util.Base64;
 import android.util.DisplayMetrics;
 import android.util.TypedValue;
 import android.view.ActionMode;
 import android.view.ContextThemeWrapper;
 import android.view.Display;
 import android.view.Gravity;
+import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MenuInflater;
 import android.view.MenuItem;
 import android.view.MotionEvent;
 import android.view.Surface;
-import android.view.VelocityTracker;
+import android.view.ViewConfiguration;
 import android.view.View;
 import android.view.WindowInsets;
 import android.view.WindowManager;
 import android.view.WindowMetrics;
 import android.view.inputmethod.InputMethodManager;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 import android.webkit.JavascriptInterface;
 import android.webkit.JsPromptResult;
 import android.webkit.JsResult;
@@ -55,20 +67,34 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.webkit.WebViewRenderProcess;
+import android.webkit.WebViewRenderProcessClient;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.TextView;
 import android.widget.Toast;
 import org.json.JSONObject;
 import java.io.BufferedReader;
+import java.io.ByteArrayOutputStream;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.InputStream;
 import java.io.InputStreamReader;
+import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.time.Instant;
+import java.util.ArrayList;
+import java.util.Date;
 import java.util.List;
+import java.util.Locale;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -77,12 +103,15 @@ public class FloatingWindowService extends Service {
     public static final String ACTION_RESTORE = "com.quanquan.phoneaiwindow.RESTORE";
     public static final String ACTION_MINIMIZE = "com.quanquan.phoneaiwindow.MINIMIZE";
     public static final String ACTION_STOP = "com.quanquan.phoneaiwindow.STOP";
+    public static final String ACTION_STOP_SPEAK = "com.quanquan.phoneaiwindow.STOP_SPEAK";
     public static final String ACTION_VOICE_TALK = "com.quanquan.phoneaiwindow.VOICE_TALK";
     public static final String ACTION_ENABLE_WAKE = "com.quanquan.phoneaiwindow.ENABLE_WAKE";
     public static final String ACTION_DISABLE_WAKE = "com.quanquan.phoneaiwindow.DISABLE_WAKE";
     public static final String ACTION_TEST_WAKE_CHIME = "com.quanquan.phoneaiwindow.TEST_WAKE_CHIME";
     public static final String ACTION_TEST_START_CHIME = "com.quanquan.phoneaiwindow.TEST_START_CHIME";
     public static final String ACTION_TEST_DONE_CHIME = "com.quanquan.phoneaiwindow.TEST_DONE_CHIME";
+    public static final String ACTION_APPLY_FONT_SIZE = "com.quanquan.phoneaiwindow.APPLY_FONT_SIZE";
+    public static final String ACTION_APPLY_THEME = "com.quanquan.phoneaiwindow.APPLY_THEME";
 
     private static final String CHANNEL_ID = "phone_ai_window_channel";
     private static final int NOTIF_ID = 4370;
@@ -91,12 +120,24 @@ public class FloatingWindowService extends Service {
     private WindowManager windowManager;
     private Handler mainHandler;
 
-    private LinearLayout expandedContainer;
+    private static final int EDGE_PAD_H_DP = 10;
+    private static final int EDGE_PAD_TOP_DP = 16;
+    private static final int EDGE_PAD_BOTTOM_DP = 16;
+
+    private FrameLayout expandedContainer;
+    private FrameLayout expandedCard;
+    private LinearLayout titleBar;
+    private FrameLayout bottomBar;
     private WindowManager.LayoutParams expandedParams;
     private TextView headerDot;
     private TextView headerTitle;
     private TextView headerSub;
+    private TextView btnStopSpeak;
     private TextView btnWakeToggle;
+    private TextView btnReload;
+    private TextView btnSettings;
+    private final List<ImageButton> minimizeButtons = new ArrayList<>(4);
+    private TextView btnClose;
     private Context themedWebContext;
     private FrameLayout webWrap;
     private LinearLayout actionModeBar;
@@ -111,12 +152,13 @@ public class FloatingWindowService extends Service {
 
     private boolean isMinimized = true;
     private boolean isWindowFocusable = true;
-    private volatile long lastRestoreAtMs = 0L;
     private volatile boolean isImeOpen = false;
     private volatile long imeLastClosedAtMs = 0L;
     private volatile boolean isWebSelectionActive = false;
     private volatile long selectionLastEndedAtMs = 0L;
     private volatile ActionMode activeActionMode = null;
+    private long lastBackMinimizeAtMs = 0L;
+    private Object backInvokedCallbackObj = null;
     private int effectiveImeBottomPx = 0;
     private int statusBarTopPx = 0;
     private int savedWindowY = -1;
@@ -140,6 +182,7 @@ public class FloatingWindowService extends Service {
     private String latestFinishedAt = "";
     private String seenFinishedAt = "";
     private String lastNotifText = "";
+    private boolean lastNotifSpeaking = false;
     private String lastSpokenReplyId = "";
     private String lastChimedStartedAt = "";
     private String lastChimedFinishedAt = "";
@@ -152,8 +195,14 @@ public class FloatingWindowService extends Service {
     private volatile String voiceHint = "";
     private volatile String activeSessionId = "main";
     private volatile boolean fgHasMic = false;
+    private volatile boolean fgStarted = false;
+    private volatile String lastFgNotifText = "";
     private VoiceController voiceController;
     private ScheduledExecutorService statusPoller;
+    private final ExecutorService imageSaveExecutor = Executors.newSingleThreadExecutor();
+    private final ExecutorService notifExecutor = Executors.newSingleThreadExecutor();
+    private final Runnable applyBoundsRunnable = this::applyExpandedWindowBounds;
+    private Runnable pendingRenderRecovery = null;
     private BroadcastReceiver usbReconnectReceiver;
 
     @Override
@@ -165,7 +214,6 @@ public class FloatingWindowService extends Service {
     public void onCreate() {
         super.onCreate();
         activeInstance = this;
-        lastRestoreAtMs = System.currentTimeMillis();
         windowManager = (WindowManager) getSystemService(WINDOW_SERVICE);
         mainHandler = new Handler(Looper.getMainLooper());
         refreshScreenSize();
@@ -202,6 +250,10 @@ public class FloatingWindowService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        if (ACTION_STOP_SPEAK.equals(action)) {
+            stopVoiceSpeaking(true);
+            return START_STICKY;
+        }
         if (expandedContainer == null) {
             initExpandedWindow();
             initFloatingBubble();
@@ -230,6 +282,14 @@ public class FloatingWindowService extends Service {
             if (voiceController != null) voiceController.playTestChime(VoiceController.ChimeType.DONE);
             return START_STICKY;
         }
+        if (ACTION_APPLY_FONT_SIZE.equals(action)) {
+            applyContentFontSizeToWebView();
+            return START_STICKY;
+        }
+        if (ACTION_APPLY_THEME.equals(action)) {
+            applyThemeToWindowAndWebView();
+            return START_STICKY;
+        }
         if (reload) {
             if (webView != null) {
                 activeBaseUrl = "";
@@ -252,7 +312,6 @@ public class FloatingWindowService extends Service {
     public void onDestroy() {
         super.onDestroy();
         if (activeInstance == this) activeInstance = null;
-        HomeCollapseAccessibilityService.syncExpandedState(false);
         if (closeConfirmDialog != null) {
             try { closeConfirmDialog.dismiss(); } catch (Throwable ignored) {}
             closeConfirmDialog = null;
@@ -265,6 +324,15 @@ public class FloatingWindowService extends Service {
         if (statusPoller != null) {
             try { statusPoller.shutdownNow(); } catch (Throwable ignored) {}
             statusPoller = null;
+        }
+        try { imageSaveExecutor.shutdownNow(); } catch (Throwable ignored) {}
+        try { notifExecutor.shutdownNow(); } catch (Throwable ignored) {}
+        if (mainHandler != null) {
+            mainHandler.removeCallbacks(applyBoundsRunnable);
+            if (pendingRenderRecovery != null) {
+                mainHandler.removeCallbacks(pendingRenderRecovery);
+                pendingRenderRecovery = null;
+            }
         }
         if (usbReconnectReceiver != null) {
             try { unregisterReceiver(usbReconnectReceiver); } catch (Throwable ignored) {}
@@ -280,6 +348,7 @@ public class FloatingWindowService extends Service {
         removeOverlayQuietly(expandedContainer);
         removeOverlayQuietly(bubbleContainer);
         expandedContainer = null;
+        expandedCard = null;
         bubbleContainer = null;
     }
 
@@ -359,7 +428,7 @@ public class FloatingWindowService extends Service {
         }
     }
 
-    private Notification buildNotification(String statusText) {
+    private Notification buildNotification(String statusText, boolean isSpeaking) {
         int piFlags = PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE;
 
         Intent restoreIntent = new Intent(this, FloatingWindowService.class);
@@ -374,25 +443,39 @@ public class FloatingWindowService extends Service {
         stopIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
         PendingIntent piStop = PendingIntent.getActivity(this, 3, stopIntent, piFlags);
 
+        Intent stopSpeakIntent = new Intent(this, FloatingWindowService.class);
+        stopSpeakIntent.setAction(ACTION_STOP_SPEAK);
+        PendingIntent piStopSpeak = PendingIntent.getService(this, 4, stopSpeakIntent, piFlags);
+
         Notification.Builder b = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
             ? new Notification.Builder(this, CHANNEL_ID)
             : new Notification.Builder(this);
 
-        return b.setSmallIcon(R.drawable.ic_stat_ai)
+        b.setSmallIcon(R.drawable.ic_stat_ai)
             .setContentTitle("AI 悬浮控制窗")
             .setContentText(statusText)
             .setOngoing(true)
-            .setContentIntent(piRestore)
-            .addAction(new Notification.Action.Builder(null, "恢复窗口", piRestore).build())
-            .addAction(new Notification.Action.Builder(null, "最小化", piMin).build())
-            .addAction(new Notification.Action.Builder(null, "关闭", piStop).build())
-            .build();
+            .setContentIntent(piRestore);
+        if (isSpeaking) {
+            b.addAction(new Notification.Action.Builder(null, "⏹ 停止播报", piStopSpeak).build())
+                .addAction(new Notification.Action.Builder(null, "恢复窗口", piRestore).build())
+                .addAction(new Notification.Action.Builder(null, "关闭", piStop).build());
+        } else {
+            b.addAction(new Notification.Action.Builder(null, "恢复窗口", piRestore).build())
+                .addAction(new Notification.Action.Builder(null, "最小化", piMin).build())
+                .addAction(new Notification.Action.Builder(null, "关闭", piStop).build());
+        }
+        return b.build();
     }
 
     private void startAsForeground(String text, boolean withMic) {
-        Notification notif = buildNotification(text);
+        boolean wantMic = withMic && (Build.VERSION.SDK_INT < 34 || (voiceController != null && voiceController.hasMicPermission()));
+        String safeText = text == null ? "" : text;
+        if (fgStarted && fgHasMic == wantMic && safeText.equals(lastFgNotifText)) {
+            return;
+        }
+        Notification notif = buildNotification(safeText, voiceState == VoiceController.State.SPEAKING);
         if (Build.VERSION.SDK_INT >= 34) {
-            boolean wantMic = withMic && voiceController != null && voiceController.hasMicPermission();
             int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE;
             if (wantMic) {
                 fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE;
@@ -406,8 +489,10 @@ public class FloatingWindowService extends Service {
             }
         } else {
             startForeground(NOTIF_ID, notif);
-            fgHasMic = withMic;
+            fgHasMic = wantMic;
         }
+        fgStarted = true;
+        lastFgNotifText = safeText;
     }
 
     private void initVoiceController() {
@@ -417,8 +502,14 @@ public class FloatingWindowService extends Service {
                 boolean wasSpeaking = (voiceState == VoiceController.State.SPEAKING);
                 voiceState = state;
                 voiceHint = hint == null ? "" : hint;
-                if (wasSpeaking && state != VoiceController.State.SPEAKING && webView != null && !webViewOnErrorPage) {
-                    webView.evaluateJavascript("window.__onVoicePlaybackDone && window.__onVoicePlaybackDone()", null);
+                if (webView != null && !webViewOnErrorPage) {
+                    String js = "window.__onVoiceStateChanged && window.__onVoiceStateChanged("
+                        + JSONObject.quote(state == null ? "IDLE" : state.name()) + ", "
+                        + JSONObject.quote(voiceHint) + ")";
+                    webView.evaluateJavascript(js, null);
+                    if (wasSpeaking && state != VoiceController.State.SPEAKING) {
+                        webView.evaluateJavascript("window.__onVoicePlaybackDone && window.__onVoicePlaybackDone()", null);
+                    }
                 }
                 if (state == VoiceController.State.IDLE
                     && fgHasMic
@@ -449,12 +540,17 @@ public class FloatingWindowService extends Service {
 
             @Override
             public String getPrimaryBaseUrl() {
-                return AppConfig.getServerUrl(FloatingWindowService.this);
+                return getEffectiveBaseUrl();
             }
 
             @Override
             public String getFallbackBaseUrl() {
-                return FloatingWindowService.this.getFallbackBaseUrl(AppConfig.getServerUrl(FloatingWindowService.this));
+                String eff = getEffectiveBaseUrl();
+                String primary = AppConfig.getServerUrl(FloatingWindowService.this);
+                if (eff != null && eff.equals(primary)) {
+                    return FloatingWindowService.this.getFallbackBaseUrl(primary);
+                }
+                return primary;
             }
 
             @Override
@@ -520,12 +616,60 @@ public class FloatingWindowService extends Service {
         }
     }
 
+    private void stopVoiceSpeaking(boolean showToast) {
+        Runnable run = () -> {
+            if (voiceController != null) {
+                voiceController.vibrateTick();
+                voiceController.stopSpeaking();
+            }
+            if (webView != null && !webViewOnErrorPage) {
+                webView.evaluateJavascript("window.__onVoicePlaybackDone && window.__onVoicePlaybackDone()", null);
+                webView.evaluateJavascript("window.__onVoiceStateChanged && window.__onVoiceStateChanged(\"IDLE\", \"\")", null);
+            }
+            refreshVoiceButtons();
+            refreshVisualBadges();
+            if (showToast) {
+                Toast.makeText(FloatingWindowService.this, "已停止语音播报", Toast.LENGTH_SHORT).show();
+            }
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            run.run();
+        } else {
+            mainHandler.post(run);
+        }
+    }
+
     private void refreshVoiceButtons() {
+        boolean speaking = (voiceState == VoiceController.State.SPEAKING);
+        if (btnStopSpeak != null) {
+            btnStopSpeak.setVisibility(speaking ? View.VISIBLE : View.GONE);
+            btnStopSpeak.setBackground(roundedBg(Color.parseColor("#DC2626"), 7, Color.parseColor("#FCA5A5"), 1));
+            btnStopSpeak.setTextColor(Color.WHITE);
+        }
+        if (btnReload != null) {
+            btnReload.setVisibility(speaking ? View.GONE : View.VISIBLE);
+        }
+        if (btnSettings != null) {
+            btnSettings.setVisibility(speaking ? View.GONE : View.VISIBLE);
+        }
         if (btnWakeToggle != null) {
             boolean on = voiceController != null && voiceController.isWakeEnabled();
+            String theme = AppConfig.getUiTheme(this);
+            boolean isLight = "eyecare".equals(theme) || "frosted".equals(theme);
+            String offBg = "obsidian".equals(theme) ? "#18181B"
+                : ("terminal".equals(theme) ? "#162C21"
+                : ("eyecare".equals(theme) ? "#C1DFC9"
+                : ("frosted".equals(theme) ? "#E2E8F0" : "#1E293B")));
+            String offFg = isLight ? "#334155" : ("terminal".equals(theme) ? "#86EFAC" : "#94A3B8");
+            String onBg = "obsidian".equals(theme) ? "#27272A"
+                : ("terminal".equals(theme) ? "#047857"
+                : ("eyecare".equals(theme) ? "#1F6F4C"
+                : ("frosted".equals(theme) ? "#0284C7" : "#0E7490")));
+            String onFg = "obsidian".equals(theme) ? "#38BDF8" : "#ECFEFF";
+            int onStroke = "obsidian".equals(theme) ? Color.parseColor("#38BDF8") : 0;
             btnWakeToggle.setText(AppConfig.getWakeShortName(this));
-            btnWakeToggle.setTextColor(on ? Color.parseColor("#ECFEFF") : Color.parseColor("#94A3B8"));
-            btnWakeToggle.setBackground(roundedBg(Color.parseColor(on ? "#0E7490" : "#1E293B"), 7, 0, 0));
+            btnWakeToggle.setTextColor(Color.parseColor(on ? onFg : offFg));
+            btnWakeToggle.setBackground(roundedBg(Color.parseColor(on ? onBg : offBg), 7, on ? onStroke : 0, on && onStroke != 0 ? 1 : 0));
         }
     }
 
@@ -676,15 +820,21 @@ public class FloatingWindowService extends Service {
     }
 
     private void updateNotification(String text) {
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (nm != null) {
-            nm.notify(NOTIF_ID, buildNotification(text));
-        }
+        final String safeText = text == null ? "" : text;
+        final boolean speakingSnapshot = (voiceState == VoiceController.State.SPEAKING);
+        notifExecutor.execute(() -> {
+            try {
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (nm != null) {
+                    nm.notify(NOTIF_ID, buildNotification(safeText, speakingSnapshot));
+                }
+            } catch (Throwable ignored) {}
+        });
     }
 
     @SuppressLint({"SetJavaScriptEnabled", "ClickableViewAccessibility"})
     private void initExpandedWindow() {
-        expandedContainer = new LinearLayout(this) {
+        expandedContainer = new FrameLayout(this) {
             @Override
             public boolean onInterceptTouchEvent(MotionEvent ev) {
                 if (ev.getAction() == MotionEvent.ACTION_DOWN) {
@@ -695,7 +845,8 @@ public class FloatingWindowService extends Service {
 
             @Override
             public boolean onTouchEvent(MotionEvent event) {
-                if (event.getAction() == MotionEvent.ACTION_OUTSIDE && !isMinimized) {
+                int action = event.getActionMasked();
+                if ((action == MotionEvent.ACTION_OUTSIDE || action == MotionEvent.ACTION_DOWN) && !isMinimized) {
                     long now = System.currentTimeMillis();
                     if (isImeCurrentlyOpen()
                         || (now - imeLastClosedAtMs) < 250L
@@ -712,6 +863,19 @@ public class FloatingWindowService extends Service {
             }
 
             @Override
+            public boolean dispatchKeyEvent(KeyEvent event) {
+                if (event != null && event.getKeyCode() == KeyEvent.KEYCODE_BACK && !isMinimized) {
+                    if (event.getAction() == KeyEvent.ACTION_DOWN) {
+                        return true;
+                    }
+                    if (event.getAction() == KeyEvent.ACTION_UP && !event.isCanceled()) {
+                        return handleBackPressed();
+                    }
+                }
+                return super.dispatchKeyEvent(event);
+            }
+
+            @Override
             public ActionMode startActionModeForChild(View originalView, ActionMode.Callback callback) {
                 return startActionModeForChild(originalView, callback, ActionMode.TYPE_FLOATING);
             }
@@ -722,25 +886,79 @@ public class FloatingWindowService extends Service {
                 return startOverlayActionMode(originalView, callback, type);
             }
         };
+        if (Build.VERSION.SDK_INT >= 33) {
+            final OnBackInvokedCallback backCb = () -> {
+                if (!isMinimized) {
+                    handleBackPressed();
+                }
+            };
+            backInvokedCallbackObj = backCb;
+            expandedContainer.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+                @Override
+                public void onViewAttachedToWindow(View v) {
+                    try {
+                        OnBackInvokedDispatcher disp = v.findOnBackInvokedDispatcher();
+                        if (disp != null) {
+                            disp.registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCb);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                @Override
+                public void onViewDetachedFromWindow(View v) {
+                    try {
+                        OnBackInvokedDispatcher disp = v.findOnBackInvokedDispatcher();
+                        if (disp != null) {
+                            disp.unregisterOnBackInvokedCallback(backCb);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+        }
         expandedContainer.setOnApplyWindowInsetsListener((v, insets) -> {
             if (Build.VERSION.SDK_INT >= 30) {
                 syncImeFromInsets(insets);
             }
             return v.onApplyWindowInsets(insets);
         });
-        expandedContainer.setOrientation(LinearLayout.VERTICAL);
-        expandedContainer.setBackground(roundedBg(Color.parseColor("#0B101B"), 16, Color.parseColor("#3B82F6"), 1));
-        expandedContainer.setClipToOutline(true);
-        expandedContainer.setElevation(dp(14));
+        expandedContainer.setBackgroundColor(Color.TRANSPARENT);
+        expandedContainer.setClipChildren(false);
+        expandedContainer.setClipToPadding(false);
+
+        final int padH = dp(EDGE_PAD_H_DP);
+        final int padTop = dp(EDGE_PAD_TOP_DP);
+        final int padBottom = dp(EDGE_PAD_BOTTOM_DP);
+
+        expandedCard = new FrameLayout(this);
+        expandedCard.setBackground(roundedBg(Color.parseColor("#0B101B"), 16, 0, 0));
+        expandedCard.setClipToOutline(true);
+        expandedCard.setElevation(dp(14));
+        expandedCard.setClickable(true);
+        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
+        );
+        cardLp.setMargins(padH, padTop, padH, padBottom);
+        expandedContainer.addView(expandedCard, cardLp);
 
         // Top native drag & control title bar
-        LinearLayout titleBar = new LinearLayout(this);
+        titleBar = new LinearLayout(this);
         titleBar.setOrientation(LinearLayout.HORIZONTAL);
         titleBar.setGravity(Gravity.CENTER_VERTICAL);
         titleBar.setBackgroundColor(Color.parseColor("#162036"));
-        titleBar.setPadding(dp(10), dp(4), dp(6), dp(4));
-        expandedContainer.addView(titleBar, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, dp(46)
+        titleBar.setPadding(dp(6), 0, dp(6), 0);
+        final int titleHeight = dp(46);
+        final int footerHeight = dp(5);
+        expandedCard.addView(titleBar, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, titleHeight, Gravity.TOP
+        ));
+
+        LinearLayout status = new LinearLayout(this);
+        status.setGravity(Gravity.CENTER_VERTICAL);
+        titleBar.addView(status, new LinearLayout.LayoutParams(0, titleHeight, 1f));
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        titleBar.addView(actions, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.WRAP_CONTENT, titleHeight
         ));
 
         headerDot = new TextView(this);
@@ -748,13 +966,13 @@ public class FloatingWindowService extends Service {
         headerDot.setTextColor(Color.parseColor("#10B981"));
         headerDot.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
         headerDot.setPadding(0, 0, dp(5), 0);
-        titleBar.addView(headerDot);
+        status.addView(headerDot);
 
         LinearLayout headerTextCol = new LinearLayout(this);
         headerTextCol.setOrientation(LinearLayout.VERTICAL);
         headerTextCol.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        titleBar.addView(headerTextCol, titleLp);
+        status.addView(headerTextCol, titleLp);
 
         headerTitle = new TextView(this);
         headerTitle.setText("已连接");
@@ -780,14 +998,19 @@ public class FloatingWindowService extends Service {
         subLp.topMargin = dp(2);
         headerTextCol.addView(headerSub, subLp);
 
+        btnStopSpeak = makeBarBtn("⏹ 停播", "#DC2626", "#FFFFFF");
+        btnStopSpeak.setVisibility(View.GONE);
+        btnStopSpeak.setOnClickListener(v -> stopVoiceSpeaking(true));
+        actions.addView(btnStopSpeak, barBtnLp());
+
         btnWakeToggle = makeBarBtn(AppConfig.getWakeShortName(this), "#1E293B", "#94A3B8");
         btnWakeToggle.setOnClickListener(v -> {
             boolean next = !(voiceController != null && voiceController.isWakeEnabled());
             setWakeWordMode(next, true);
         });
-        titleBar.addView(btnWakeToggle, barBtnLp());
+        actions.addView(btnWakeToggle, barBtnLp());
 
-        TextView btnReload = makeBarBtn("⟳", "#1E293B", "#CBD5E1");
+        btnReload = makeBarBtn("⟳", "#1E293B", "#CBD5E1");
         btnReload.setOnClickListener(v -> {
             if (webView != null) {
                 if (webViewOnErrorPage) {
@@ -798,61 +1021,34 @@ public class FloatingWindowService extends Service {
                 webView.loadUrl(buildEffectiveConsoleUrl());
             }
         });
-        titleBar.addView(btnReload, barBtnLp());
+        actions.addView(btnReload, barBtnLp());
 
-        TextView btnSettings = makeBarBtn("⚙", "#1E293B", "#CBD5E1");
+        btnSettings = makeBarBtn("⚙", "#1E293B", "#CBD5E1");
         btnSettings.setOnClickListener(v -> openSettingsActivity());
-        titleBar.addView(btnSettings, barBtnLp());
+        actions.addView(btnSettings, barBtnLp());
 
-        TextView btnMinimize = makeBarBtn("—", "#1D4ED8", "#FFFFFF");
-        btnMinimize.setOnClickListener(v -> minimizeWindow());
-        titleBar.addView(btnMinimize, barBtnLp());
-
-        TextView btnClose = makeBarBtn("✕", "#7F1D1D", "#FCA5A5");
+        btnClose = makeBarBtn("✕", "#7F1D1D", "#FCA5A5");
         btnClose.setOnClickListener(v -> confirmStopService());
-        titleBar.addView(btnClose, barBtnLp());
+        actions.addView(btnClose, barBtnLp());
 
-        // Dragging on title bar moves the floating window smoothly; swiping up minimizes; tapping refreshes quota
+        // Drag to reposition, tap the status area to refresh quota.
         titleBar.setOnTouchListener(new View.OnTouchListener() {
-            int initX, initY, initSavedY;
+            int initX, initY;
             float downX, downY;
             boolean moved;
-            boolean startedNearTop;
-            VelocityTracker velocityTracker;
-
-            private void addRawMovement(MotionEvent e) {
-                if (velocityTracker == null) return;
-                MotionEvent rawEv = MotionEvent.obtain(e);
-                rawEv.setLocation(e.getRawX(), e.getRawY());
-                velocityTracker.addMovement(rawEv);
-                rawEv.recycle();
-            }
-
-            private void recycleTracker() {
-                if (velocityTracker != null) {
-                    velocityTracker.recycle();
-                    velocityTracker = null;
-                }
-            }
 
             @Override
             public boolean onTouch(View v, MotionEvent e) {
                 if (expandedParams == null) return false;
                 switch (e.getActionMasked()) {
                     case MotionEvent.ACTION_DOWN:
-                        recycleTracker();
-                        velocityTracker = VelocityTracker.obtain();
-                        addRawMovement(e);
                         initX = expandedParams.x;
                         initY = expandedParams.y;
-                        initSavedY = savedWindowY;
                         downX = e.getRawX();
                         downY = e.getRawY();
                         moved = false;
-                        startedNearTop = isImeOpen || initY <= dp(72);
                         return true;
                     case MotionEvent.ACTION_MOVE: {
-                        addRawMovement(e);
                         float dx = e.getRawX() - downX;
                         float dy = e.getRawY() - downY;
                         if (Math.hypot(dx, dy) > dp(6)) {
@@ -861,8 +1057,8 @@ public class FloatingWindowService extends Service {
                         if (moved) {
                             int nx = initX + (int) dx;
                             int ny = initY + (int) dy;
-                            int minY = isImeOpen ? dp(4) : dp(24);
-                            expandedParams.x = Math.max(0, Math.min(screenW - expandedParams.width, nx));
+                            int minY = isImeOpen ? 0 : Math.max(0, dp(24) - padTop);
+                            expandedParams.x = Math.max(0, Math.min(Math.max(0, screenW - expandedParams.width), nx));
                             expandedParams.y = Math.max(minY, Math.min(screenH - dp(120), ny));
                             if (!isImeOpen) savedWindowY = expandedParams.y;
                             windowManager.updateViewLayout(expandedContainer, expandedParams);
@@ -870,25 +1066,6 @@ public class FloatingWindowService extends Service {
                         return true;
                     }
                     case MotionEvent.ACTION_UP: {
-                        float vy = 0f;
-                        if (velocityTracker != null) {
-                            addRawMovement(e);
-                            velocityTracker.computeCurrentVelocity(1000);
-                            vy = velocityTracker.getYVelocity();
-                            recycleTracker();
-                        }
-                        float dx = e.getRawX() - downX;
-                        float dy = e.getRawY() - downY;
-                        boolean upwardDominant = dy < -dp(36) && Math.abs(dy) > Math.abs(dx) * 1.15f;
-                        boolean flickUp = upwardDominant && vy < -dp(600);
-                        boolean swipeUpFromTop = startedNearTop && dy < -dp(42) && Math.abs(dy) > Math.abs(dx) * 1.15f;
-                        boolean pulledOffTop = upwardDominant && (initY + dy) < -dp(40);
-                        if (moved && (flickUp || swipeUpFromTop || pulledOffTop)) {
-                            if (initSavedY >= 0) savedWindowY = initSavedY;
-                            if (voiceController != null) voiceController.vibrateTick();
-                            minimizeWindow();
-                            return true;
-                        }
                         if (!moved && webView != null && !webViewOnErrorPage) {
                             webView.evaluateJavascript("window.refreshQuota && window.refreshQuota(true)", null);
                             String info = currentQuotaShort;
@@ -902,7 +1079,6 @@ public class FloatingWindowService extends Service {
                         return true;
                     }
                     case MotionEvent.ACTION_CANCEL:
-                        recycleTracker();
                         return true;
                 }
                 return false;
@@ -911,9 +1087,11 @@ public class FloatingWindowService extends Service {
 
         // Embedded WebView
         webWrap = new FrameLayout(this);
-        expandedContainer.addView(webWrap, new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
-        ));
+        FrameLayout.LayoutParams content = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
+        content.topMargin = titleHeight;
+        content.bottomMargin = footerHeight;
+        expandedCard.addView(webWrap, content);
 
         themedWebContext = new ContextThemeWrapper(this, android.R.style.Theme_DeviceDefault_NoActionBar);
         attachFreshWebView(false);
@@ -932,18 +1110,52 @@ public class FloatingWindowService extends Service {
         ambLp.gravity = Gravity.TOP | Gravity.START;
         webWrap.addView(actionModeBar, ambLp);
 
-        int w = (int) (screenW * 0.94f);
-        int h = (int) (screenH * 0.72f);
+        bottomBar = new FrameLayout(this);
+        bottomBar.setBackgroundColor(Color.parseColor("#131B2E"));
+        expandedCard.addView(bottomBar, new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT, footerHeight, Gravity.BOTTOM));
+
+        // Mount all 4 minimize handles in expandedContainer so their invisible touch targets extend
+        // into the transparent outer apron without thickening any visual border or covering controls.
+        ImageButton topMin = makeMinimizeButton(R.string.minimize_top, R.drawable.ic_minimize);
+        topMin.setPadding(0, padTop + dp(2), 0, dp(6));
+        expandedContainer.addView(topMin, new FrameLayout.LayoutParams(
+            dp(92), padTop + dp(12), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+
+        // Keep left line centered at 3dp inside card edge; right line centered at 5dp inside card edge.
+        ImageButton left = makeMinimizeButton(R.string.minimize_left, R.drawable.ic_minimize_v);
+        left.setPadding(padH + dp(1), 0, dp(19), 0);
+        expandedContainer.addView(left, new FrameLayout.LayoutParams(
+            padH + dp(24), dp(88), Gravity.LEFT | Gravity.CENTER_VERTICAL));
+        excludeFromSystemGestures(left);
+
+        ImageButton right = makeMinimizeButton(R.string.minimize_right, R.drawable.ic_minimize_v);
+        right.setPadding(dp(17), 0, padH + dp(3), 0);
+        expandedContainer.addView(right, new FrameLayout.LayoutParams(
+            padH + dp(24), dp(88), Gravity.RIGHT | Gravity.CENTER_VERTICAL));
+        excludeFromSystemGestures(right);
+
+        ImageButton bottom = makeMinimizeButton(R.string.minimize_bottom, R.drawable.ic_minimize);
+        bottom.setPadding(0, dp(4), 0, padBottom + dp(1));
+        expandedContainer.addView(bottom, new FrameLayout.LayoutParams(
+            dp(128), padBottom + footerHeight + dp(4), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+        applyNativeThemeChrome();
+
+        int cardW = Math.min((int) (screenW * 0.94f), dp(520));
+        int cardH = screenW > screenH ? (int) (screenH * 0.80f) : Math.min((int) (screenH * 0.72f), dp(740));
+        int w = Math.min(screenW, cardW + padH * 2);
+        int h = cardH + padTop + padBottom;
         expandedParams = new WindowManager.LayoutParams(
             w, h,
             overlayWindowType(),
-            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH,
             PixelFormat.TRANSLUCENT
         );
         expandedParams.gravity = Gravity.TOP | Gravity.START;
-        expandedParams.x = (screenW - w) / 2;
-        savedWindowY = dp(48);
+        expandedParams.x = Math.max(0, (screenW - w) / 2);
+        savedWindowY = Math.max(0, dp(48) - padTop);
         expandedParams.y = savedWindowY;
         expandedParams.softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE;
 
@@ -956,6 +1168,10 @@ public class FloatingWindowService extends Service {
     @SuppressLint("SetJavaScriptEnabled")
     private void attachFreshWebView(boolean loadImmediately) {
         if (webWrap == null) return;
+        if (pendingRenderRecovery != null) {
+            mainHandler.removeCallbacks(pendingRenderRecovery);
+            pendingRenderRecovery = null;
+        }
         if (webView != null) {
             try {
                 webWrap.removeView(webView);
@@ -989,6 +1205,13 @@ public class FloatingWindowService extends Service {
             public void onPageFinished(WebView view, String url) {
                 if (url != null && (url.startsWith("http://") || url.startsWith("https://"))) {
                     webViewPageFinished = true;
+                    applyContentFontSizeToWebView();
+                    applyThemeToWebViewOnly();
+                    if (voiceState == VoiceController.State.SPEAKING) {
+                        String js = "window.__onVoiceStateChanged && window.__onVoiceStateChanged(\"SPEAKING\", "
+                            + JSONObject.quote(voiceHint == null ? "" : voiceHint) + ")";
+                        view.evaluateJavascript(js, null);
+                    }
                 }
             }
 
@@ -1014,6 +1237,34 @@ public class FloatingWindowService extends Service {
             }
         });
         webView.setWebChromeClient(new OverlayWebChromeClient());
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            webView.setWebViewRenderProcessClient(new WebViewRenderProcessClient() {
+                @Override
+                public void onRenderProcessUnresponsive(WebView view, WebViewRenderProcess renderer) {
+                    if (pendingRenderRecovery != null) {
+                        mainHandler.removeCallbacks(pendingRenderRecovery);
+                    }
+                    pendingRenderRecovery = () -> {
+                        pendingRenderRecovery = null;
+                        if (webWrap == null || view != webView) return;
+                        try {
+                            if (renderer != null) renderer.terminate();
+                        } catch (Throwable ignored) {}
+                        attachFreshWebView(true);
+                    };
+                    // 渲染进程在鸿蒙/高负载下卡死超 3.2 秒时自动终止并重建，彻底避免触发 5 秒 MotionEvent ANR
+                    mainHandler.postDelayed(pendingRenderRecovery, 3200L);
+                }
+
+                @Override
+                public void onRenderProcessResponsive(WebView view, WebViewRenderProcess renderer) {
+                    if (pendingRenderRecovery != null) {
+                        mainHandler.removeCallbacks(pendingRenderRecovery);
+                        pendingRenderRecovery = null;
+                    }
+                }
+            });
+        }
         webWrap.addView(webView, 0, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT
         ));
@@ -1025,17 +1276,26 @@ public class FloatingWindowService extends Service {
     private void handleMainFrameLoadError(WebView view, String description, String failingUrl) {
         String primary = AppConfig.getServerUrl(FloatingWindowService.this);
         String fallback = getFallbackBaseUrl(primary);
+        String extraFallback = getExtraFallbackBaseUrl(primary);
         boolean isPrimary = failingUrl != null && failingUrl.startsWith(primary);
         boolean isFallback = !fallback.isEmpty() && failingUrl != null && failingUrl.startsWith(fallback);
-        if (failingUrl != null && !isPrimary && !isFallback) {
+        boolean isExtraFallback = !extraFallback.isEmpty() && failingUrl != null && failingUrl.startsWith(extraFallback);
+        if (failingUrl != null && !isPrimary && !isFallback && !isExtraFallback) {
             return;
         }
-        // 主地址 (4372/4370 ADB 反向隧道) 主文档加载失败时，立刻切到 4371 (Tailscale 直连)
+        // 主地址主文档加载失败时，依次切换主备与本地 USB 隧道兜底
         if (isPrimary && !fallback.isEmpty()) {
             activeBaseUrl = fallback;
             baseSwitchPendingCount = 0;
             baseSwitchPendingUrl = "";
             view.loadUrl(buildConsoleUrlFor(fallback));
+            return;
+        }
+        if (isFallback && !extraFallback.isEmpty()) {
+            activeBaseUrl = extraFallback;
+            baseSwitchPendingCount = 0;
+            baseSwitchPendingUrl = "";
+            view.loadUrl(buildConsoleUrlFor(extraFallback));
             return;
         }
         webViewOnErrorPage = true;
@@ -1054,11 +1314,33 @@ public class FloatingWindowService extends Service {
 
     private String getFallbackBaseUrl(String primary) {
         if (primary == null) return "";
+        if ("http://192.168.2.7:4374".equals(primary)) {
+            return "http://127.0.0.1:4374";
+        }
+        if ("http://127.0.0.1:4374".equals(primary) || "http://localhost:4374".equals(primary)) {
+            return "http://192.168.2.7:4374";
+        }
+        if ("http://100.71.50.98:4376".equals(primary)) {
+            return "http://192.168.2.7:4376";
+        }
+        if ("http://192.168.2.7:4376".equals(primary)) {
+            return "http://100.71.50.98:4376";
+        }
+        if ("http://127.0.0.1:4376".equals(primary) || "http://localhost:4376".equals(primary)) {
+            return "http://100.71.50.98:4376";
+        }
         if ("http://127.0.0.1:4372".equals(primary) || "http://localhost:4372".equals(primary)) {
             return primary.replace(":4372", ":4371");
         }
         if ("http://127.0.0.1:4370".equals(primary) || "http://localhost:4370".equals(primary)) {
             return primary.replace(":4370", ":4371");
+        }
+        return "";
+    }
+
+    private String getExtraFallbackBaseUrl(String primary) {
+        if ("http://100.71.50.98:4376".equals(primary) || "http://192.168.2.7:4376".equals(primary)) {
+            return "http://127.0.0.1:4376";
         }
         return "";
     }
@@ -1086,6 +1368,74 @@ public class FloatingWindowService extends Service {
 
     private String buildEffectiveConsoleUrl() {
         return buildConsoleUrlFor(getEffectiveBaseUrl());
+    }
+
+    private void excludeFromSystemGestures(View v) {
+        if (Build.VERSION.SDK_INT < 29 || v == null) return;
+        v.addOnLayoutChangeListener((view, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom) -> {
+            int w = right - left;
+            int h = bottom - top;
+            if (w > 0 && h > 0) {
+                view.setSystemGestureExclusionRects(
+                    java.util.Collections.singletonList(new Rect(0, 0, w, h))
+                );
+            }
+        });
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private ImageButton makeMinimizeButton(int label, int iconRes) {
+        ImageButton button = new ImageButton(this);
+        button.setImageResource(iconRes);
+        button.setScaleType(ImageView.ScaleType.CENTER);
+        button.setContentDescription(getString(label));
+        button.setPadding(0, 0, 0, 0);
+        button.setElevation(dp(16));
+        button.setOutlineProvider(null);
+        button.setOnClickListener(v -> {
+            if (voiceController != null) voiceController.vibrateTick();
+            minimizeWindow();
+        });
+        // Generous tap slop tolerates natural thumb-pad roll on curved/edge handles while rejecting swipes.
+        final int tapSlop = Math.max(ViewConfiguration.get(this).getScaledTouchSlop() * 3, dp(26));
+        button.setOnTouchListener(new View.OnTouchListener() {
+            float downRawX, downRawY;
+            boolean tracking;
+
+            @Override
+            public boolean onTouch(View v, MotionEvent e) {
+                int action = e.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN) {
+                    if (v.getParent() != null) {
+                        v.getParent().requestDisallowInterceptTouchEvent(true);
+                    }
+                    downRawX = e.getRawX();
+                    downRawY = e.getRawY();
+                    tracking = true;
+                    v.drawableHotspotChanged(e.getX(), e.getY());
+                    v.setPressed(true);
+                } else if (action == MotionEvent.ACTION_MOVE) {
+                    if (tracking && Math.hypot(e.getRawX() - downRawX, e.getRawY() - downRawY) > tapSlop) {
+                        tracking = false;
+                        v.setPressed(false);
+                    }
+                } else if (action == MotionEvent.ACTION_CANCEL || action == MotionEvent.ACTION_POINTER_DOWN) {
+                    tracking = false;
+                    v.setPressed(false);
+                } else if (action == MotionEvent.ACTION_UP) {
+                    boolean shouldClick = tracking
+                        && Math.hypot(e.getRawX() - downRawX, e.getRawY() - downRawY) <= tapSlop;
+                    tracking = false;
+                    v.setPressed(false);
+                    if (shouldClick) {
+                        v.performClick();
+                    }
+                }
+                return true;
+            }
+        });
+        minimizeButtons.add(button);
+        return button;
     }
 
     private TextView makeBarBtn(String text, String bgHex, String fgHex) {
@@ -1146,21 +1496,22 @@ public class FloatingWindowService extends Service {
 
     @SuppressLint("ClickableViewAccessibility")
     private void initFloatingBubble() {
-        int hitSize = dp(38);
-        int haloSize = dp(24);
-        int coreSize = dp(13);
+        int hitSize = dp(30);
+        int haloSize = dp(14);
+        int coreSize = dp(7);
+        int ringPx = Math.max(1, dp(1));
 
         bubbleContainer = new FrameLayout(this);
 
         bubbleHalo = new View(this);
-        bubbleHalo.setBackground(ovalBg(Color.parseColor("#CC0B101B"), Color.parseColor("#475569"), dp(2)));
-        bubbleHalo.setElevation(dp(8));
+        bubbleHalo.setBackground(ovalBg(Color.parseColor("#660B101B"), Color.parseColor("#6664748B"), ringPx));
+        bubbleHalo.setElevation(dp(2));
         FrameLayout.LayoutParams haloLp = new FrameLayout.LayoutParams(haloSize, haloSize, Gravity.CENTER);
         bubbleContainer.addView(bubbleHalo, haloLp);
 
         bubbleCore = new View(this);
         bubbleCore.setBackground(ovalBg(Color.parseColor("#94A3B8"), 0, 0));
-        bubbleCore.setElevation(dp(9));
+        bubbleCore.setElevation(dp(3));
         FrameLayout.LayoutParams coreLp = new FrameLayout.LayoutParams(coreSize, coreSize, Gravity.CENTER);
         bubbleContainer.addView(bubbleCore, coreLp);
 
@@ -1173,7 +1524,7 @@ public class FloatingWindowService extends Service {
             PixelFormat.TRANSLUCENT
         );
         bubbleParams.gravity = Gravity.TOP | Gravity.START;
-        bubbleParams.x = screenW - hitSize - dp(4);
+        bubbleParams.x = Math.max(0, screenW - hitSize);
         bubbleParams.y = (int) (screenH * 0.38f);
 
         bubbleContainer.setOnTouchListener(new View.OnTouchListener() {
@@ -1225,8 +1576,8 @@ public class FloatingWindowService extends Service {
                             // 自动吸附到较近的左/右屏幕边缘
                             int center = bubbleParams.x + hitSize / 2;
                             bubbleParams.x = (center < screenW / 2)
-                                ? dp(4)
-                                : Math.max(dp(4), screenW - hitSize - dp(4));
+                                ? 0
+                                : Math.max(0, screenW - hitSize);
                             windowManager.updateViewLayout(bubbleContainer, bubbleParams);
                         }
                         return true;
@@ -1244,10 +1595,12 @@ public class FloatingWindowService extends Service {
         if (isWindowFocusable == focusable) return;
         isWindowFocusable = focusable;
         if (focusable) {
-            expandedParams.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            expandedParams.flags = WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
         } else {
-            expandedParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            expandedParams.flags = WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
         }
@@ -1268,7 +1621,8 @@ public class FloatingWindowService extends Service {
                     isImeOpen = open;
                     if (!open && effectiveImeBottomPx != 0) {
                         effectiveImeBottomPx = 0;
-                        mainHandler.post(this::applyExpandedWindowBounds);
+                        mainHandler.removeCallbacks(applyBoundsRunnable);
+                        mainHandler.postDelayed(applyBoundsRunnable, 40L);
                     }
                     return open;
                 }
@@ -1303,9 +1657,6 @@ public class FloatingWindowService extends Service {
         boolean open = viewInsets != null && (viewInsets.isVisible(WindowInsets.Type.ime()) || viewImeBottom > 0);
         boolean wasOpen = isImeOpen;
         isImeOpen = open;
-        if (open && !wasOpen && !isMinimized) {
-            HomeCollapseAccessibilityService.syncExpandedState(true);
-        }
         if (open) {
             int wmImeBottom = 0;
             try {
@@ -1327,15 +1678,20 @@ public class FloatingWindowService extends Service {
             if (wasOpen) imeLastClosedAtMs = System.currentTimeMillis();
             effectiveImeBottomPx = 0;
         }
-        mainHandler.post(this::applyExpandedWindowBounds);
+        mainHandler.removeCallbacks(applyBoundsRunnable);
+        mainHandler.postDelayed(applyBoundsRunnable, 40L);
     }
 
     private void applyExpandedWindowBounds() {
         if (expandedContainer == null || expandedParams == null || isMinimized) return;
-        refreshScreenSize();
-        int normalW = (int) (screenW * 0.94f);
-        int normalH = (int) (screenH * 0.72f);
-        int baseY = savedWindowY >= 0 ? savedWindowY : dp(20);
+        int padH = dp(EDGE_PAD_H_DP);
+        int padTop = dp(EDGE_PAD_TOP_DP);
+        int padBottom = dp(EDGE_PAD_BOTTOM_DP);
+        int cardW = Math.min((int) (screenW * 0.94f), dp(520));
+        int cardH = screenW > screenH ? (int) (screenH * 0.80f) : Math.min((int) (screenH * 0.72f), dp(740));
+        int normalW = Math.min(screenW, cardW + padH * 2);
+        int normalH = cardH + padTop + padBottom;
+        int baseY = savedWindowY >= 0 ? savedWindowY : Math.max(0, dp(20) - padTop);
 
         int targetY = baseY;
         int targetH = normalH;
@@ -1343,21 +1699,25 @@ public class FloatingWindowService extends Service {
         if (isImeOpen && effectiveImeBottomPx > 0) {
             // expandedParams.y 在无 FLAG_LAYOUT_IN_SCREEN 时以状态栏底部 (stTop) 为原点
             int stTop = statusBarTopPx > 0 ? statusBarTopPx : dp(36);
-            int minParamsY = dp(4);
-            int availBottomScreen = screenH - effectiveImeBottomPx - dp(10);
-            int maxH = Math.max(dp(180), availBottomScreen - (stTop + minParamsY));
+            int minParamsY = 0;
+            // Transparent bottom apron sits in the gap above IME so the visible card clears IME cleanly.
+            int availBottomScreen = screenH - effectiveImeBottomPx;
+            int maxH = Math.max(dp(180) + padTop + padBottom, availBottomScreen - (stTop + minParamsY));
             targetH = Math.min(normalH, maxH);
             int maxParamsY = Math.max(minParamsY, availBottomScreen - stTop - targetH);
             targetY = Math.max(minParamsY, Math.min(baseY, maxParamsY));
         }
 
-        boolean changed = expandedParams.width != normalW
-            || Math.abs(expandedParams.height - targetH) > 2
-            || Math.abs(expandedParams.y - targetY) > 2;
+        int targetX = Math.max(0, Math.min(Math.max(0, screenW - normalW), expandedParams.x));
+        boolean changed = Math.abs(expandedParams.width - normalW) > 4
+            || Math.abs(expandedParams.height - targetH) > 4
+            || Math.abs(expandedParams.y - targetY) > 4
+            || Math.abs(expandedParams.x - targetX) > 4;
         if (!changed) return;
 
         expandedParams.width = normalW;
         expandedParams.height = targetH;
+        expandedParams.x = targetX;
         expandedParams.y = targetY;
         try {
             windowManager.updateViewLayout(expandedContainer, expandedParams);
@@ -1369,6 +1729,25 @@ public class FloatingWindowService extends Service {
                 }
             }, 80);
         }
+    }
+
+    private boolean handleBackPressed() {
+        if (isMinimized) return false;
+        if (isImeCurrentlyOpen()) {
+            hideKeyboard();
+            return true;
+        }
+        if (activeActionMode != null) {
+            try { activeActionMode.finish(); } catch (Throwable ignored) {}
+            activeActionMode = null;
+            return true;
+        }
+        long now = System.currentTimeMillis();
+        if (now - lastBackMinimizeAtMs < 300L) return true;
+        lastBackMinimizeAtMs = now;
+        if (voiceController != null) voiceController.vibrateTick();
+        minimizeWindow();
+        return true;
     }
 
     public void minimizeWindow() {
@@ -1387,7 +1766,8 @@ public class FloatingWindowService extends Service {
             expandedContainer.setVisibility(View.GONE);
             expandedParams.width = 0;
             expandedParams.height = 0;
-            expandedParams.flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+            expandedParams.flags = WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                | WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
                 | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE;
             isWindowFocusable = false;
             try { windowManager.updateViewLayout(expandedContainer, expandedParams); } catch (Throwable ignored) {}
@@ -1398,7 +1778,6 @@ public class FloatingWindowService extends Service {
             if (webView != null) {
                 webView.evaluateJavascript("window.__onWindowMinimized && window.__onWindowMinimized()", null);
             }
-            HomeCollapseAccessibilityService.syncExpandedState(false);
             refreshVisualBadges();
         });
     }
@@ -1407,7 +1786,6 @@ public class FloatingWindowService extends Service {
         mainHandler.post(() -> {
             if (expandedContainer == null || bubbleContainer == null) return;
             isMinimized = false;
-            lastRestoreAtMs = System.currentTimeMillis();
             isImeOpen = false;
             effectiveImeBottomPx = 0;
             currentUnread = 0;
@@ -1415,12 +1793,19 @@ public class FloatingWindowService extends Service {
             bubbleContainer.setVisibility(View.GONE);
 
             refreshScreenSize();
-            int w = (int) (screenW * 0.94f);
-            int h = (int) (screenH * 0.72f);
+            int padH = dp(EDGE_PAD_H_DP);
+            int padTop = dp(EDGE_PAD_TOP_DP);
+            int padBottom = dp(EDGE_PAD_BOTTOM_DP);
+            int cardW = Math.min((int) (screenW * 0.94f), dp(520));
+            int cardH = screenW > screenH ? (int) (screenH * 0.80f) : Math.min((int) (screenH * 0.72f), dp(740));
+            int w = Math.min(screenW, cardW + padH * 2);
+            int h = cardH + padTop + padBottom;
             expandedParams.width = w;
             expandedParams.height = h;
-            expandedParams.y = savedWindowY >= 0 ? savedWindowY : dp(48);
-            expandedParams.flags = WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
+            expandedParams.x = Math.max(0, Math.min(Math.max(0, screenW - w), expandedParams.x));
+            expandedParams.y = savedWindowY >= 0 ? savedWindowY : Math.max(0, dp(48) - padTop);
+            expandedParams.flags = WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED
+                | WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL
                 | WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH;
             isWindowFocusable = true;
             expandedContainer.setVisibility(View.VISIBLE);
@@ -1429,9 +1814,153 @@ public class FloatingWindowService extends Service {
             if (webView != null && webViewPageFinished && !webViewOnErrorPage) {
                 webView.evaluateJavascript("window.__onWindowRestored && window.__onWindowRestored()", null);
             }
-            HomeCollapseAccessibilityService.syncExpandedState(true);
             refreshVisualBadges();
         });
+    }
+
+    private void applyContentFontSizeToWebView() {
+        float px = AppConfig.getContentFontSize(this);
+        mainHandler.post(() -> {
+            if (webView == null) return;
+            try {
+                webView.evaluateJavascript(
+                    "if(window.applyContentFontSize){window.applyContentFontSize(" + px + ");}",
+                    null
+                );
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private void applyNativeThemeChrome() {
+        String theme = AppConfig.getUiTheme(this);
+        String containerBg = "#0B101B";
+        String barBg = "#162036";
+        String footerBg = "#131B2E";
+        String titleCol = "#F1F5F9";
+        String subCol = "#93C5FD";
+        String btnBg = "#1E293B";
+        String btnFg = "#CBD5E1";
+        String closeBg = "#7F1D1D";
+        String closeFg = "#FCA5A5";
+        int cornerDp = 16;
+
+        if ("obsidian".equals(theme)) {
+            containerBg = "#000000";
+            barBg = "#09090B";
+            footerBg = "#09090B";
+            titleCol = "#FAFAFA";
+            subCol = "#A1A1AA";
+            btnBg = "#18181B";
+            btnFg = "#E4E4E7";
+            closeBg = "#450A0A";
+            closeFg = "#FCA5A5";
+            cornerDp = 12;
+        } else if ("terminal".equals(theme)) {
+            containerBg = "#09130E";
+            barBg = "#0F1F17";
+            footerBg = "#0F1F17";
+            titleCol = "#DCFCE7";
+            subCol = "#6EE7B7";
+            btnBg = "#162C21";
+            btnFg = "#A7F3D0";
+            closeBg = "#450A0A";
+            closeFg = "#FCA5A5";
+            cornerDp = 10;
+        } else if ("eyecare".equals(theme)) {
+            containerBg = "#E6F2EA";
+            barBg = "#D4E8D9";
+            footerBg = "#D9ECDF";
+            titleCol = "#132A1E";
+            subCol = "#276749";
+            btnBg = "#C1DFC9";
+            btnFg = "#132A1E";
+            closeBg = "#FEE2E2";
+            closeFg = "#B91C1C";
+            cornerDp = 16;
+        } else if ("frosted".equals(theme)) {
+            containerBg = "#F3F5F9";
+            barBg = "#FFFFFF";
+            footerBg = "#FFFFFF";
+            titleCol = "#0F172A";
+            subCol = "#2563EB";
+            btnBg = "#E2E8F0";
+            btnFg = "#1E293B";
+            closeBg = "#FEE2E2";
+            closeFg = "#DC2626";
+            cornerDp = 16;
+        }
+
+        final String fContainerBg = containerBg;
+        final String fBarBg = barBg;
+        final String fFooterBg = footerBg;
+        final String fTitleCol = titleCol;
+        final String fSubCol = subCol;
+        final String fBtnBg = btnBg;
+        final String fBtnFg = btnFg;
+        final String fCloseBg = closeBg;
+        final String fCloseFg = closeFg;
+        final int fCornerDp = cornerDp;
+
+        Runnable apply = () -> {
+            if (expandedCard != null) {
+                expandedCard.setBackground(roundedBg(Color.parseColor(fContainerBg), fCornerDp, 0, 0));
+            }
+            if (titleBar != null) {
+                titleBar.setBackgroundColor(Color.parseColor(fBarBg));
+            }
+            if (bottomBar != null) {
+                bottomBar.setBackgroundColor(Color.parseColor(fFooterBg));
+            }
+            if (headerTitle != null) {
+                headerTitle.setTextColor(Color.parseColor(fTitleCol));
+            }
+            if (headerSub != null) {
+                headerSub.setTextColor(Color.parseColor(fSubCol));
+            }
+            if (btnReload != null) {
+                btnReload.setBackground(roundedBg(Color.parseColor(fBtnBg), 7, 0, 0));
+                btnReload.setTextColor(Color.parseColor(fBtnFg));
+            }
+            if (btnSettings != null) {
+                btnSettings.setBackground(roundedBg(Color.parseColor(fBtnBg), 7, 0, 0));
+                btnSettings.setTextColor(Color.parseColor(fBtnFg));
+            }
+            for (ImageButton btnMinimize : minimizeButtons) {
+                int ink = Color.parseColor(fTitleCol);
+                btnMinimize.setImageTintList(ColorStateList.valueOf((ink & 0x00FFFFFF) | 0xA6000000));
+                btnMinimize.setBackground(new RippleDrawable(
+                    ColorStateList.valueOf((ink & 0x00FFFFFF) | 0x26000000),
+                    null, roundedBg(Color.WHITE, 7, 0, 0)));
+            }
+            if (btnClose != null) {
+                btnClose.setBackground(roundedBg(Color.parseColor(fCloseBg), 7, 0, 0));
+                btnClose.setTextColor(Color.parseColor(fCloseFg));
+            }
+            refreshVoiceButtons();
+        };
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            apply.run();
+        } else {
+            mainHandler.post(apply);
+        }
+    }
+
+    private void applyThemeToWebViewOnly() {
+        String theme = AppConfig.getUiTheme(this);
+        mainHandler.post(() -> {
+            if (webView == null) return;
+            try {
+                webView.evaluateJavascript(
+                    "if(window.applyConsoleTheme){window.applyConsoleTheme('" + theme + "', false);}",
+                    null
+                );
+            } catch (Throwable ignored) {}
+        });
+    }
+
+    private void applyThemeToWindowAndWebView() {
+        applyNativeThemeChrome();
+        applyThemeToWebViewOnly();
     }
 
     private void openSettingsActivity() {
@@ -1445,8 +1974,8 @@ public class FloatingWindowService extends Service {
     private void refreshVisualBadges() {
         int headerDotColor = Color.parseColor("#10B981");
         int bubbleCoreColor = Color.parseColor("#94A3B8");
-        int bubbleRingColor = Color.parseColor("#475569");
-        int bubbleHaloFill = Color.parseColor("#C80B101B");
+        int bubbleRingColor = Color.parseColor("#6664748B");
+        int bubbleHaloFill = Color.parseColor("#660B101B");
         boolean shouldPulse = false;
         String statusLabel = "AI 待机";
         String titleSuffix = "待机";
@@ -1458,70 +1987,82 @@ public class FloatingWindowService extends Service {
         );
 
         boolean isVoiceRecording = (voiceState == VoiceController.State.RECORDING);
-        boolean isVoiceBusy = (voiceState == VoiceController.State.PROCESSING || voiceState == VoiceController.State.SPEAKING);
+        boolean isVoiceSpeaking = (voiceState == VoiceController.State.SPEAKING);
+        boolean isVoiceBusy = (voiceState == VoiceController.State.PROCESSING || isVoiceSpeaking);
         boolean isWakeStandby = (voiceController != null && voiceController.isWakeEnabled());
+        String wakeShort = AppConfig.getWakeShortName(this);
 
         if (isVoiceRecording) {
             headerDotColor = Color.parseColor("#22D3EE");
             bubbleCoreColor = Color.parseColor("#22D3EE");
-            bubbleRingColor = Color.parseColor("#67E8F9");
-            bubbleHaloFill = Color.parseColor("#E0083344");
+            bubbleRingColor = Color.parseColor("#9967E8F9");
+            bubbleHaloFill = Color.parseColor("#88083344");
             shouldPulse = true;
-            statusLabel = "大白正在听";
+            statusLabel = wakeShort + "正在听";
             titleSuffix = "正在听你说";
+        } else if (isVoiceSpeaking) {
+            headerDotColor = Color.parseColor("#EF4444");
+            bubbleCoreColor = Color.parseColor("#EF4444");
+            bubbleRingColor = Color.parseColor("#99FCA5A5");
+            bubbleHaloFill = Color.parseColor("#887F1D1D");
+            shouldPulse = true;
+            statusLabel = voiceHint.isEmpty() ? (wakeShort + "播报中") : voiceHint;
+            titleSuffix = statusLabel;
         } else if (isVoiceBusy) {
             headerDotColor = Color.parseColor("#38BDF8");
             bubbleCoreColor = Color.parseColor("#38BDF8");
-            bubbleRingColor = Color.parseColor("#7DD3FC");
-            bubbleHaloFill = Color.parseColor("#D80C4A6E");
+            bubbleRingColor = Color.parseColor("#997DD3FC");
+            bubbleHaloFill = Color.parseColor("#800C4A6E");
             shouldPulse = true;
-            statusLabel = voiceHint.isEmpty() ? "大白处理中" : voiceHint;
+            statusLabel = voiceHint.isEmpty() ? (wakeShort + "处理中") : voiceHint;
             titleSuffix = statusLabel;
         } else if (currentBlackScreen) {
             headerDotColor = Color.parseColor("#A78BFA");
             bubbleCoreColor = Color.parseColor("#A78BFA");
-            bubbleRingColor = Color.parseColor("#7C3AED");
+            bubbleRingColor = Color.parseColor("#997C3AED");
             shouldPulse = isRunning;
             statusLabel = "AI 黑屏中";
             titleSuffix = "黑屏运行中";
         } else if (isRunning) {
             headerDotColor = Color.parseColor("#60A5FA");
             bubbleCoreColor = Color.parseColor("#3B82F6");
-            bubbleRingColor = Color.parseColor("#60A5FA");
-            bubbleHaloFill = Color.parseColor("#D80F172A");
+            bubbleRingColor = Color.parseColor("#9960A5FA");
+            bubbleHaloFill = Color.parseColor("#800F172A");
             shouldPulse = true;
             statusLabel = "AI 运行中";
             titleSuffix = currentShortLabel.isEmpty() ? "运行中" : currentShortLabel;
         } else if (isPaused) {
             headerDotColor = Color.parseColor("#FBBF24");
             bubbleCoreColor = Color.parseColor("#FBBF24");
-            bubbleRingColor = Color.parseColor("#D97706");
+            bubbleRingColor = Color.parseColor("#99D97706");
             statusLabel = "AI 已暂停";
             titleSuffix = "已暂停";
         } else if (!currentPhoneConnected) {
             headerDotColor = Color.parseColor("#F87171");
             bubbleCoreColor = Color.parseColor("#EF4444");
-            bubbleRingColor = Color.parseColor("#FCA5A5");
+            bubbleRingColor = Color.parseColor("#99FCA5A5");
             statusLabel = "手机未连接";
             titleSuffix = "未连接";
         } else if (hasCompletedUnread) {
             headerDotColor = Color.parseColor("#34D399");
             bubbleCoreColor = Color.parseColor("#10B981");
-            bubbleRingColor = Color.parseColor("#6EE7B7");
-            bubbleHaloFill = Color.parseColor("#D8064E3B");
+            bubbleRingColor = Color.parseColor("#996EE7B7");
+            bubbleHaloFill = Color.parseColor("#80064E3B");
             statusLabel = "AI 已完成";
             titleSuffix = "已完成";
         } else if (isWakeStandby) {
-            bubbleRingColor = Color.parseColor("#06B6D4");
-            statusLabel = "大白待命中";
+            bubbleRingColor = Color.parseColor("#9906B6D4");
+            statusLabel = wakeShort + "待命中";
         }
 
         String quotaSuffix = currentQuotaShort.isEmpty() ? "" : (" · " + currentQuotaShort);
         String titleText = (currentPhoneConnected ? "已连接" : "未连接") + quotaSuffix;
         if (isVoiceRecording) {
             titleText = "正在听你说…";
+        } else if (isVoiceSpeaking) {
+            titleText = voiceHint.isEmpty() ? (wakeShort + "播报中…") : voiceHint;
         } else if (isVoiceBusy) {
-            titleText = voiceHint.isEmpty() ? "大白回复中…" : voiceHint;
+            titleText = voiceHint.isEmpty() ? (wakeShort + "回复中…") : voiceHint;
         } else if (currentBlackScreen) {
             titleText = "黑屏中" + quotaSuffix;
         } else if (isRunning) {
@@ -1543,18 +2084,21 @@ public class FloatingWindowService extends Service {
             }
         }
         if (bubbleHalo != null) {
-            bubbleHalo.setBackground(ovalBg(bubbleHaloFill, bubbleRingColor, dp(2)));
+            bubbleHalo.setBackground(ovalBg(bubbleHaloFill, bubbleRingColor, Math.max(1, dp(1))));
         }
         if (bubbleCore != null) {
             bubbleCore.setBackground(ovalBg(bubbleCoreColor, 0, 0));
         }
         updateBubblePulse(shouldPulse);
 
-        String notifText = isMinimized
-            ? (statusLabel + " · 点击圆点恢复窗口")
-            : (titleSuffix + " · 窗口已展开");
-        if (!notifText.equals(lastNotifText)) {
+        String notifText = isVoiceSpeaking
+            ? (statusLabel + " · 点开窗口或通知栏停止播报")
+            : (isMinimized
+                ? (statusLabel + " · 点击圆点恢复窗口")
+                : (titleSuffix + " · 窗口已展开"));
+        if (!notifText.equals(lastNotifText) || isVoiceSpeaking != lastNotifSpeaking) {
             lastNotifText = notifText;
+            lastNotifSpeaking = isVoiceSpeaking;
             updateNotification(notifText);
         }
     }
@@ -1633,29 +2177,34 @@ public class FloatingWindowService extends Service {
             try {
                 String primary = AppConfig.getServerUrl(FloatingWindowService.this);
                 String fallback = getFallbackBaseUrl(primary);
+                String extraFallback = getExtraFallbackBaseUrl(primary);
                 String tok = AppConfig.getToken(FloatingWindowService.this);
-                // 粘性探测：优先沿用当前正在工作的通道（4372 或 4371），避免在 4372 抖动时每 1.5s 来回切换整页重刷
+                // 粘性探测：优先沿用当前正在工作的通道，依次尝试主、备及 USB 反向隧道
                 String currentBase = (activeBaseUrl != null && !activeBaseUrl.isEmpty()) ? activeBaseUrl : primary;
-                String altBase = "";
-                if (!fallback.isEmpty()) {
-                    altBase = currentBase.equals(primary) ? fallback : primary;
-                }
+                java.util.ArrayList<String> candidates = new java.util.ArrayList<>(3);
+                candidates.add(currentBase);
+                if (!primary.isEmpty() && !candidates.contains(primary)) candidates.add(primary);
+                if (!fallback.isEmpty() && !candidates.contains(fallback)) candidates.add(fallback);
+                if (!extraFallback.isEmpty() && !candidates.contains(extraFallback)) candidates.add(extraFallback);
+
                 String chosenBase = currentBase;
                 JSONObject json = null;
-                try {
-                    JSONObject cand = new JSONObject(fetchStateJson(currentBase, tok));
-                    if (isBridgeIdentityMismatch(cand)) {
-                        throw new RuntimeException("bridge_identity_mismatch");
+                Throwable lastErr = null;
+                for (String candBase : candidates) {
+                    try {
+                        JSONObject cand = new JSONObject(fetchStateJson(candBase, tok));
+                        if (isBridgeIdentityMismatch(cand)) {
+                            throw new RuntimeException("bridge_identity_mismatch");
+                        }
+                        json = cand;
+                        chosenBase = candBase;
+                        break;
+                    } catch (Throwable err) {
+                        lastErr = err;
                     }
-                    json = cand;
-                } catch (Throwable currentErr) {
-                    if (altBase.isEmpty()) throw currentErr;
-                    JSONObject fb = new JSONObject(fetchStateJson(altBase, tok));
-                    if (isBridgeIdentityMismatch(fb)) {
-                        throw new RuntimeException("fallback_bridge_identity_mismatch");
-                    }
-                    json = fb;
-                    chosenBase = altBase;
+                }
+                if (json == null) {
+                    throw (lastErr instanceof Exception) ? (Exception) lastErr : new RuntimeException("all_bases_unreachable");
                 }
                 String st = json.optString("status", "idle");
                 String startAt = json.optString("lastStartedAt", "");
@@ -1810,6 +2359,29 @@ public class FloatingWindowService extends Service {
         }
 
         @JavascriptInterface
+        public float getContentFontSize() {
+            return AppConfig.getContentFontSize(FloatingWindowService.this);
+        }
+
+        @JavascriptInterface
+        public float setContentFontSize(float sizePx) {
+            AppConfig.setContentFontSize(FloatingWindowService.this, sizePx);
+            return AppConfig.getContentFontSize(FloatingWindowService.this);
+        }
+
+        @JavascriptInterface
+        public String getUiTheme() {
+            return AppConfig.getUiTheme(FloatingWindowService.this);
+        }
+
+        @JavascriptInterface
+        public String setUiTheme(String themeId) {
+            String saved = AppConfig.setUiTheme(FloatingWindowService.this, themeId);
+            mainHandler.post(FloatingWindowService.this::applyNativeThemeChrome);
+            return saved;
+        }
+
+        @JavascriptInterface
         public void updateStatus(String status, String shortLabel, int unreadCount, boolean blackScreen) {
             mainHandler.post(() -> {
                 currentStatus = status == null ? "idle" : status;
@@ -1929,15 +2501,13 @@ public class FloatingWindowService extends Service {
         }
 
         @JavascriptInterface
+        public boolean isSpeaking() {
+            return voiceController != null && voiceController.isSpeakingActive();
+        }
+
+        @JavascriptInterface
         public void stopSpeaking() {
-            mainHandler.post(() -> {
-                if (voiceController != null) {
-                    voiceController.stopSpeaking();
-                }
-                if (webView != null && !webViewOnErrorPage) {
-                    webView.evaluateJavascript("window.__onVoicePlaybackDone && window.__onVoicePlaybackDone()", null);
-                }
-            });
+            stopVoiceSpeaking(false);
         }
 
         @JavascriptInterface
@@ -2048,6 +2618,228 @@ public class FloatingWindowService extends Service {
                 voiceController.cancelActiveVoice();
             }
         }
+
+        @JavascriptInterface
+        public void saveImage(String reqId, String src, String suggestedName) {
+            saveImageToGalleryAsync(reqId, src, suggestedName);
+        }
+    }
+
+    private static final class DownloadedImage {
+        final byte[] bytes;
+        final String contentType;
+        DownloadedImage(byte[] bytes, String contentType) {
+            this.bytes = bytes;
+            this.contentType = contentType == null ? "" : contentType;
+        }
+    }
+
+    private void notifyImageSaved(String reqId, boolean ok, String message) {
+        mainHandler.post(() -> {
+            if (ok && voiceController != null) {
+                voiceController.vibrateTick();
+            }
+            Toast.makeText(
+                FloatingWindowService.this,
+                ok ? "已保存到相册 · AI控制窗" : ("保存图片失败：" + (message == null ? "未知错误" : message)),
+                Toast.LENGTH_SHORT
+            ).show();
+            if (webView != null && !webViewOnErrorPage) {
+                String js = "window.__onImageSaved && window.__onImageSaved("
+                    + JSONObject.quote(reqId == null ? "" : reqId) + ", "
+                    + (ok ? "true" : "false") + ", "
+                    + JSONObject.quote(message == null ? "" : message) + ")";
+                webView.evaluateJavascript(js, null);
+            }
+        });
+    }
+
+    private static String detectImageMime(byte[] bytes, String hintType, String suggestedName) {
+        if (bytes != null && bytes.length >= 12) {
+            if ((bytes[0] & 0xFF) == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47) {
+                return "image/png";
+            }
+            if ((bytes[0] & 0xFF) == 0xFF && (bytes[1] & 0xFF) == 0xD8 && (bytes[2] & 0xFF) == 0xFF) {
+                return "image/jpeg";
+            }
+            if (bytes[0] == 'G' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == '8') {
+                return "image/gif";
+            }
+            if (bytes[0] == 'R' && bytes[1] == 'I' && bytes[2] == 'F' && bytes[3] == 'F'
+                && bytes[8] == 'W' && bytes[9] == 'E' && bytes[10] == 'B' && bytes[11] == 'P') {
+                return "image/webp";
+            }
+        }
+        String ct = hintType == null ? "" : hintType.toLowerCase(Locale.US);
+        if (ct.contains("png")) return "image/png";
+        if (ct.contains("webp")) return "image/webp";
+        if (ct.contains("gif")) return "image/gif";
+        if (ct.contains("jpeg") || ct.contains("jpg")) return "image/jpeg";
+        String sn = suggestedName == null ? "" : suggestedName.toLowerCase(Locale.US);
+        if (sn.endsWith(".png")) return "image/png";
+        if (sn.endsWith(".webp")) return "image/webp";
+        if (sn.endsWith(".gif")) return "image/gif";
+        return "image/jpeg";
+    }
+
+    private static String extForImageMime(String mime) {
+        if ("image/png".equals(mime)) return "png";
+        if ("image/webp".equals(mime)) return "webp";
+        if ("image/gif".equals(mime)) return "gif";
+        return "jpg";
+    }
+
+    private DownloadedImage fetchImageBytesHttp(String fullUrl, String tok) {
+        HttpURLConnection conn = null;
+        try {
+            URL url = new URL(fullUrl);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(5000);
+            conn.setReadTimeout(20000);
+            conn.setInstanceFollowRedirects(true);
+            if (tok != null && !tok.isEmpty()) {
+                String primary = AppConfig.getServerUrl(this);
+                String fallback = getFallbackBaseUrl(primary);
+                String eff = getEffectiveBaseUrl();
+                if ((primary != null && !primary.isEmpty() && fullUrl.startsWith(primary))
+                    || (fallback != null && !fallback.isEmpty() && fullUrl.startsWith(fallback))
+                    || (eff != null && !eff.isEmpty() && fullUrl.startsWith(eff))) {
+                    conn.setRequestProperty("X-Console-Token", tok);
+                }
+            }
+            int code = conn.getResponseCode();
+            if (code != 200) return null;
+            String ct = conn.getContentType();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[8192];
+            int total = 0;
+            try (InputStream is = conn.getInputStream()) {
+                int r;
+                while ((r = is.read(buf)) != -1) {
+                    total += r;
+                    if (total > 25 * 1024 * 1024) return null;
+                    out.write(buf, 0, r);
+                }
+            }
+            byte[] bytes = out.toByteArray();
+            return bytes.length > 0 ? new DownloadedImage(bytes, ct) : null;
+        } catch (Throwable ignored) {
+            return null;
+        } finally {
+            if (conn != null) conn.disconnect();
+        }
+    }
+
+    private void saveImageToGalleryAsync(String reqId, String rawSrc, String suggestedName) {
+        imageSaveExecutor.execute(() -> {
+            try {
+                String src = rawSrc == null ? "" : rawSrc.trim();
+                if (src.isEmpty()) {
+                    notifyImageSaved(reqId, false, "图片地址为空");
+                    return;
+                }
+                byte[] bytes;
+                String hintMime = "";
+                if (src.startsWith("data:")) {
+                    int comma = src.indexOf(',');
+                    if (comma <= 0) {
+                        notifyImageSaved(reqId, false, "图片数据格式无效");
+                        return;
+                    }
+                    String meta = src.substring(5, comma);
+                    int semi = meta.indexOf(';');
+                    hintMime = semi > 0 ? meta.substring(0, semi) : meta;
+                    String b64 = src.substring(comma + 1).replaceAll("\\s+", "");
+                    bytes = Base64.decode(b64, Base64.DEFAULT);
+                } else {
+                    String effBase = getEffectiveBaseUrl();
+                    String primary = AppConfig.getServerUrl(this);
+                    String fallback = getFallbackBaseUrl(primary);
+                    String tok = AppConfig.getToken(this);
+                    String targetUrl = src.startsWith("/") ? (effBase + src) : src;
+                    DownloadedImage img = fetchImageBytesHttp(targetUrl, tok);
+                    if (img == null && fallback != null && !fallback.isEmpty()) {
+                        String altUrl = "";
+                        if (src.startsWith("/")) {
+                            String altBase = effBase.equals(primary) ? fallback : primary;
+                            altUrl = altBase + src;
+                        } else if (primary != null && !primary.isEmpty() && targetUrl.startsWith(primary)) {
+                            altUrl = fallback + targetUrl.substring(primary.length());
+                        } else if (targetUrl.startsWith(fallback) && primary != null && !primary.isEmpty()) {
+                            altUrl = primary + targetUrl.substring(fallback.length());
+                        }
+                        if (!altUrl.isEmpty() && !altUrl.equals(targetUrl)) {
+                            img = fetchImageBytesHttp(altUrl, tok);
+                        }
+                    }
+                    if (img == null || img.bytes == null || img.bytes.length == 0) {
+                        notifyImageSaved(reqId, false, "下载图片失败");
+                        return;
+                    }
+                    bytes = img.bytes;
+                    hintMime = img.contentType;
+                }
+
+                if (bytes == null || bytes.length == 0) {
+                    notifyImageSaved(reqId, false, "图片内容为空");
+                    return;
+                }
+
+                String mime = detectImageMime(bytes, hintMime, suggestedName);
+                String ext = extForImageMime(mime);
+                String ts = new SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(new Date());
+                String fileName = "AI_" + ts + "." + ext;
+
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ContentResolver resolver = getContentResolver();
+                    ContentValues values = new ContentValues();
+                    values.put(MediaStore.Images.Media.DISPLAY_NAME, fileName);
+                    values.put(MediaStore.Images.Media.MIME_TYPE, mime);
+                    values.put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/AI控制窗");
+                    values.put(MediaStore.Images.Media.IS_PENDING, 1);
+                    Uri uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values);
+                    if (uri == null) {
+                        notifyImageSaved(reqId, false, "无法创建相册文件");
+                        return;
+                    }
+                    try {
+                        try (OutputStream os = resolver.openOutputStream(uri)) {
+                            if (os == null) throw new IllegalStateException("openOutputStream null");
+                            os.write(bytes);
+                            os.flush();
+                        }
+                        ContentValues done = new ContentValues();
+                        done.put(MediaStore.Images.Media.IS_PENDING, 0);
+                        resolver.update(uri, done, null, null);
+                    } catch (Throwable writeErr) {
+                        try { resolver.delete(uri, null, null); } catch (Throwable ignored) {}
+                        throw writeErr;
+                    }
+                } else {
+                    File dir = new File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                        "AI控制窗"
+                    );
+                    if (!dir.exists()) dir.mkdirs();
+                    File outFile = new File(dir, fileName);
+                    try (FileOutputStream fos = new FileOutputStream(outFile)) {
+                        fos.write(bytes);
+                        fos.flush();
+                    }
+                    MediaScannerConnection.scanFile(
+                        FloatingWindowService.this,
+                        new String[] { outFile.getAbsolutePath() },
+                        new String[] { mime },
+                        null
+                    );
+                }
+
+                notifyImageSaved(reqId, true, "已保存到相册");
+            } catch (Throwable err) {
+                notifyImageSaved(reqId, false, err.getMessage() == null ? "写入相册异常" : err.getMessage());
+            }
+        });
     }
 
     private void launchImagePicker(String mode) {
@@ -2063,29 +2855,6 @@ public class FloatingWindowService extends Service {
         if (svc != null && svc.voiceController != null) {
             svc.voiceController.setPausedForEnroll(paused);
         }
-    }
-
-    public static boolean isCurrentlyExpanded() {
-        FloatingWindowService svc = activeInstance;
-        return svc != null && !svc.isMinimized;
-    }
-
-    public static boolean minimizeIfExpandedFromHome(String reason) {
-        FloatingWindowService svc = activeInstance;
-        if (svc == null) return false;
-        if (svc.isMinimized) return false;
-        long now = System.currentTimeMillis();
-        // 防误关：刚展开 AI 窗 600ms 内忽略 Launcher 自身的过渡事件
-        if (now - svc.lastRestoreAtMs < 600L) return false;
-        svc.minimizeWindow();
-        return true;
-    }
-
-    public static boolean minimizeIfExpandedFromBottomBar(String reason) {
-        FloatingWindowService svc = activeInstance;
-        if (svc == null || svc.isMinimized) return false;
-        svc.minimizeWindow();
-        return true;
     }
 
     public static void deliverPickedImages(List<String> dataUrls) {
@@ -2387,6 +3156,9 @@ public class FloatingWindowService extends Service {
         public boolean onJsPrompt(WebView view, String url, String message, String defaultValue, JsPromptResult result) {
             EditText input = new EditText(FloatingWindowService.this);
             input.setText(defaultValue == null ? "" : defaultValue);
+            input.setSingleLine(true);
+            input.setSelectAllOnFocus(true);
+            input.setSelection(input.getText().length());
             input.setTextColor(Color.WHITE);
             input.setPadding(dp(16), dp(12), dp(16), dp(12));
             AlertDialog d = new AlertDialog.Builder(
